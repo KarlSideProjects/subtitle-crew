@@ -1,0 +1,73 @@
+"""Check both layouts against the crew atlases and verify animation."""
+import os
+import subprocess
+import sys
+
+
+def pixels(path, width, height, time=None):
+    command = ["ffmpeg", "-v", "error"]
+    if time is not None:
+        command += ["-ss", str(time)]
+    command += ["-i", path, "-frames:v", "1", "-vf", f"scale={width}:{height}",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    data = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    if len(data) != width * height * 3:
+        raise SystemExit(f"Incomplete capture: {path}")
+    return data
+
+
+def scene(path, time=None):
+    small = "-small." in path
+    # Scale the left-card scene to the same 151 x 101 frame as the atlas.
+    width, height, left = (520, 350, 21) if small else (504, 319, 17)
+    data = pixels(path, width, height, time)
+    return data, width, left, 42 if small else 34
+
+
+def match_scene(path, expected, atlases):
+    data, width, left, scene_top = scene(path)
+
+    def score(atlas, top, frame):
+        x0, y0 = (frame % 6) * 151, (frame // 6) * 101
+        difference = 0
+        for y in range(3, 98, 6):
+            for x in range(3, 148, 6):
+                capture = ((top + y) * width + left + x) * 3
+                reference = ((y0 + y) * 906 + x0 + x) * 3
+                difference += sum(abs(data[capture + c] - atlas[reference + c]) for c in range(3))
+        return difference / (16 * 25 * 3)
+
+    # Allow for rounding when GPUI scales the scene.
+    best, top = min((score(atlases[expected], y, frame), y)
+                    for y in range(scene_top - 3, scene_top + 4) for frame in range(36))
+    if best > 25:
+        raise SystemExit(f"Crew scene does not match its stage in {path}: {best:.1f}")
+    other = min(score(atlas, top, frame) for stage, atlas in atlases.items()
+                if stage != expected for frame in range(36))
+    if other + 0.5 < best:
+        raise SystemExit(f"Wrong crew stage in {path}: {best:.1f} vs {other:.1f}")
+
+
+stages = {"home": 1, "ready": 2, "glossary": 3, "working": 4,
+          "reviewing": 5, "editing": 6, "verifying": 6, "review": 6, "done": 7}
+images = [path for path in sys.argv[1:] if path.endswith(".png")]
+videos = [path for path in sys.argv[1:] if path.endswith(".mp4")]
+if not images or not videos or len(images) + len(videos) != len(sys.argv[1:]):
+    raise SystemExit("Provide PNG screenshots and MP4 recordings")
+
+atlases = {stage: pixels(f"assets/crew/{stage}.png", 906, 606) for stage in range(1, 8)}
+for path in images:
+    name = os.path.basename(path).removeprefix("journey-").removesuffix(".png").removesuffix("-small")
+    if name not in stages:
+        raise SystemExit(f"Unknown crew stage: {path}")
+    match_scene(path, stages[name], atlases)
+
+for path in videos:
+    first, width, left, top = scene(path, .2)
+    second, _, _, _ = scene(path, .8)
+    # Ignore the text and controls to ensure the illustration itself moves.
+    changed = sum(abs(first[(y * width + x) * 3 + c] - second[(y * width + x) * 3 + c]) > 18
+                  for y in range(top, top + 90) for x in range(left, left + 150) for c in range(3))
+    if changed < 300:
+        raise SystemExit(f"Crew motion not detected in {path}: {changed=}")
+print(f"Crew matched in {len(images)} captures; motion detected in {len(videos)} recordings.")

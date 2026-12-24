@@ -1,0 +1,4429 @@
+mod buddy;
+mod dependencies;
+mod gui_cat;
+mod gui_film;
+mod gui_flow;
+mod gui_studio;
+use gui_flow::Flow;
+mod gui_glossary;
+mod gui_journey;
+mod gui_pages;
+mod gui_review;
+mod gui_settings;
+mod video;
+
+use gpui::{
+    div, prelude::*, px, rgb, size, App, Bounds, Context, Div, FocusHandle, KeyDownEvent, Window,
+    WindowBounds, WindowOptions,
+};
+use gpui_platform::application;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+use subtitle_crew::model::{Mode, ModelTuning, Project};
+use subtitle_crew::{engine, qa, srt};
+
+fn new_gui_project() -> Project {
+    let mut project = Project::default();
+    let settings = &mut project.settings.advanced;
+    settings.select_review(10);
+    settings.enable_memory = true;
+    settings.tuning.temperature = Some(0.2);
+    settings.mode = Mode::Full;
+    settings.translation_mode = Some(Mode::Standard);
+    settings.max_batch_chars = 1100;
+    settings.max_output_tokens = 4096;
+    project
+}
+
+struct Studio {
+    flow: Flow,
+    journey: gui_journey::Journey,
+    show_settings: bool,
+    output_path: Option<String>,
+    preview_frame: Option<Arc<gpui::Image>>,
+    preview_cache: gui_studio::PreviewCache,
+    show_preview: bool,
+    show_flow_details: bool,
+    #[cfg(test)]
+    last_smoke_stage: Option<&'static str>,
+    lookup: gui_film::Lookup,
+    focus: FocusHandle,
+    dependency_status: Option<String>,
+    dependency_running: bool,
+    model_checks: usize,
+    project: Project,
+    selected: usize,
+    show_tools: bool,
+    show_modes: bool,
+    show_tuning: bool,
+    show_v11_changes: bool,
+    no_file: bool,
+    file_title: String,
+    filter: bool,
+    issue_filter: bool,
+    quality_cache: qa::cache::Cache,
+    quality_report: Option<(u64, qa::Report)>,
+    issue_cache: Option<(u64, std::collections::HashSet<usize>)>,
+    undo: Option<Project>,
+    status: String,
+    revision: u64,
+    mode: Mode,
+    job_mode: Option<Arc<Mutex<Mode>>>,
+    cancel: Option<Arc<AtomicBool>>,
+    starting: bool,
+    job_error: bool,
+    suggestions: Vec<qa::ai::Suggestion>,
+    suggestion_prompts: std::collections::HashMap<usize, String>,
+    review_model: String,
+}
+
+fn v11_tuning(options: &subtitle_crew::v11::Options, role: usize) -> &ModelTuning {
+    match role {
+        0 => &options.story_tuning,
+        1 => &options.editor_tuning,
+        _ => &options.judge_tuning,
+    }
+}
+
+fn v11_tuning_mut(options: &mut subtitle_crew::v11::Options, role: usize) -> &mut ModelTuning {
+    match role {
+        0 => &mut options.story_tuning,
+        1 => &mut options.editor_tuning,
+        _ => &mut options.judge_tuning,
+    }
+}
+
+fn apply_job_result(
+    project: &mut Project,
+    versions: &mut std::collections::HashMap<usize, u64>,
+    id: usize,
+    translation: String,
+    source_version: Option<u64>,
+) -> bool {
+    let Some(version) = versions.get(&id).copied() else {
+        return false;
+    };
+    if source_version.is_some_and(|source| source != version.saturating_add(1))
+        || !engine::apply_translation(project, id, version, translation)
+    {
+        versions.remove(&id);
+        return false;
+    }
+    if let Some(cue) = project.cues.iter().find(|cue| cue.id == id) {
+        versions.insert(id, cue.version);
+    }
+    true
+}
+
+fn can_restore_v11(project: &Project, index: usize) -> bool {
+    let Some(record) = project.v11.records.get(index) else {
+        return false;
+    };
+    let Some(cue) = project.cues.iter().find(|cue| cue.id == record.id) else {
+        return false;
+    };
+    if record.outcome != "採用" || cue.locked || cue.translation != record.proposed {
+        return false;
+    }
+    let later: Vec<_> = project.v11.records[index + 1..]
+        .iter()
+        .filter(|item| item.id == record.id && (item.outcome == "採用" || item.outcome == "已還原"))
+        .collect();
+    if later.iter().any(|item| item.outcome != "已還原") {
+        return false;
+    }
+    let mut history = project
+        .history
+        .iter()
+        .rev()
+        .filter(|edit| edit.cue_id == cue.id);
+    let mut version = cue.version;
+    let expected = later
+        .iter()
+        .map(|item| (&item.proposed, &item.original))
+        .chain(
+            later
+                .iter()
+                .rev()
+                .map(|item| (&item.original, &item.proposed)),
+        )
+        .chain(std::iter::once((&record.original, &record.proposed)));
+    for (previous, replacement) in expected {
+        let Some(edit) = history.next() else {
+            return false;
+        };
+        if edit.version.checked_add(1) != Some(version)
+            || &edit.previous != previous
+            || &edit.replacement != replacement
+        {
+            return false;
+        }
+        version = edit.version;
+    }
+    true
+}
+
+fn restore_v11(project: &mut Project, index: usize) -> bool {
+    let Some(record) = project.v11.records.get(index).cloned() else {
+        return false;
+    };
+    if !can_restore_v11(project, index) {
+        return false;
+    }
+    let Some(version) = project
+        .cues
+        .iter()
+        .find(|cue| cue.id == record.id)
+        .map(|cue| cue.version)
+    else {
+        return false;
+    };
+    if !engine::apply_translation(project, record.id, version, record.original) {
+        return false;
+    }
+    project.v11.records[index].outcome = "已還原".into();
+    project.v11.applied = project.v11.applied.saturating_sub(1);
+    true
+}
+
+fn set_chinese_punctuation(project: &mut Project, busy: bool, enabled: bool) -> bool {
+    if busy || project.settings.advanced.postprocess.chinese_punctuation == enabled {
+        return false;
+    }
+    project.settings.advanced.postprocess.chinese_punctuation = enabled;
+    true
+}
+
+fn select_v11_depth(
+    project: &mut Project,
+    deep: bool,
+    independent: bool,
+    ranked: bool,
+    semantic: bool,
+) -> bool {
+    if project.settings.advanced.v11.quality == 0
+        || (
+            project.settings.advanced.v11.deep,
+            project.settings.advanced.v11.independent,
+            project.settings.advanced.v11.ranked,
+            project.settings.advanced.v11.semantic,
+        ) == (deep, independent, ranked, semantic)
+    {
+        return false;
+    }
+    project.settings.advanced.v11.deep = deep;
+    project.settings.advanced.v11.independent = independent;
+    project.settings.advanced.v11.ranked = ranked;
+    project.settings.advanced.v11.semantic = semantic;
+    project.v11.complete = false;
+    true
+}
+
+const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const LOCAL_MODEL: &str = "qwen4-35b-a3b-gsq-rco-q4_k_s";
+const LEGACY_LOCAL_MODEL: &str = "qwen4-35b-a3b-ud-q6_k_xl";
+
+fn may_update_local_model(endpoint: &str, model: &str) -> bool {
+    endpoint == LOCAL_ENDPOINT && model == LOCAL_MODEL
+}
+
+fn next_step(no_file: bool, count: usize, pending: usize) -> &'static str {
+    if no_file || count == 0 {
+        "import"
+    } else if pending > 0 {
+        "start_main"
+    } else {
+        "export"
+    }
+}
+
+fn write_new(path: &str, data: impl AsRef<[u8]>) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(data.as_ref()).map_err(|e| e.to_string())
+}
+
+fn quality(project: &Project) -> qa::Report {
+    qa::cache::Cache::default().refresh(
+        &project.cues,
+        &qa::terms::retained_terms(&project.cues, &project.settings.advanced.terms),
+        &project.settings.advanced.qa_options,
+    )
+}
+
+fn decorate_review_prompt(
+    prompt: &str,
+    model: &str,
+    endpoint: &str,
+    tuning: &subtitle_crew::model::ModelTuning,
+) -> String {
+    format!(
+        "{}\n模型：{}\n服務：{}{}",
+        prompt,
+        model,
+        endpoint,
+        tuning.signature()
+    )
+}
+
+fn review_prompt(project: &Project, id: usize, model: &str) -> Option<String> {
+    let terms = qa::terms::retained_terms(&project.cues, &project.settings.advanced.terms);
+    review_prompt_with_terms(project, id, model, &terms)
+}
+
+fn review_prompt_with_terms(
+    project: &Project,
+    id: usize,
+    model: &str,
+    terms: &[qa::Term],
+) -> Option<String> {
+    let model = if model.is_empty() {
+        &project.settings.model
+    } else {
+        model
+    };
+    let units = qa::review_units(&project.cues);
+    let index = units.iter().position(|unit| unit.contains(&id))?;
+    let chars = serde_json::to_string(&project.settings.advanced.characters).ok()?;
+    qa::ai::prompt(&project.cues, &units, index, terms, &chars)
+        .ok()
+        .map(|prompt| {
+            let prompt = if project.settings.advanced.review_v5 {
+                engine::review_signature_prompt(
+                    &prompt,
+                    &project.cues,
+                    &units[index],
+                    terms,
+                    project.settings.advanced.review_v6,
+                ) + if project.settings.advanced.review_v11 {
+                    "\nreview_v11"
+                } else if project.settings.advanced.review_v10 {
+                    "\nreview_v10"
+                } else if project.settings.advanced.review_v9 {
+                    "\nreview_v9"
+                } else if project.settings.advanced.review_v8 {
+                    "\nreview_v8"
+                } else if project.settings.advanced.review_v7 {
+                    "
+review_v7"
+                } else {
+                    ""
+                }
+            } else {
+                prompt
+            };
+            decorate_review_prompt(
+                &prompt,
+                model,
+                &project.settings.endpoint,
+                &project.settings.advanced.tuning,
+            )
+        })
+}
+
+fn preserve_unresolved(project: &mut Project, unit: &qa::session::UnitResult, model: &str) {
+    if !project.settings.advanced.review_v6 || unit.succeeded {
+        return;
+    }
+    let prompt = unit
+        .ids
+        .first()
+        .and_then(|id| review_prompt(project, *id, model));
+    if let Some(prompt) = prompt {
+        if let Some(saved) = project
+            .review_session
+            .units
+            .iter_mut()
+            .find(|saved| saved.ids == unit.ids)
+        {
+            saved.prompt = qa::session::signature(&prompt);
+            saved.suggestions.clear();
+        }
+    }
+}
+
+fn export_translation(project: &Project) -> Result<String, String> {
+    if project.settings.advanced.review_v9 {
+        let mut copy = subtitle_crew::opencc::finalize(project)?;
+        subtitle_crew::glossary::harmonize(&mut copy)?;
+        Ok(srt::export(&copy.cues, true))
+    } else if project.settings.advanced.review_v6 {
+        Ok(srt::export(
+            &subtitle_crew::opencc::finalize(project)?.cues,
+            true,
+        ))
+    } else {
+        Ok(srt::export(&project.cues, true))
+    }
+}
+
+fn stage_v5(project: &Project, suggestions: &[qa::ai::Suggestion]) -> Option<Project> {
+    let mut staged = project.clone();
+    let terms = qa::terms::retained_terms(&project.cues, &project.settings.advanced.terms);
+    for item in suggestions {
+        let version = staged
+            .cues
+            .iter()
+            .find(|cue| cue.id == item.cue_id)?
+            .version;
+        let (cues, replacement, guard_terms, characters) = if project.settings.advanced.review_v6 {
+            (
+                qa::v6::normalize_cues(&staged.cues).ok()?,
+                subtitle_crew::opencc::to_tw(&item.replacement).ok()?,
+                qa::v6::normalize_terms(&terms).ok()?,
+                qa::v6::normalize_characters(&staged.settings.advanced.characters).ok()?,
+            )
+        } else {
+            (
+                staged.cues.clone(),
+                item.replacement.clone(),
+                terms.clone(),
+                staged.settings.advanced.characters.clone(),
+            )
+        };
+        if qa::guard::validate(&cues, item.cue_id, &replacement, &guard_terms, &characters).is_err()
+            || !engine::apply_translation(
+                &mut staged,
+                item.cue_id,
+                version,
+                item.replacement.clone(),
+            )
+        {
+            return None;
+        }
+    }
+    let (before_cues, after_cues, guard_terms) = if project.settings.advanced.review_v6 {
+        (
+            qa::v6::normalize_cues(&project.cues).ok()?,
+            qa::v6::normalize_cues(&staged.cues).ok()?,
+            qa::v6::normalize_terms(&terms).ok()?,
+        )
+    } else {
+        (project.cues.clone(), staged.cues.clone(), terms)
+    };
+    let before = qa::guard::alignment(&before_cues, &guard_terms);
+    if qa::guard::alignment(&after_cues, &guard_terms)
+        .iter()
+        .any(|finding| {
+            !before
+                .iter()
+                .any(|old| old.cue_id == finding.cue_id && old.code == finding.code)
+        })
+    {
+        return None;
+    }
+    Some(staged)
+}
+
+fn dialog(args: &[&str]) -> Option<String> {
+    let result = Command::new("zenity").args(args).output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&result.stdout)
+            .trim_end_matches(['\n', '\r'])
+            .to_string(),
+    )
+}
+
+fn short_title(text: &str) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(32).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn video_title(path: &Path, track: &video::Track) -> String {
+    format!(
+        "{} · 軌 {}：{}",
+        short_title(&path.file_name().unwrap_or_default().to_string_lossy()),
+        track.index,
+        short_title(&track.label)
+    )
+}
+
+fn choose_track(tracks: &[video::Track]) -> Result<Option<&video::Track>, String> {
+    if tracks.len() == 1 {
+        return Ok(tracks.first());
+    }
+    let mut child = Command::new("zenity")
+        .args([
+            "--list",
+            "--title=選擇影片字幕軌",
+            "--text=請選擇要讀取的字幕",
+            "--column=編號",
+            "--column=字幕軌",
+            "--hide-column=1",
+            "--print-column=1",
+            "--ok-label=讀取字幕",
+            "--cancel-label=取消",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        for track in tracks {
+            writeln!(
+                input,
+                "{}\n軌 {}：{}",
+                track.index,
+                track.index,
+                track.label.replace(['\n', '\r'], " ")
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let index = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| e.to_string())?;
+    tracks
+        .iter()
+        .find(|track| track.index == index)
+        .map(Some)
+        .ok_or_else(|| "字幕軌無效".to_string())
+}
+
+fn edit_text(text: &str) -> Option<String> {
+    edit_named(text, "編輯譯文")
+}
+fn edit_named(text: &str, title: &str) -> Option<String> {
+    let mut child = Command::new("zenity")
+        .args([
+            "--text-info",
+            "--editable",
+            "--title",
+            title,
+            "--width=640",
+            "--height=400",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(text.as_bytes()).ok()?;
+    let result = child.wait_with_output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&result.stdout)
+            .trim_end_matches('\n')
+            .to_string(),
+    )
+}
+
+impl Studio {
+    fn check_dependencies(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if std::env::var_os("SUBTRANS_SMOKE_ENDPOINT").is_some() {
+            return;
+        }
+        if self.dependency_running {
+            return;
+        }
+        self.dependency_running = true;
+        self.dependency_status = Some("正在檢查所需套件…".into());
+        cx.notify();
+        let check = cx
+            .background_executor()
+            .spawn(async { dependencies::missing() });
+        cx.spawn(async move |this, cx| {
+            let missing = check.await;
+            if missing.is_empty() {
+                this.update(cx, |this, cx| {
+                    this.dependency_running = false;
+                    this.dependency_status = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            let install = this.update(cx, |this, cx| {
+                this.dependency_status = Some(format!(
+                    "正在補齊 {}，請在系統視窗授權…",
+                    missing.join("、")
+                ));
+                cx.notify();
+                cx.background_executor()
+                    .spawn(async move { dependencies::install(&missing) })
+            });
+            if let Ok(install) = install {
+                let result = install.await;
+                this.update(cx, |this, cx| {
+                    this.dependency_running = false;
+                    this.dependency_status =
+                        result.err().map(|error| format!("套件安裝未完成：{error}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn dependency_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .text_sm()
+            .text_color(rgb(0xa65e16))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(self.dependency_status.clone().unwrap_or_default()),
+            )
+            .when(
+                !self.dependency_running && self.dependency_status.is_some(),
+                |notice| {
+                    notice.child(
+                        div()
+                            .id("retry_dependencies")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(0xad452a))
+                            .text_color(rgb(0xfffdf9))
+                            .child("重試安裝")
+                            .on_click(cx.listener(|this, _, _, cx| this.check_dependencies(cx))),
+                    )
+                },
+            )
+    }
+
+    fn decide_v5(&mut self, accept: bool) {
+        let Some(id) = self.project.cues.get(self.selected).map(|cue| cue.id) else {
+            return;
+        };
+        let Some(unit) = self
+            .project
+            .review_session
+            .units
+            .iter()
+            .find(|unit| {
+                (unit.succeeded || self.project.settings.advanced.review_v6)
+                    && unit.suggestions.iter().any(|item| item.cue_id == id)
+            })
+            .cloned()
+        else {
+            self.status = "建議已過期，請重新審校".into();
+            return;
+        };
+        if self.cancel.is_some()
+            || self.starting
+            || unit.ids.iter().any(|id| {
+                self.project
+                    .cues
+                    .iter()
+                    .find(|cue| cue.id == *id)
+                    .is_none_or(|cue| cue.locked)
+            })
+            || unit.suggestions.iter().any(|item| {
+                let current = review_prompt(&self.project, item.cue_id, &self.review_model);
+                current.as_ref() != self.suggestion_prompts.get(&item.cue_id)
+                    || !self
+                        .suggestions
+                        .iter()
+                        .any(|active| active.cue_id == item.cue_id)
+                    || self
+                        .project
+                        .cues
+                        .iter()
+                        .find(|cue| cue.id == item.cue_id)
+                        .is_none_or(|cue| cue.locked)
+            })
+        {
+            self.status = "建議已過期或字幕已鎖定，請重新審校".into();
+            return;
+        }
+        let mut staged = if accept {
+            match stage_v5(&self.project, &unit.suggestions) {
+                Some(staged) => staged,
+                None => {
+                    self.status = "整組建議未通過檢查，原譯已保留".into();
+                    return;
+                }
+            }
+        } else {
+            self.project.clone()
+        };
+        let previous = self.project.clone();
+        let decision = if accept {
+            qa::decision::Decision::Accepted
+        } else {
+            qa::decision::Decision::Rejected
+        };
+        for item in &unit.suggestions {
+            staged.review_session.decide(
+                item.clone(),
+                unit.prompt.clone(),
+                unit.model.clone(),
+                decision.clone(),
+            );
+        }
+        self.project = staged;
+        self.preview_cache.invalidate();
+        preserve_unresolved(&mut self.project, &unit, &self.review_model);
+        self.undo = Some(previous);
+        self.restore_review();
+        self.revision += 1;
+        self.status = if accept {
+            "已採用整組建議"
+        } else {
+            "已保留整組原譯"
+        }
+        .into();
+    }
+
+    fn change_tuning(
+        &mut self,
+        change: impl FnOnce(&mut subtitle_crew::model::ModelTuning),
+    ) -> bool {
+        if self.cancel.is_some() || self.starting {
+            return false;
+        }
+        let mut tuning = self.project.settings.advanced.tuning.clone();
+        change(&mut tuning);
+        if tuning == self.project.settings.advanced.tuning {
+            return false;
+        }
+        self.undo = Some(self.project.clone());
+        self.project.settings.advanced.tuning = tuning;
+        self.revision += 1;
+        self.restore_review();
+        true
+    }
+
+    #[cfg(not(test))]
+    fn detect_local_model(&mut self, cx: &mut Context<Self>) {
+        self.model_checks += 1;
+        self.status = "正在確認本機模型".into();
+        let revision = self.revision;
+        let work = cx
+            .background_executor()
+            .spawn(async move { subtitle_crew::film::local_model() });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                this.model_checks -= 1;
+                if this.revision != revision
+                    || this.cancel.is_some()
+                    || this.starting
+                    || !may_update_local_model(
+                        &this.project.settings.endpoint,
+                        &this.project.settings.model,
+                    )
+                {
+                    return;
+                }
+                match result {
+                    Ok(model) => {
+                        this.project.settings.model = model.clone();
+                        this.status = format!("已接上本機模型：{model}");
+                    }
+                    Err(_) => this.status = "找不到本機模型，請檢查服務或手動設定".into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn restore_review(&mut self) {
+        self.review_model = self.project.settings.advanced.review_model.clone();
+        if self.project.settings.endpoint.is_empty()
+            && (self.project.settings.model.is_empty()
+                || self.project.settings.model == LOCAL_MODEL
+                || self.project.settings.model == LEGACY_LOCAL_MODEL)
+        {
+            self.project.settings.endpoint = LOCAL_ENDPOINT.into();
+            if self.project.settings.model.is_empty() {
+                self.project.settings.model = LOCAL_MODEL.into();
+            }
+        }
+        self.suggestions.clear();
+        self.suggestion_prompts.clear();
+        let model = if self.review_model.is_empty() {
+            &self.project.settings.model
+        } else {
+            &self.review_model
+        };
+        let terms =
+            qa::terms::retained_terms(&self.project.cues, &self.project.settings.advanced.terms);
+        for unit in &self.project.review_session.units {
+            if self.project.settings.advanced.review_v5
+                && unit.ids.iter().any(|id| {
+                    self.project
+                        .cues
+                        .iter()
+                        .find(|cue| cue.id == *id)
+                        .is_none_or(|cue| cue.locked)
+                })
+            {
+                continue;
+            }
+            for suggestion in &unit.suggestions {
+                if let Some(prompt) = review_prompt_with_terms(
+                    &self.project,
+                    suggestion.cue_id,
+                    &self.review_model,
+                    &terms,
+                ) {
+                    let signature = qa::session::signature(&prompt);
+                    if unit.model == *model
+                        && unit.prompt == signature
+                        && !self.project.review_session.history.iter().enumerate().any(
+                            |(index, decision)| {
+                                !self.project.review_session.superseded.contains(&index)
+                                    && decision.cue_id == suggestion.cue_id
+                                    && decision.prompt == signature
+                                    && decision.model == *model
+                            },
+                        )
+                    {
+                        self.suggestion_prompts.insert(suggestion.cue_id, prompt);
+                        self.suggestions.push(suggestion.clone());
+                    }
+                }
+            }
+        }
+    }
+    fn start(&mut self, local: bool, cx: &mut Context<Self>) {
+        self.start_job(local, false, cx);
+    }
+    fn start_job(&mut self, local: bool, review_only: bool, cx: &mut Context<Self>) {
+        if self.model_checks > 0
+            && may_update_local_model(
+                &self.project.settings.endpoint,
+                &self.project.settings.model,
+            )
+        {
+            self.status = "正在確認本機模型，請稍候".into();
+            cx.notify();
+            return;
+        }
+        if self.flow.dialog.is_some() || self.cancel.is_some() || self.starting {
+            self.status = "已有工作進行中".into();
+            cx.notify();
+            return;
+        }
+        if review_only
+            && !self
+                .project
+                .cues
+                .iter()
+                .any(|cue| !cue.translation.trim().is_empty())
+        {
+            self.status = "請先翻譯字幕，再進行檢查".into();
+            cx.notify();
+            return;
+        }
+        if (self.project.settings.advanced.review_v9
+            || self.project.settings.advanced.v11.quality > 0)
+            && subtitle_crew::glossary::validate(&self.project.settings.advanced.terms).is_err()
+        {
+            self.status = "字庫有重複或不合法的詞，請編輯字庫".into();
+            cx.notify();
+            return;
+        }
+        if self.project.settings.endpoint.is_empty() || self.project.settings.model.is_empty() {
+            self.status = "請先設定服務網址與模型".into();
+            cx.notify();
+            return;
+        }
+        self.flow.begin();
+        self.starting = true;
+        if self.journey != gui_journey::Journey::Workbench {
+            self.journey = gui_journey::Journey::Working;
+        }
+        cx.notify();
+        self.job_error = false;
+        let snapshot = self.project.clone();
+        #[cfg(test)]
+        let snapshot = if let Some(endpoint) = smoke_endpoint() {
+            let mut snapshot = snapshot;
+            snapshot.settings.endpoint = endpoint;
+            snapshot
+        } else {
+            snapshot
+        };
+        let local_id = if local {
+            match snapshot.cues.get(self.selected) {
+                Some(cue) if !cue.locked => Some(cue.id),
+                _ => {
+                    self.starting = false;
+                    self.status = "請選取未保留的字幕".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let revision = self.revision;
+        let mode = self.mode;
+        let manual_id = snapshot.cues.get(self.selected).map(|cue| cue.id);
+        let review_model = if self.review_model.is_empty() {
+            snapshot.settings.model.clone()
+        } else {
+            self.review_model.clone()
+        };
+        let password = cx.background_executor().spawn({
+            let local = snapshot.settings.endpoint == LOCAL_ENDPOINT;
+            #[cfg(test)]
+            let local = local || std::env::var_os("SUBTRANS_SMOKE_ENDPOINT").is_some();
+            async move {
+                if local {
+                    Some(String::new())
+                } else {
+                    dialog(&["--password", "--title=輸入 API 金鑰"])
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(key) = password.await else {
+                this.update(cx, |this, cx| {
+                    this.starting = false;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            let allowed = this
+                .update(cx, |this, _| {
+                    this.starting = false;
+                    this.revision == revision
+                })
+                .unwrap_or(false);
+            if !allowed {
+                this.update(cx, |this, cx| {
+                    this.status = "資料已變更，請重新開始翻譯".into();
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            let mut snapshot = snapshot;
+            let mut working = snapshot.clone();
+            if let Some(id) = local_id {
+                working.cues.retain(|cue| cue.id == id);
+                if let Some(cue) = working.cues.first_mut() {
+                    cue.translation.clear();
+                }
+            }
+            let mut config = engine::TranslationConfig {
+                endpoint: snapshot.settings.endpoint.clone(),
+                model: snapshot.settings.model.clone(),
+                key: key.clone(),
+                terms: snapshot.settings.advanced.terms.clone(),
+                characters: snapshot.settings.advanced.characters.clone(),
+                summary: snapshot.context_summary(),
+                instructions: snapshot.settings.advanced.instructions.clone(),
+                max_batch_chars: snapshot.settings.advanced.max_batch_chars,
+                max_output_tokens: if (snapshot.settings.advanced.review_v10
+                    || snapshot.settings.advanced.v11.quality > 0)
+                    && snapshot.settings.advanced.max_output_tokens == 2048
+                {
+                    4096
+                } else {
+                    snapshot.settings.advanced.max_output_tokens
+                },
+                review_endpoint: snapshot.settings.endpoint.clone(),
+                review_model,
+                review_key: key,
+                limits: snapshot.settings.advanced.clone(),
+                manual_review: manual_id.into_iter().collect(),
+            };
+            if !review_only
+                && (config.limits.review_v9 || config.limits.v11.quality > 0)
+                && !snapshot.glossary.complete
+            {
+                if local_id.is_some() {
+                    this.update(cx, |this, cx| {
+                        this.status = "請先按上方翻譯，整理全片名詞".into();
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                this.update(cx, |this, cx| {
+                    this.cancel = Some(stop.clone());
+                    this.flow.log("開始掃描全片名詞");
+                    this.status = "正在整理全片名詞，完成後只要確認不確定的詞".into();
+                    cx.notify();
+                })
+                .ok();
+                let cfg = config.clone();
+                let (progress, updates) = std::sync::mpsc::channel();
+                let progress_job = stop.clone();
+                let watch = this.clone();
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    match updates.try_recv() {
+                        Ok((scan, confirming)) => {
+                            let (scan, confirming) =
+                                updates.try_iter().last().unwrap_or((scan, confirming));
+                            if watch
+                                .update(cx, |studio, cx| {
+                                    if studio
+                                        .cancel
+                                        .as_ref()
+                                        .is_some_and(|job| Arc::ptr_eq(job, &progress_job))
+                                    {
+                                        studio.flow.scan = scan;
+                                        studio.flow.confirming = confirming;
+                                        studio.flow.log(format!(
+                                            "字庫掃描 · {scan} 句，待確認 {confirming} 個名詞"
+                                        ));
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                })
+                .detach();
+                let (prepared, outcome) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut p = working;
+                        let outcome = (|| -> Result<(), String> {
+                            subtitle_crew::glossary::scan(
+                                &p.cues,
+                                &mut p.glossary,
+                                &cfg,
+                                &stop,
+                                |book| {
+                                    let _ = progress.send((book.scanned, 0));
+                                    Ok(())
+                                },
+                            )?;
+                            let conflicts = p.glossary.pending.clone();
+                            p.settings.advanced.terms = subtitle_crew::glossary::assemble(
+                                &mut p.glossary,
+                                &p.cues,
+                                &cfg.terms,
+                            )?;
+                            for item in conflicts {
+                                if !p.glossary.pending.iter().any(|x| x.source == item.source) {
+                                    p.glossary.pending.push(item)
+                                }
+                            }
+                            if stop.load(Ordering::Acquire) {
+                                return Err("整理已停止".into());
+                            }
+                            let _ = progress.send((p.glossary.scanned, p.glossary.pending.len()));
+                            gui_glossary::confirm(&mut p)?;
+                            Ok(())
+                        })();
+                        if outcome.is_err() {
+                            p.glossary.complete = false;
+                        }
+                        (p, outcome)
+                    })
+                    .await;
+                let ready = this
+                    .update(cx, |this, cx| {
+                        let stopped = this
+                            .cancel
+                            .take()
+                            .is_some_and(|s| s.load(Ordering::Acquire));
+                        cx.notify();
+                        this.flow.scan = 0;
+                        this.flow.confirming = 0;
+                        if this.revision != revision {
+                            this.status = "專案已改變，請重新整理名詞".into();
+                            return false;
+                        }
+                        if stopped {
+                            this.project.glossary.found = prepared.glossary.found.clone();
+                            this.project.glossary.scanned = prepared.glossary.scanned;
+                            this.flow.log("掃描暫停");
+                            this.flow.stopped = true;
+                            this.status = "已停止，保留掃描進度".into();
+                            return false;
+                        }
+                        this.project.glossary = prepared.glossary.clone();
+                        this.revision += 1;
+                        if let Err(e) = outcome {
+                            #[cfg(test)]
+                            if smoke_endpoint().is_some() {
+                                eprintln!("SMOKE_GLOSSARY_ERROR {e}");
+                            }
+                            this.flow.log("字庫尚未完成");
+                            this.flow.error = Some(e.clone());
+                            this.status = e;
+                            return false;
+                        }
+                        this.flow.log(format!(
+                            "字庫完成 · {} 個詞 → 翻譯",
+                            prepared.settings.advanced.terms.len()
+                        ));
+                        this.project.settings.advanced.terms =
+                            prepared.settings.advanced.terms.clone();
+                        this.restore_review();
+
+                        true
+                    })
+                    .unwrap_or(false);
+                if !ready {
+                    return;
+                }
+                working = prepared;
+                snapshot = working.clone();
+                config.terms = working.settings.advanced.terms.clone();
+                config.limits = working.settings.advanced.clone();
+            }
+            let mut job_versions = snapshot
+                .cues
+                .iter()
+                .map(|cue| (cue.id, cue.version))
+                .collect();
+            let mut skipped_v11 = std::collections::HashSet::new();
+            let mut counts_need_reconcile = false;
+            let shared = Arc::new(Mutex::new(working));
+            let job = if review_only {
+                engine::start_review(shared.clone(), config, mode)
+            } else {
+                engine::start_translation(shared.clone(), config, mode)
+            };
+            this.update(cx, |this, cx| {
+                this.flow.log("準備翻譯");
+                this.flow.translating = Some("準備翻譯");
+                this.cancel = Some(job.cancel.clone());
+                #[cfg(test)]
+                if smoke_endpoint().is_some() {
+                    eprintln!("SMOKE_TRANSLATION_STARTED");
+                }
+                this.job_mode = Some(job.mode.clone());
+                this.status = "翻譯進行中".into();
+                cx.notify();
+            })
+            .ok();
+            let mut displayed_wait = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let mut finished = false;
+                while let Ok(event) = job.events.try_recv() {
+                    this.update(cx, |this, cx| {
+                        match event {
+                            engine::TranslationEvent::Flow {
+                                label,
+                                done,
+                                total,
+                                review,
+                            } => {
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() && label == "故事分析" {
+                                    eprintln!("SMOKE_V11_STORY {done}/{total}");
+                                }
+                                this.flow.update(label, done, total, review);
+                            }
+                            engine::TranslationEvent::TranslationProgress {
+                                translated,
+                                total,
+                                translated_chars,
+                                total_chars,
+                            } => {
+                                if counts_need_reconcile {
+                                    let mut accepted = 0;
+                                    let mut accepted_chars = 0;
+                                    let mut actual_total_chars = 0;
+                                    for cue in &this.project.cues {
+                                        let chars = cue.original.chars().count();
+                                        actual_total_chars += chars;
+                                        if !cue.translation.trim().is_empty() {
+                                            accepted += 1;
+                                            accepted_chars += chars;
+                                        }
+                                    }
+                                    this.flow.translation_counts = Some((
+                                        accepted,
+                                        this.project.cues.len(),
+                                        accepted_chars,
+                                        actual_total_chars,
+                                    ));
+                                } else {
+                                    this.flow.translation_counts =
+                                        Some((translated, total, translated_chars, total_chars));
+                                }
+                            }
+                            engine::TranslationEvent::SmartStage {
+                                stage,
+                                done,
+                                total,
+                                active,
+                            } => match stage {
+                                engine::SmartStage::Editing => {
+                                    this.flow.smart.editing_done = done;
+                                    this.flow.smart.editing_total = total;
+                                    this.flow.smart.editing_active = active;
+                                }
+                                engine::SmartStage::Voting => {
+                                    this.flow.smart.voting_done = done;
+                                    this.flow.smart.voting_total = total;
+                                    this.flow.smart.voting_active = active;
+                                }
+                            },
+                            engine::TranslationEvent::ModelWaiting { active } => {
+                                if active == 0 {
+                                    this.flow.waiting_since = None;
+                                } else if this.flow.waiting_since.is_none() {
+                                    this.flow.waiting_since = Some(std::time::Instant::now());
+                                }
+                            }
+                            engine::TranslationEvent::SmartProgress(progress) => {
+                                this.flow.smart_progress(&progress);
+                            }
+                            engine::TranslationEvent::SmartOutcome(cues, outcome) => {
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!(
+                                        "SMOKE_SMART_OUTCOME {} {} {}",
+                                        outcome.counts.completed,
+                                        outcome.counts.total,
+                                        outcome.counts.failed
+                                    );
+                                }
+                                if outcome.counts.failed > 0 {
+                                    this.job_error = true;
+                                    this.flow.error = Some("部分字幕審校失敗，請重新審校".into());
+                                }
+                                if !job.cancel.load(Ordering::Relaxed)
+                                    && serde_json::to_vec(&cues).ok()
+                                        == serde_json::to_vec(&this.project.cues).ok()
+                                    && serde_json::to_vec(&snapshot.settings).ok()
+                                        == serde_json::to_vec(&this.project.settings).ok()
+                                    && snapshot.settings.endpoint == this.project.settings.endpoint
+                                {
+                                    for proposal in outcome.proposals {
+                                        let valid = cues.iter().any(|cue| {
+                                            cue.id == proposal.id
+                                                && cue.version == proposal.version
+                                                && cue.original == proposal.original
+                                                && cue.translation == proposal.old
+                                                && !cue.locked
+                                        }) && qa::guard::validate(
+                                            &cues,
+                                            proposal.id,
+                                            &proposal.translation,
+                                            &snapshot.settings.advanced.terms,
+                                            &snapshot.settings.advanced.characters,
+                                        )
+                                        .is_ok()
+                                            && qa::v5::speaker_guard(
+                                                &proposal.original,
+                                                &proposal.old,
+                                                &proposal.translation,
+                                                &snapshot.settings.advanced.terms,
+                                            );
+                                        if !valid {
+                                            continue;
+                                        }
+                                        if let Some(prompt) = review_prompt(
+                                            &this.project,
+                                            proposal.id,
+                                            &this.review_model,
+                                        ) {
+                                            let suggestion = qa::ai::Suggestion {
+                                                cue_id: proposal.id,
+                                                evidence: proposal.original,
+                                                reason: "智慧審校建議".into(),
+                                                replacement: proposal.translation,
+                                            };
+                                            let model = if this.review_model.is_empty() {
+                                                this.project.settings.model.clone()
+                                            } else {
+                                                this.review_model.clone()
+                                            };
+                                            this.project.review_session.record(
+                                                qa::session::UnitResult {
+                                                    ids: vec![proposal.id],
+                                                    prompt: qa::session::signature(&prompt),
+                                                    model,
+                                                    succeeded: true,
+                                                    suggestions: vec![suggestion.clone()],
+                                                },
+                                            );
+                                            this.suggestion_prompts.insert(proposal.id, prompt);
+                                            this.suggestions
+                                                .retain(|old| old.cue_id != proposal.id);
+                                            this.suggestions.push(suggestion);
+                                            this.revision += 1;
+                                        }
+                                    }
+                                } else {
+                                    this.status = "字幕已變更，智慧審校結果未套用".into();
+                                    this.job_error = true;
+                                    this.flow.error = Some(this.status.clone());
+                                }
+                            }
+                            engine::TranslationEvent::Applied(id) => {
+                                let updated = shared
+                                    .lock()
+                                    .ok()
+                                    .and_then(|p| p.cues.iter().find(|c| c.id == id).cloned());
+                                if let Some(updated) = updated {
+                                    if apply_job_result(
+                                        &mut this.project,
+                                        &mut job_versions,
+                                        id,
+                                        updated.translation,
+                                        None,
+                                    ) {
+                                        this.undo = None;
+                                        let terms = qa::terms::retained_terms(
+                                            &this.project.cues,
+                                            &this.project.settings.advanced.terms,
+                                        );
+                                        let stale: Vec<_> = this
+                                            .suggestion_prompts
+                                            .iter()
+                                            .filter_map(|(suggestion_id, prompt)| {
+                                                (review_prompt_with_terms(
+                                                    &this.project,
+                                                    *suggestion_id,
+                                                    &this.review_model,
+                                                    &terms,
+                                                )
+                                                .as_deref()
+                                                    != Some(prompt.as_str()))
+                                                .then_some(*suggestion_id)
+                                            })
+                                            .collect();
+                                        this.suggestions.retain(|suggestion| {
+                                            !stale.contains(&suggestion.cue_id)
+                                        });
+                                        this.suggestion_prompts.retain(|suggestion_id, _| {
+                                            !stale.contains(suggestion_id)
+                                        });
+                                        this.revision += 1;
+                                        this.status = format!("已翻譯字幕 #{}", id);
+                                    } else {
+                                        counts_need_reconcile = true;
+                                        this.status = format!("字幕 #{} 已變更，略過過期結果", id);
+                                    }
+                                }
+                            }
+                            engine::TranslationEvent::V11Draft(cue) => {
+                                if apply_job_result(
+                                    &mut this.project,
+                                    &mut job_versions,
+                                    cue.id,
+                                    cue.translation,
+                                    Some(cue.version),
+                                ) {
+                                    this.undo = None;
+                                    this.revision += 1;
+                                    this.restore_review();
+                                    this.status = format!("已翻譯字幕 #{}", cue.id);
+                                } else {
+                                    skipped_v11.insert(cue.id);
+                                    counts_need_reconcile = true;
+                                    this.status = format!("字幕 #{} 已變更，略過過期結果", cue.id);
+                                }
+                            }
+                            engine::TranslationEvent::V11Applied(cue) => {
+                                if apply_job_result(
+                                    &mut this.project,
+                                    &mut job_versions,
+                                    cue.id,
+                                    cue.translation,
+                                    Some(cue.version),
+                                ) {
+                                    this.revision += 1;
+                                    this.status = format!("已改善字幕 #{}", cue.id);
+                                } else {
+                                    skipped_v11.insert(cue.id);
+                                    this.status = format!("字幕 #{} 已變更，略過過期結果", cue.id);
+                                }
+                            }
+                            engine::TranslationEvent::Failed(ids, error) => {
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_JOB_ERROR {error}");
+                                }
+                                this.flow.log(format!("翻譯未完成 · 字幕 {ids:?}"));
+                                this.job_error = true;
+                                this.flow.error = Some(if error == "Language validation failed" {
+                                    "部分譯文未通過語言檢查，請查看「還沒翻」".into()
+                                } else {
+                                    format!("翻譯或審校失敗：{error}")
+                                });
+                                this.status = this.flow.error.clone().unwrap_or_default();
+                            }
+                            engine::TranslationEvent::Finished => {
+                                if let Ok(result) = shared.lock() {
+                                    this.project.runs.extend(
+                                        result.runs.iter().skip(snapshot.runs.len()).cloned(),
+                                    );
+                                    this.project.batches.extend(
+                                        result.batches.iter().skip(snapshot.batches.len()).cloned(),
+                                    );
+                                    this.project.memory = result.memory.clone();
+                                    this.project.v11 = result.v11.clone();
+                                    if snapshot.settings.advanced.v11.quality > 0 {
+                                        this.revision += 1;
+                                    }
+                                    for record in &mut this.project.v11.records {
+                                        if skipped_v11.contains(&record.id)
+                                            && record.outcome == "採用"
+                                        {
+                                            record.outcome = "已變更，未套用".into();
+                                        }
+                                    }
+                                    this.project.v11.applied = this
+                                        .project
+                                        .v11
+                                        .records
+                                        .iter()
+                                        .filter(|record| record.outcome == "採用")
+                                        .count();
+                                    for id in &skipped_v11 {
+                                        if !this.project.v11.pending.contains(id) {
+                                            this.project.v11.pending.push(*id);
+                                        }
+                                    }
+
+                                    if snapshot.settings.advanced.v11.quality > 0
+                                        && !result.v11.error.is_empty()
+                                    {
+                                        this.flow.error = Some(result.v11.error.clone());
+                                        this.job_error = true;
+                                    }
+                                    #[cfg(test)]
+                                    if smoke_endpoint().is_some() && result.v11.complete {
+                                        eprintln!("SMOKE_V11_COMPLETE");
+                                    }
+                                    if snapshot.settings.advanced.v11.quality > 0
+                                        && result.v11.complete
+                                    {
+                                        this.flow.log(format!(
+                                            "改善完成 · 修改 {} 句，{} 句待確認",
+                                            result.v11.applied,
+                                            result.v11.pending.len()
+                                        ));
+                                    }
+                                    if snapshot.settings.advanced.review_v9
+                                        || snapshot.settings.advanced.v11.quality > 0
+                                    {
+                                        this.project.glossary = result.glossary.clone();
+                                    }
+                                }
+                                let stopped = this
+                                    .cancel
+                                    .take()
+                                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_TRANSLATION_FINISHED");
+                                }
+                                this.flow.stopped = stopped;
+                                this.flow.waiting_since = None;
+                                let left = this
+                                    .project
+                                    .cues
+                                    .iter()
+                                    .filter(|c| c.translation.trim().is_empty())
+                                    .count();
+                                this.flow.log(format!(
+                                    "{} · 已翻 {} 句，未翻 {left} 句",
+                                    if stopped { "已停止" } else { "工作結束" },
+                                    this.project.cues.len() - left
+                                ));
+                                if (stopped || this.job_error || this.flow.error.is_some())
+                                    && (this.flow.reviewing || review_only)
+                                {
+                                    this.flow.review_restart_needed = true;
+                                    this.project.review_session.needs_resume = true;
+                                }
+                                if review_only
+                                    && !stopped
+                                    && !this.job_error
+                                    && this.flow.error.is_none()
+                                {
+                                    this.flow.review_restart_needed = false;
+                                    this.project.review_session.needs_resume = false;
+                                }
+                                this.flow.translating = None;
+                                this.flow.reviewing = false;
+                                this.job_mode = None;
+                                if stopped {
+                                    this.status = "工作已停止，完成的部分已保留".into();
+                                } else if let Some(error) = &this.flow.error {
+                                    this.status = error.clone();
+                                } else if !this.job_error {
+                                    this.status = if this
+                                        .project
+                                        .cues
+                                        .iter()
+                                        .all(|cue| !cue.translation.trim().is_empty())
+                                    {
+                                        if this.project.settings.advanced.review_v9
+                                            && !this.project.glossary.pending.is_empty()
+                                        {
+                                            "翻完了！按「核對名詞」看新發現的詞"
+                                        } else {
+                                            "翻譯結束，請看上方的確認進度"
+                                        }
+                                    } else {
+                                        "翻譯已結束，還有字幕沒翻完，可以繼續翻譯"
+                                    }
+                                    .into();
+                                }
+                                let restart_review = !review_only
+                                    && !stopped
+                                    && !this.job_error
+                                    && this.flow.error.is_none()
+                                    && left == 0
+                                    && (this.flow.review_restart_needed
+                                        || this.project.review_session.needs_resume);
+                                if restart_review {
+                                    this.start_job(false, true, cx);
+                                }
+                                if this.journey == gui_journey::Journey::Working
+                                    && !restart_review
+                                    && !this.flow.review_restart_needed
+                                    && !this.project.review_session.needs_resume
+                                    && !stopped
+                                    && this.flow.error.is_none()
+                                    && !this.job_error
+                                    && left == 0
+                                {
+                                    let issues = gui_review::issue_ids(
+                                        &this.project,
+                                        &quality(&this.project),
+                                        &this.suggestions,
+                                        &this.suggestion_prompts,
+                                        &this.review_model,
+                                    );
+                                    this.journey = gui_journey::completed_journey(
+                                        left,
+                                        issues.len(),
+                                        this.project.cues.is_empty()
+                                            || !this.project.glossary.pending.is_empty(),
+                                    );
+                                }
+                                finished = true;
+                            }
+                            engine::TranslationEvent::Review {
+                                suggestions,
+                                unresolved,
+                                ids,
+                                prompt,
+                                model,
+                                fingerprint: _,
+                            } => {
+                                if this
+                                    .cancel
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                                {
+                                    return;
+                                }
+                                let decorated = decorate_review_prompt(
+                                    &prompt,
+                                    &model,
+                                    &snapshot.settings.endpoint,
+                                    &snapshot.settings.advanced.tuning,
+                                );
+                                if review_only
+                                    && this.project.review_session.completed(
+                                        &ids,
+                                        &qa::session::signature(&decorated),
+                                        &model,
+                                    )
+                                {
+                                    return;
+                                }
+                                if model
+                                    == if this.review_model.is_empty() {
+                                        this.project.settings.model.clone()
+                                    } else {
+                                        this.review_model.clone()
+                                    }
+                                    && ids
+                                        .first()
+                                        .and_then(|id| {
+                                            review_prompt(&this.project, *id, &this.review_model)
+                                        })
+                                        .as_deref()
+                                        == Some(decorated.as_str())
+                                {
+                                    if this.project.settings.advanced.review_v5 {
+                                        let signature = qa::session::signature(&decorated);
+                                        this.project
+                                            .review_session
+                                            .supersede(&ids, &signature, &model);
+                                    }
+                                    this.project.review_session.record(qa::session::UnitResult {
+                                        ids,
+                                        prompt: qa::session::signature(&decorated),
+                                        model,
+                                        succeeded: unresolved.is_empty(),
+                                        suggestions: suggestions.clone(),
+                                    });
+                                    for suggestion in suggestions {
+                                        this.suggestion_prompts
+                                            .insert(suggestion.cue_id, decorated.clone());
+                                        this.suggestions
+                                            .retain(|old| old.cue_id != suggestion.cue_id);
+                                        this.suggestions.push(suggestion);
+                                    }
+                                    this.flow.failed += usize::from(!unresolved.is_empty());
+                                    this.status = if unresolved.is_empty() {
+                                        "審校結果已記錄"
+                                    } else {
+                                        "部分審校結果仍待確認"
+                                    }
+                                    .into();
+                                    this.revision += 1;
+                                } else {
+                                    this.status = "審校結果已過期，未套用".into();
+                                    this.job_error = true;
+                                    this.flow.error = Some(this.status.clone());
+                                }
+                            }
+                            engine::TranslationEvent::ReviewFailed {
+                                ids,
+                                prompt,
+                                model,
+                                fingerprint: _,
+                                error,
+                            } => {
+                                if this
+                                    .cancel
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                                {
+                                    return;
+                                }
+                                let decorated = decorate_review_prompt(
+                                    &prompt,
+                                    &model,
+                                    &snapshot.settings.endpoint,
+                                    &snapshot.settings.advanced.tuning,
+                                );
+                                if model
+                                    == if this.review_model.is_empty() {
+                                        this.project.settings.model.clone()
+                                    } else {
+                                        this.review_model.clone()
+                                    }
+                                    && ids
+                                        .first()
+                                        .and_then(|id| {
+                                            review_prompt(&this.project, *id, &this.review_model)
+                                        })
+                                        .as_deref()
+                                        == Some(decorated.as_str())
+                                {
+                                    this.project.review_session.record(qa::session::UnitResult {
+                                        ids,
+                                        prompt: qa::session::signature(&decorated),
+                                        model,
+                                        succeeded: false,
+                                        suggestions: vec![],
+                                    });
+                                    this.revision += 1;
+                                }
+                                this.job_error = true;
+                                this.flow.log("這組審校失敗");
+                                this.flow.failed += 1;
+                                this.status = format!("審校失敗：{}", error);
+                                this.flow.error = Some(this.status.clone());
+                            }
+                            engine::TranslationEvent::Skipped(_)
+                            | engine::TranslationEvent::BatchTrace { .. } => {}
+                            engine::TranslationEvent::Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                cost_usd,
+                                complete,
+                            } => {
+                                this.status = if complete {
+                                    format!(
+                                        "用量：輸入 {} / 輸出 {} tokens · ${:.4}",
+                                        prompt_tokens, completion_tokens, cost_usd
+                                    )
+                                } else {
+                                    "用量不完整，成本未知".into()
+                                };
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                if finished {
+                    break;
+                }
+                this.update(cx, |this, cx| {
+                    let seconds = this
+                        .flow
+                        .waiting_since
+                        .map(|since| since.elapsed().as_secs());
+                    if seconds != displayed_wait {
+                        displayed_wait = seconds;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn set_review_model(&mut self, cx: &mut Context<Self>) {
+        if self.cancel.is_some() || self.starting {
+            self.status = "工作進行中，請稍後再更換審校模型".into();
+            cx.notify();
+            return;
+        }
+        let current = self.review_model.clone();
+        let revision = self.revision;
+        let work = cx.background_executor().spawn(async move {
+            dialog(&[
+                "--entry",
+                "--title=審校模型",
+                "--text=留空時使用翻譯模型",
+                "--entry-text",
+                &current,
+            ])
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(model) = work.await {
+                this.update(cx, |this, cx| {
+                    if this.revision != revision || this.cancel.is_some() || this.starting {
+                        return;
+                    }
+                    this.project.settings.advanced.review_model = model;
+                    this.revision += 1;
+                    this.restore_review();
+                    this.status = "已更新審校模型".into();
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        self.action_path(action, None, cx);
+    }
+
+    fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if (self.cancel.is_some() || self.starting)
+            && matches!(
+                action,
+                "open"
+                    | "import"
+                    | "video"
+                    | "choose"
+                    | "translation"
+                    | "series_in"
+                    | "series_out"
+                    | "edit_names"
+                    | "glossary"
+            )
+        {
+            self.status = "請先取消翻譯並等候結束，再更換字幕或專案".into();
+            cx.notify();
+            return;
+        }
+        if self.flow.dialog.is_some() {
+            return;
+        }
+        if self.no_file
+            && matches!(
+                action,
+                "series_in" | "series_out" | "edit_names" | "glossary"
+            )
+        {
+            self.status = "請先開啟影片或字幕檔".into();
+            cx.notify();
+            return;
+        }
+        let project = self.project.clone();
+        let selected = self.selected;
+        let review_model = self.review_model.clone();
+        let revision = self.revision;
+        let suggested = format!(
+            "--filename={}",
+            gui_journey::suggested_filename(&self.file_title)
+        );
+        let (station, task) = match action {
+            "video" | "choose" => (0, "選影片或字幕"),
+            "open" => (0, "開啟進度"),
+            "import" => (0, "選原文字幕"),
+            "translation" => (2, "對齊已有譯文"),
+            "series_in" | "series_out" | "edit_names" | "glossary" => (1, "整理字庫"),
+            "edit" | "batch" => (4, "修改譯文"),
+            "report" => (4, "整理品質報告"),
+            "original" => (0, "另存原文字幕"),
+            "save" => (5, "儲存工作進度"),
+            "export" => (5, "選擇字幕存放位置"),
+            _ => (2, "調整設定"),
+        };
+        self.flow.log(task);
+        self.flow.dialog = Some((station, task));
+        cx.notify();
+        let (progress, updates) = std::sync::mpsc::channel();
+        let (basename, selected_file) = std::sync::mpsc::channel();
+        let (output_sender, output_receiver) = std::sync::mpsc::channel();
+        let (kind_sender, kind_receiver) = std::sync::mpsc::channel();
+        let (preview_sender, preview_receiver) = std::sync::mpsc::channel();
+        let work = cx.background_executor().spawn(async move {
+            let chosen = if action == "choose" {
+                path.or_else(|| dialog(&["--file-selection", "--title=選擇影片或字幕檔"]))
+            } else {
+                path
+            };
+            let action = if action == "choose" {
+                match chosen.as_ref() {
+                    Some(p)
+                        if Path::new(p)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt")) =>
+                    {
+                        "import"
+                    }
+                    Some(_) => "video",
+                    None => return None,
+                }
+            } else {
+                action
+            };
+            let _ = kind_sender.send(action);
+            if matches!(action, "import" | "open")
+                && project
+                    .cues
+                    .iter()
+                    .any(|cue| !cue.translation.trim().is_empty() || cue.locked)
+                && !Command::new("zenity")
+                    .args([
+                        "--question",
+                        "--title=更換字幕",
+                        "--text=換檔會關閉目前字幕，還沒存的修改會消失。",
+                        "--ok-label=換檔",
+                        "--cancel-label=先不換",
+                        "--default-cancel",
+                    ])
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+            match action {
+                "series_in" | "series_out" | "edit_names" | "glossary" => {
+                    Some(gui_glossary::action(project, action))
+                }
+                "open" => dialog(&["--file-selection", "--title=開啟專案"]).map(|p| {
+                    engine::load(Path::new(&p)).map(|v| {
+                        (
+                            Some(v),
+                            format!(
+                                "已開啟 {}",
+                                Path::new(&p)
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ),
+                        )
+                    })
+                }),
+                "save" => dialog(&["--file-selection", "--save", "--title=儲存專案"]).map(|p| {
+                    engine::save(Path::new(&p), &project).map(|()| (None, "已儲存專案".to_string()))
+                }),
+                "import" => chosen
+                    .or_else(|| dialog(&["--file-selection", "--title=匯入原文 SRT"]))
+                    .map(|p| {
+                        let _ = basename.send(gui_film::basename(Path::new(&p)));
+                        fs::read_to_string(&p)
+                            .map_err(|e| e.to_string())
+                            .and_then(|data| srt::parse(&data))
+                            .map(|cues| {
+                                (
+                                    Some(Project {
+                                        cues,
+                                        settings: gui_glossary::fresh(
+                                            project.settings,
+                                            project.glossary.complete
+                                                || project.glossary.scanned > 0,
+                                        ),
+                                        ..Default::default()
+                                    }),
+                                    format!(
+                                        "已開啟 {}",
+                                        Path::new(&p)
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                    ),
+                                )
+                            })
+                    }),
+                "video" => chosen
+                    .or_else(|| dialog(&["--file-selection", "--title=選擇含有內嵌字幕的影片"]))
+                    .and_then(|p| {
+                        let path = Path::new(&p);
+                        let result = (|| {
+                            let _ = progress.send("尋找影片字幕軌");
+                            let tracks = video::tracks(path)?;
+                            if tracks.is_empty() {
+                                return Err("影片沒有可用的字幕軌".to_string());
+                            }
+                            let _ = progress.send("選擇要翻的字幕軌");
+                            let Some(track) = choose_track(&tracks)? else {
+                                return Ok(None);
+                            };
+                            let _ = progress.send("取出影片字幕");
+                            let cues = video::extract(path, track)?;
+                            if project
+                                .cues
+                                .iter()
+                                .any(|cue| !cue.translation.trim().is_empty() || cue.locked)
+                                && !Command::new("zenity")
+                                    .args([
+                                        "--question",
+                                        "--title=更換影片",
+                                        "--text=換影片會關閉目前字幕，還沒存的修改會消失。",
+                                        "--ok-label=換影片",
+                                        "--cancel-label=先不換",
+                                        "--default-cancel",
+                                    ])
+                                    .status()
+                                    .map(|status| status.success())
+                                    .unwrap_or(false)
+                            {
+                                return Ok(None);
+                            }
+                            if let Ok(frame) = Command::new("ffmpeg")
+                                .args(["-v", "error", "-i"])
+                                .arg(path)
+                                .args([
+                                    "-frames:v",
+                                    "1",
+                                    "-vf",
+                                    "scale=960:-2",
+                                    "-f",
+                                    "image2pipe",
+                                    "-vcodec",
+                                    "png",
+                                    "-",
+                                ])
+                                .output()
+                            {
+                                if frame.status.success() && !frame.stdout.is_empty() {
+                                    let _ = preview_sender.send(frame.stdout);
+                                }
+                            }
+                            let title = video_title(path, track);
+                            let _ = basename.send(gui_film::basename(path));
+                            Ok(Some((
+                                Some(Project {
+                                    cues,
+                                    settings: gui_glossary::fresh(
+                                        project.settings,
+                                        project.glossary.complete || project.glossary.scanned > 0,
+                                    ),
+                                    ..Default::default()
+                                }),
+                                format!("已開啟 {}", title),
+                            )))
+                        })();
+                        match result {
+                            Ok(Some(value)) => Some(Ok(value)),
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    }),
+                "original" => {
+                    dialog(&["--file-selection", "--save", "--title=另存原文字幕"]).map(|p| {
+                        write_new(&p, srt::export(&project.cues, false))
+                            .map(|()| (None, "已儲存原文字幕".to_string()))
+                    })
+                }
+                "translation" => dialog(&["--file-selection", "--title=匯入譯文 SRT"]).map(|p| {
+                    fs::read_to_string(p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|data| {
+                            let mut updated = project;
+                            srt::pair_translation(&mut updated.cues, &data)?;
+                            Ok((Some(updated), "已匯入譯文字幕".to_string()))
+                        })
+                }),
+                "export" => dialog(&[
+                    "--file-selection",
+                    "--save",
+                    "--title=輸出譯文 SRT",
+                    &suggested,
+                ])
+                .and_then(|p| {
+                    if project
+                        .cues
+                        .iter()
+                        .any(|cue| cue.translation.trim().is_empty())
+                        && !Command::new("zenity")
+                            .args([
+                                "--question",
+                                "--title=字幕尚未完成",
+                                "--text=仍有未翻譯字幕，確定輸出？",
+                            ])
+                            .status()
+                            .map(|status| status.success())
+                            .unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    if project.settings.advanced.review_v6 {
+                        let _ = progress.send("轉成繁中，核對譯名");
+                    }
+                    Some(export_translation(&project).and_then(|text| {
+                        let _ = progress.send("寫入字幕檔");
+                        write_new(&p, text).map(|()| {
+                            let _ = output_sender.send(p.clone());
+                            let message = if project.settings.advanced.review_v6 {
+                                "已存檔，鎖定字幕保留原樣"
+                            } else {
+                                "字幕已存檔"
+                            };
+                            (None, message.to_string())
+                        })
+                    }))
+                }),
+                "report" => {
+                    dialog(&["--file-selection", "--save", "--title=儲存品質報告"]).map(|p| {
+                        let result = quality(&project);
+                        let mut progress = qa::report::ReviewProgress {
+                            model: if review_model.is_empty() {
+                                project.settings.model.clone()
+                            } else {
+                                review_model.clone()
+                            },
+                            ..Default::default()
+                        };
+                        let terms = qa::terms::retained_terms(
+                            &project.cues,
+                            &project.settings.advanced.terms,
+                        );
+                        for ids in qa::review_units(&project.cues) {
+                            if !ids.iter().any(|id| {
+                                project
+                                    .cues
+                                    .iter()
+                                    .any(|cue| cue.id == *id && !cue.translation.trim().is_empty())
+                            }) {
+                                continue;
+                            }
+                            progress.eligible += 1;
+                            if let Some(prompt) = ids.first().and_then(|id| {
+                                review_prompt_with_terms(&project, *id, &review_model, &terms)
+                            }) {
+                                let signature = qa::session::signature(&prompt);
+                                if let Some(unit) =
+                                    project.review_session.units.iter().find(|unit| {
+                                        unit.ids == ids
+                                            && unit.prompt == signature
+                                            && unit.model == progress.model
+                                    })
+                                {
+                                    progress.attempted += 1;
+                                    if unit.succeeded {
+                                        progress.succeeded += 1;
+                                    } else {
+                                        progress.failed += 1;
+                                    }
+                                }
+                            }
+                        }
+                        progress.pending = progress.eligible.saturating_sub(progress.succeeded);
+                        if !project.runs.is_empty() && project.runs.iter().all(|run| run.complete) {
+                            progress.input_tokens =
+                                Some(project.runs.iter().map(|run| run.prompt_tokens).sum());
+                            progress.output_tokens =
+                                Some(project.runs.iter().map(|run| run.completion_tokens).sum());
+                            progress.estimated_cost =
+                                Some(project.runs.iter().map(|run| run.cost_usd).sum());
+                        }
+                        let summary = qa::report::summarize(&result, progress);
+                        let mut report = format!(
+                            "字幕品質報告\n字幕：{}　已翻譯：{}\n\n",
+                            summary.total, summary.translated
+                        );
+                        for finding in result.findings {
+                            report.push_str(&format!("#{}：{}\n", finding.cue_id, finding.detail));
+                        }
+                        let terminology = project.settings.advanced.review_v5.then(|| {
+                            qa::report::terminology_text(
+                                &project.cues,
+                                &project.settings.advanced.terms,
+                            )
+                        });
+                        let output = if p.to_lowercase().ends_with(".json") {
+                            let mut value =
+                                serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+                            if let (Some(object), Some(terminology)) =
+                                (value.as_object_mut(), terminology)
+                            {
+                                object.insert("terminology".into(), terminology.into());
+                            }
+                            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+                        } else {
+                            if let Some(terminology) = terminology {
+                                report.push_str(&terminology);
+                            }
+                            report
+                        };
+                        write_new(&p, output).map(|()| (None, "已輸出品質報告".to_string()))
+                    })
+                }
+                "batch" => dialog(&[
+                    "--forms",
+                    "--title=批次取代",
+                    "--separator=|",
+                    "--add-entry=尋找",
+                    "--add-entry=取代為",
+                ])
+                .and_then(|input| {
+                    let (from, to) = input.split_once('|')?;
+                    if from.is_empty() {
+                        return Some(Err("尋找文字不可為空".into()));
+                    }
+                    let changes: Vec<_> = project
+                        .cues
+                        .iter()
+                        .filter(|c| !c.locked && c.translation.contains(from))
+                        .map(|c| {
+                            (
+                                c.id,
+                                c.version,
+                                c.translation.replace(from, to),
+                                c.translation.clone(),
+                            )
+                        })
+                        .collect();
+                    let preview = changes
+                        .iter()
+                        .map(|(id, _, new, old)| format!("#{}\n{}\n→ {}", id, old, new))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if changes.is_empty() {
+                        return Some(Err("沒有符合的字幕".into()));
+                    }
+                    let confirmed = Command::new("zenity")
+                        .args([
+                            "--question",
+                            "--title=確認批次修改",
+                            "--width=650",
+                            "--text",
+                            &preview,
+                        ])
+                        .status()
+                        .ok()?
+                        .success();
+                    if !confirmed {
+                        return None;
+                    }
+                    let mut updated = project;
+                    for (id, version, replacement, _) in changes {
+                        if !engine::apply_translation(&mut updated, id, version, replacement) {
+                            return Some(Err("字幕已保留、資料過期或版本已達上限".into()));
+                        }
+                    }
+                    Some(Ok((Some(updated), "已套用批次修改".to_string())))
+                }),
+                "edit" => project
+                    .cues
+                    .get(selected)
+                    .and_then(|cue| edit_text(&cue.translation))
+                    .map(|text| {
+                        let mut updated = project;
+                        let cue = updated.cues[selected].clone();
+                        if !engine::apply_translation(&mut updated, cue.id, cue.version, text) {
+                            return Err("字幕已保留或資料過期".into());
+                        }
+                        Ok((Some(updated), "已更新譯文".to_string()))
+                    }),
+                "advanced_import" => {
+                    dialog(&["--file-selection", "--title=匯入進階設定"]).map(|path| {
+                        fs::read_to_string(path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(
+                                    &text,
+                                )
+                                .map_err(|e| e.to_string())
+                            })
+                            .and_then(|advanced| {
+                                advanced.tuning.validate()?;
+                                Ok(advanced)
+                            })
+                            .map(|advanced| {
+                                let mut updated = project;
+                                updated.settings.advanced = advanced;
+                                (Some(updated), "已匯入進階設定".to_string())
+                            })
+                    })
+                }
+                "advanced_export" => {
+                    dialog(&["--file-selection", "--save", "--title=匯出進階設定"]).map(|path| {
+                        serde_json::to_string_pretty(&project.settings.advanced)
+                            .map_err(|e| e.to_string())
+                            .and_then(|data| write_new(&path, data))
+                            .map(|()| (None, "已匯出進階設定".to_string()))
+                    })
+                }
+                "advanced" => edit_text(
+                    &serde_json::to_string_pretty(&project.settings.advanced).unwrap_or_default(),
+                )
+                .map(|text| {
+                    serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&text)
+                        .map_err(|e| e.to_string())
+                        .and_then(|advanced| {
+                            advanced.tuning.validate()?;
+                            Ok(advanced)
+                        })
+                        .map(|advanced| {
+                            let mut updated = project;
+                            updated.settings.advanced = advanced;
+                            (Some(updated), "已更新進階設定".to_string())
+                        })
+                }),
+                "local" => Some(subtitle_crew::film::local_model().map(|model| {
+                    let mut updated = project;
+                    updated.settings.endpoint = LOCAL_ENDPOINT.into();
+                    updated.settings.model = model.clone();
+                    (Some(updated), format!("已接上本機模型：{model}"))
+                })),
+                "v11_story_model" | "v11_editor_model" | "v11_judge_model" => {
+                    let current = match action {
+                        "v11_story_model" => &project.settings.advanced.v11.story_model,
+                        "v11_editor_model" => &project.settings.advanced.v11.editor_model,
+                        _ => &project.settings.advanced.v11.judge_model,
+                    };
+                    dialog(&[
+                        "--entry",
+                        "--title=設定模型",
+                        "--text=留空沿用翻譯模型",
+                        "--entry-text",
+                        current,
+                    ])
+                    .map(|model| {
+                        let mut updated = project;
+                        match action {
+                            "v11_story_model" => &mut updated.settings.advanced.v11.story_model,
+                            "v11_editor_model" => &mut updated.settings.advanced.v11.editor_model,
+                            _ => &mut updated.settings.advanced.v11.judge_model,
+                        }
+                        .clone_from(&model);
+                        Ok((Some(updated), "已更新模型".to_string()))
+                    })
+                }
+                "settings" => dialog(&[
+                    "--forms",
+                    "--title=模型設定",
+                    "--text=請輸入服務網址與模型名稱",
+                    "--separator=|",
+                    "--add-entry=服務網址",
+                    "--add-entry=模型名稱",
+                ])
+                .map(|text| {
+                    let mut updated = project;
+                    let (endpoint, model) = text.split_once('|').unwrap_or((&text, ""));
+                    updated.settings.endpoint = endpoint.to_string();
+                    updated.settings.model = model.to_string();
+                    Ok((Some(updated), "已更新模型設定".to_string()))
+                }),
+                _ => None,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                match updates.try_recv() {
+                    Ok(label) => {
+                        this.update(cx, |this, cx| {
+                            this.flow.log(label);
+                            this.flow.dialog = Some((station, label));
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            let result = work.await;
+            let action = kind_receiver.try_recv().unwrap_or(action);
+            this.update(cx, |this, cx| {
+                this.flow.dialog = None;
+                if let Some(result) = result {
+                    match result {
+                        Ok((Some(project), message))
+                            if this.revision == revision
+                                && !(matches!(
+                                    action,
+                                    "video" | "series_in" | "glossary" | "edit_names"
+                                ) && (this.cancel.is_some() || this.starting)) =>
+                        {
+                            this.undo = Some(this.project.clone());
+                            this.project = project;
+                            this.preview_cache.invalidate();
+                            if matches!(action, "open" | "import" | "video") {
+                                this.flow = Flow::default();
+                                this.flow.log(format!(
+                                    "{} · 讀入 {} 句",
+                                    if action == "video" {
+                                        "取出影片字幕"
+                                    } else if action == "open" {
+                                        "開啟進度"
+                                    } else {
+                                        "開啟字幕"
+                                    },
+                                    this.project.cues.len()
+                                ));
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_FILE_LOADED");
+                                }
+                                this.no_file = false;
+                                this.job_error = false;
+                                this.output_path = None;
+                                this.preview_frame =
+                                    preview_receiver.try_recv().ok().map(|bytes| {
+                                        Arc::new(gpui::Image::from_bytes(
+                                            gpui::ImageFormat::Png,
+                                            bytes,
+                                        ))
+                                    });
+                                this.file_title = message.clone();
+                                this.lookup = gui_film::Lookup::new(
+                                    selected_file.try_recv().unwrap_or_default(),
+                                );
+                                this.undo = None;
+                                this.filter = false;
+                                this.issue_filter = false;
+                                this.selected = 0;
+                            }
+                            if matches!(
+                                action,
+                                "open"
+                                    | "settings"
+                                    | "import"
+                                    | "video"
+                                    | "series_in"
+                                    | "edit_names"
+                                    | "glossary"
+                            ) {
+                                this.restore_review();
+                            }
+                            this.mode = this.project.settings.advanced.mode;
+                            if this.filter {
+                                this.selected = this
+                                    .project
+                                    .cues
+                                    .iter()
+                                    .position(|c| c.translation.is_empty())
+                                    .unwrap_or(this.project.cues.len());
+                            } else if this.selected >= this.project.cues.len() {
+                                this.selected = 0;
+                            }
+                            this.revision += 1;
+                            if matches!(action, "open" | "import" | "video" | "glossary")
+                                && this.journey != gui_journey::Journey::Workbench
+                            {
+                                this.journey = this.current_journey();
+                            }
+                            #[cfg(not(test))]
+                            if matches!(action, "import" | "video")
+                                && may_update_local_model(
+                                    &this.project.settings.endpoint,
+                                    &this.project.settings.model,
+                                )
+                            {
+                                this.detect_local_model(cx);
+                            }
+                            this.flow.error = None;
+                            this.flow.stopped = false;
+                            this.status = message;
+                        }
+                        Ok((Some(_), _)) => this.status = "資料已變更，操作結果未套用".into(),
+                        Ok((None, message)) => {
+                            if action == "export" {
+                                this.output_path = output_receiver.try_recv().ok();
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_JOURNEY exported");
+                                }
+                                this.flow.log("字幕檔寫入成功");
+                                this.flow.exported = Some(revision);
+                                if this.revision == revision && this.cancel.is_none() {
+                                    this.flow.stopped = false;
+                                    this.flow.error = None;
+                                }
+                            }
+                            this.status = message;
+                        }
+                        Err(error) => {
+                            this.flow.log(format!("{task} · 失敗"));
+                            this.status = format!("操作失敗：{}", error);
+                        }
+                    }
+                } else {
+                    this.flow.log(format!("{task} · 已取消"));
+                    this.status = format!("已取消{task}");
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for Studio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_settings {
+            return self.settings_page(cx);
+        }
+        if self.lookup.open() {
+            return self.film_page(cx);
+        }
+        if self.journey != gui_journey::Journey::Workbench {
+            return self.journey_render(window, cx);
+        }
+        if self.no_file {
+            return div()
+                .size_full()
+                .track_focus(&self.focus)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0xfaf3e7))
+                .text_color(rgb(0x432d26))
+                .font_family("Noto Sans CJK TC")
+                .child(
+                    div()
+                        .w(px(1120.))
+                        .max_w_full()
+                        .p_8()
+                        .rounded_lg()
+                        .bg(rgb(0xfffdf9))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_4()
+                        .child(buddy::buddy(80.))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("把影片字幕翻成繁中"),
+                        )
+                        .child(self.flow_strip(0, 0, cx))
+                        .child(
+                            div().flex().gap_2().children(
+                                [(10, "第十版 完整流程"), (11, "第十一版 智慧審校")]
+                                    .into_iter()
+                                    .map(|(version, label)| {
+                                        div()
+                                            .id(("home_review_version", usize::from(version)))
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(
+                                                if self.project.settings.advanced.review_version()
+                                                    == version
+                                                {
+                                                    0xffe7cd
+                                                } else {
+                                                    0xf4e6d5
+                                                },
+                                            ))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.cancel.is_none() && !this.starting {
+                                                    this.project
+                                                        .settings
+                                                        .advanced
+                                                        .select_review(version);
+                                                    #[cfg(test)]
+                                                    if smoke_endpoint().is_some() {
+                                                        eprintln!("SMOKE_HOME_VERSION {version}");
+                                                    }
+                                                    this.revision += 1;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                            ),
+                        )
+                        .child(self.dependency_notice(cx))
+                        .child(
+                            div()
+                                .id("journey_home_return")
+                                .cursor_pointer()
+                                .text_color(rgb(0xad452a))
+                                .child("回到引導")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.journey = gui_journey::Journey::Home;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .id("first_video")
+                                        .cursor_pointer()
+                                        .px_5()
+                                        .py_3()
+                                        .rounded_lg()
+                                        .bg(rgb(0xad452a))
+                                        .text_color(rgb(0xfffdf9))
+                                        .child("選影片")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.action("video", cx)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("first_import")
+                                        .cursor_pointer()
+                                        .px_5()
+                                        .py_3()
+                                        .rounded_lg()
+                                        .bg(rgb(0xad452a))
+                                        .text_color(rgb(0xfffdf9))
+                                        .child("開字幕檔")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.action("import", cx)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("first_open")
+                                .cursor_pointer()
+                                .px_4()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(0xffe7cd))
+                                .child("開啟進度")
+                                .on_click(cx.listener(|this, _, _, cx| this.action("open", cx))),
+                        )
+                        .when(self.status != "準備好了", |card| {
+                            card.child(div().text_color(rgb(0xa65e16)).child(self.status.clone()))
+                        }),
+                );
+        }
+        if self.filter
+            && !self
+                .project
+                .cues
+                .get(self.selected)
+                .is_some_and(|cue| cue.translation.is_empty())
+        {
+            self.selected = self
+                .project
+                .cues
+                .iter()
+                .position(|cue| cue.translation.is_empty())
+                .unwrap_or(self.project.cues.len());
+        }
+        let count = self.project.cues.len();
+        let pending = self
+            .project
+            .cues
+            .iter()
+            .filter(|c| c.translation.trim().is_empty())
+            .count();
+        if self
+            .quality_report
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != self.revision)
+        {
+            let report = self.quality_cache.refresh(
+                &self.project.cues,
+                &qa::terms::retained_terms(
+                    &self.project.cues,
+                    &self.project.settings.advanced.terms,
+                ),
+                &self.project.settings.advanced.qa_options,
+            );
+            self.quality_report = Some((self.revision, report));
+        }
+        let report = &self
+            .quality_report
+            .as_ref()
+            .expect("quality report initialized")
+            .1;
+        if self
+            .issue_cache
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != self.revision)
+        {
+            self.issue_cache = Some((
+                self.revision,
+                gui_review::issue_ids(
+                    &self.project,
+                    report,
+                    &self.suggestions,
+                    &self.suggestion_prompts,
+                    &self.review_model,
+                ),
+            ));
+        }
+        let issue_ids = &self
+            .issue_cache
+            .as_ref()
+            .expect("issue cache initialized")
+            .1;
+        let issues = issue_ids.len();
+        if (self.issue_filter && issues == 0 && pending == 0) || (self.filter && pending == 0) {
+            self.issue_filter = false;
+            self.filter = false;
+            if self.selected >= count && count > 0 {
+                self.selected = count - 1;
+            }
+        }
+        let first_issue = self
+            .project
+            .cues
+            .iter()
+            .position(|cue| issue_ids.contains(&cue.id))
+            .unwrap_or(self.project.cues.len());
+        if self.issue_filter
+            && !self
+                .project
+                .cues
+                .get(self.selected)
+                .is_some_and(|cue| issue_ids.contains(&cue.id))
+        {
+            self.selected = self
+                .project
+                .cues
+                .iter()
+                .position(|cue| issue_ids.contains(&cue.id))
+                .unwrap_or(self.project.cues.len());
+        }
+        let selected = self
+            .project
+            .cues
+            .get(self.selected)
+            .cloned()
+            .unwrap_or_default();
+        let selected_findings = report
+            .findings
+            .iter()
+            .filter(|f| f.cue_id == selected.id && !selected.translation.trim().is_empty())
+            .map(|f| f.detail.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let suggestion = self
+            .suggestions
+            .iter()
+            .find(|s| {
+                s.cue_id == selected.id
+                    && review_prompt(&self.project, s.cue_id, &self.review_model).as_ref()
+                        == self.suggestion_prompts.get(&s.cue_id)
+            })
+            .cloned();
+        let needs_v11 =
+            self.project.settings.advanced.v11.quality > 0 && !self.project.v11.complete;
+        let next_step = next_step(self.no_file, count, pending + usize::from(needs_v11));
+        let rows = self
+            .project
+            .cues
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                (!self.filter || c.translation.is_empty())
+                    && (!self.issue_filter || issue_ids.contains(&c.id))
+            })
+            .map(|(index, cue)| {
+                let active = index == self.selected;
+                div()
+                    .id(index)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = index;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .gap_4()
+                    .p_4()
+                    .border_b_1()
+                    .border_color(rgb(0xe5d5c5))
+                    .bg(rgb(if active { 0xffe7cd } else { 0xfffdf9 }))
+                    .hover(|style| style.bg(rgb(0xfff2e3)))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_shrink_0()
+                            .text_color(rgb(if cue.translation.trim().is_empty() {
+                                0xb18e64
+                            } else if issue_ids.contains(&cue.id) {
+                                0xd27647
+                            } else {
+                                0x449d85
+                            }))
+                            .child("●"),
+                    )
+                    .child(
+                        div()
+                            .w(px(105.))
+                            .flex_shrink_0()
+                            .text_color(rgb(0x806d62))
+                            .child(format!(
+                                "#{}  {:02}:{:02}.{:03}",
+                                cue.id,
+                                cue.start_ms / 60000,
+                                cue.start_ms / 1000 % 60,
+                                cue.start_ms % 1000
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(cue.original.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(if cue.translation.is_empty() {
+                                0xa65e16
+                            } else {
+                                0x432d26
+                            }))
+                            .child(if cue.translation.is_empty() {
+                                "尚未翻譯".to_string()
+                            } else {
+                                cue.translation.clone()
+                            }),
+                    )
+            })
+            .collect::<Vec<_>>();
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key != "up" && event.keystroke.key != "down" {
+                    return;
+                }
+                let issue_ids = this.issue_cache.as_ref().filter(|(revision, _)| *revision == this.revision).map(|(_, ids)| ids.clone()).unwrap_or_else(|| {
+                    gui_review::issue_ids(&this.project, &quality(&this.project), &this.suggestions, &this.suggestion_prompts, &this.review_model)
+                });
+                let visible: Vec<usize> = this
+                    .project
+                    .cues
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cue)| {
+                        (!this.filter || cue.translation.is_empty())
+                            && (!this.issue_filter || issue_ids.contains(&cue.id))
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if visible.is_empty() {
+                    return;
+                }
+                let position = visible
+                    .iter()
+                    .position(|index| *index == this.selected)
+                    .unwrap_or(0);
+                let next = if event.keystroke.key == "up" {
+                    position.saturating_sub(1)
+                } else {
+                    (position + 1).min(visible.len() - 1)
+                };
+                this.selected = visible[next];
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .bg(rgb(0xfaf3e7))
+            .text_color(rgb(0x432d26))
+            .font_family("Noto Sans CJK TC")
+            .child(self.dependency_notice(cx))
+            .child(
+                div()
+                    .min_h(px(58.))
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .bg(rgb(0xfffdf9))
+                    .border_b_1()
+                    .border_color(rgb(0xe5d5c5))
+                    .child(
+                        div()
+                            .w(px(276.))
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .text_color(rgb(0xad452a))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x432d26))
+                                    .child("字幕小隊"),
+                            ),
+                    )
+                    .children(
+                        [
+                            ("import", "1 開字幕檔  →"),
+                            ("start_main", "2 翻成繁中  →"),
+                            ("export", "3 存成字幕"),
+                            ("open", "開啟進度"),
+                            ("save", "儲存進度"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label)| {
+                            div()
+                                .id(id)
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xad452a } else { 0xffe7cd }))
+                                .text_color(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xfffdf9 } else { 0x432d26 }))
+                                .child(if id=="start_main" && self.flow.reviewing && self.cancel.is_some() { "停止審校" } else if id == "start_main" && self.cancel.is_some() { "停止翻譯" } else if id == "start_main" && self.starting { "準備中…" } else if id == "start_main" && self.should_offer_film() { "2 上網查片名再翻" } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯"} else { label })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if id == "start_main" {
+                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在停止，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { if this.should_offer_film() { this.find_film(cx); } else { this.start(false, cx); } }
+                                    } else {
+                                        this.action(id, cx);
+                                    }
+                                }))
+                        }),
+                    )
+                    .when(self.should_offer_film() && self.cancel.is_none() && !self.starting, |header| header.child(div().id("subtitle_only").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("只用字幕翻譯").on_click(cx.listener(|this, _, _, cx| { this.skip_film(); this.start(false, cx); }))))
+                    .when(pending == 0 && issues > 0 && !needs_v11, |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
+                    .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("回到引導").on_click(cx.listener(|this, _, _, cx| { this.journey = this.current_journey(); cx.notify(); })))
+                    .child(
+                        div()
+                            .id("toggle_tools")
+                            .ml_auto()
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0xffe7cd))
+                            .child(if self.show_tools {
+                                "收起更多工具"
+                            } else {
+                                "更多工具"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tools = !this.show_tools;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.show_tools, |header| {
+                        header.child(
+                            div().flex().flex_wrap().gap_1().children(
+                                [
+                                    ("video", "更換影片"),
+                                    ("original", "另存原文字幕"),
+                                    ("translation", "匯入譯文"),
+                                    ("report", "報告"),
+                                    ("batch", "批次"),
+                                    ("local", "使用本機服務"),
+                                    ("settings", "設定"),
+                                    ("advanced", "進階"),
+                                ]
+                                .into_iter()
+                                .map(|(id, label)| {
+                                    div()
+                                        .id(id)
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(0xf4e6d5))
+                                        .child(label)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| this.action(id, cx)),
+                                        )
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .when(self.show_tools, |view| view.child(
+                div().id("tool_settings_scroll").mx_4().max_h(px(180.)).overflow_y_scroll().child(div().flex().gap_2().items_center().children([("series_in","沿用字庫"),("glossary","核對名詞"),("edit_names","編輯字庫"),("series_out","另存字庫")].into_iter().map(|(id,name)|div().id(id).cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child(name).on_click(cx.listener(move|this,_,_,cx|this.action(id,cx))))).child(format!("{} 個詞 · {} 個待確認",self.project.settings.advanced.terms.len(),self.project.glossary.pending.len()))).child(div().id("toggle_tuning").cursor_pointer().py_1()
+                    .child(if self.show_tuning { "收起模型參數" } else { "模型參數" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.show_tuning = !this.show_tuning; cx.notify(); })))
+                    .when(self.show_tuning, |view| view.child(
+                        div().flex().flex_col().gap_1().p_2().rounded_md().bg(rgb(0xfff2e3))
+                            .child(div().flex().flex_wrap().gap_1().items_center()
+                                .child("新譯文用全形標點")
+                                .children([(false, "關閉"), (true, "開啟")].into_iter().map(|(enabled, label)| {
+                                    div().id(("chinese_punctuation", enabled as usize)).px_2().rounded_md()
+                                        .bg(rgb(if self.project.settings.advanced.postprocess.chinese_punctuation == enabled { 0xffe7cd } else { 0xfffdf9 }))
+                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if set_chinese_punctuation(&mut this.project, this.cancel.is_some() || this.starting, enabled) {
+                                                if std::env::var_os("SUBTRANS_SMOKE_ENDPOINT").is_some() { eprintln!("SMOKE_CHINESE_PUNCTUATION {}", if enabled { "ON" } else { "OFF" }); }
+                                                this.revision += 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }))
+                                .child(div().text_sm().child(if self.cancel.is_some() || self.starting { "翻譯進行中不能更改" } else { "只處理新譯文，含英數的行保留原標點" })))
+                            .children([("故事", "v11_story_model"), ("編輯", "v11_editor_model"), ("評審", "v11_judge_model")].into_iter().enumerate().map(|(role, (name, action))| {
+                                let options = &self.project.settings.advanced.v11;
+                                let model = match role { 0 => &options.story_model, 1 => &options.editor_model, _ => &options.judge_model };
+                                let tuning = v11_tuning(options, role);
+                                div().flex().flex_wrap().gap_1().items_center()
+                                    .child(format!("{name}模型"))
+                                    .child(div().id(("v11_model", role)).cursor_pointer().px_2().bg(rgb(0xfffdf9)).child(if model.is_empty() { "沿用翻譯模型".to_string() } else { model.clone() }).on_click(cx.listener(move |this, _, _, cx| { if this.cancel.is_none() && !this.starting { this.action(action, cx); } })))
+                                    .child("思考")
+                                    .children([("自動", None), ("關", Some(false)), ("低", Some(true)), ("中", Some(true)), ("高", Some(true))].into_iter().enumerate().map(|(i, (label, thinking))| {
+                                        let effort = match i { 2 => Some("low"), 3 => Some("medium"), 4 => Some("high"), _ => None };
+                                        div().id(("v11_thinking", role * 5 + i)).cursor_pointer().px_2().bg(rgb(if tuning.thinking == thinking && tuning.effort.as_deref() == effort { 0xffe7cd } else { 0xfffdf9 })).child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.cancel.is_none() && !this.starting { let t = v11_tuning_mut(&mut this.project.settings.advanced.v11, role); t.thinking = thinking; t.effort = effort.map(str::to_string); this.revision += 1; cx.notify(); }
+                                        }))
+                                    }))
+                                    .child("溫度")
+                                    .children([("預設", None), ("0", Some(0.0)), ("0.1", Some(0.1)), ("0.2", Some(0.2)), ("0.6", Some(0.6)), ("1", Some(1.0))].into_iter().enumerate().map(|(i, (label, value))| {
+                                        div().id(("v11_temperature", role * 6 + i)).cursor_pointer().px_2().bg(rgb(if tuning.temperature == value { 0xffe7cd } else { 0xfffdf9 })).child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.cancel.is_none() && !this.starting { v11_tuning_mut(&mut this.project.settings.advanced.v11, role).temperature = value; this.revision += 1; cx.notify(); }
+                                        }))
+                                    }))
+                            }))
+                            .child(div().flex().flex_wrap().gap_1().child("審校方式").children(
+                                [("第四版 快速", 4), ("第五版 仔細核對", 5), ("第六版 逐句核對", 6), ("第七版 連著看", 7), ("第八版 嚴格核對", 8), ("第九版 先對名字", 9), ("第十版 看懂再翻", 10), ("第十一版 智慧審校", 11)].into_iter().enumerate().map(|(i, (label, value))| {
+                                    div().id(("review_version", i)).px_2().rounded_md().cursor_pointer()
+                                        .bg(rgb(if self.project.settings.advanced.review_version() == value { 0xffe7cd } else { 0xfffdf9 }))
+                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.cancel.is_none() && !this.starting && this.project.settings.advanced.review_version() != value {
+                                                this.undo = Some(this.project.clone());
+                                                this.project.settings.advanced.select_review(value);
+                                                this.revision += 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                })))
+                            .when(self.project.settings.advanced.review_v11, |view| view.child(div().flex().gap_2().child("智慧審校並行數").children([1usize, 2].into_iter().map(|n| {
+                                div().id(("smart_concurrency", n)).cursor_pointer().px_2().rounded_md()
+                                    .bg(rgb(if self.project.settings.advanced.smart_concurrency == n { 0xffe7cd } else { 0xfffdf9 }))
+                                    .child(n.to_string()).on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.cancel.is_none() && !this.starting { this.project.settings.advanced.smart_concurrency = n; this.revision += 1; cx.notify(); }
+                                    }))
+                            }))))
+                            .child(div().text_sm().child(if self.project.settings.advanced.review_v10 { "先看前後句，再對照誰做了什麼。快速模式會跳過第二次核對。" } else if self.project.settings.advanced.review_v9 { "開始翻譯會先找出名詞。只要確認有疑問的詞，翻完再核對一次。" } else if self.project.settings.advanced.review_v8 { "先對照詞表，再看修改前後。兩次都認同才推薦，沒把握的留給你看。" } else if self.project.settings.advanced.review_v7 { "連著前後句看誰做了什麼，漏掉的修改再看一次。存字幕時轉成臺灣繁體。" } else if self.project.settings.advanced.review_v6 { "分開看每句，有關連的句子一起改。難句再多想一步。簡繁都能審，存字幕時由 OpenCC 轉成臺灣繁體。" } else { "自動思考會依難度調整；手動設定優先。切換方式會作廢舊建議。" }))
+                            .child(div().flex().flex_wrap().gap_1().child("溫度").children(
+                                [("預設", None), ("0", Some(0.0)), ("0.2", Some(0.2)), ("0.6", Some(0.6)), ("1.0", Some(1.0))].into_iter().enumerate().map(|(i, (label, value))| {
+                                    div().id(("temperature", i)).px_2().rounded_md().cursor_pointer()
+                                        .bg(rgb(if self.project.settings.advanced.tuning.temperature == value { 0xffe7cd } else { 0xfffdf9 }))
+                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.change_tuning(|tuning| tuning.temperature = value) { cx.notify(); }
+                                        }))
+                                })))
+                            .child(div().flex().flex_wrap().gap_1().child("思考模式").children(
+                                [("自動", None), ("開啟", Some(true)), ("關閉", Some(false))].into_iter().enumerate().map(|(i, (label, value))| {
+                                    div().id(("thinking", i)).px_2().rounded_md().cursor_pointer()
+                                        .bg(rgb(if self.project.settings.advanced.tuning.thinking == value { 0xffe7cd } else { 0xfffdf9 }))
+                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.change_tuning(|tuning| { tuning.thinking = value; if value != Some(true) { tuning.effort = None; } }) { cx.notify(); }
+                                        }))
+                                })))
+                            .when(self.project.settings.advanced.tuning.thinking == Some(true), |view| view.child(
+                                div().flex().flex_wrap().gap_1().child("強度").children(
+                                    [("預設", None), ("低", Some("low")), ("中", Some("medium")), ("高", Some("high"))].into_iter().enumerate().map(|(i, (label, value))| {
+                                        div().id(("effort", i)).px_2().rounded_md().cursor_pointer()
+                                            .bg(rgb(if self.project.settings.advanced.tuning.effort.as_deref() == value { 0xffe7cd } else { 0xfffdf9 }))
+                                            .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.change_tuning(|tuning| tuning.effort = value.map(str::to_string)) { cx.notify(); }
+                                            }))
+                                    }))))
+                            .child(div().text_sm().child(if self.project.settings.advanced.review_v10 { "自動模式下，本機 Qwen 會先想一下再翻譯。想快一點可以關閉思考。" } else if self.project.settings.advanced.review_v5 { "溫度低，用字較固定。翻譯預設不開思考。仔細核對會依難度調整，可能等久一點。" } else { "溫度低，用字較固定。思考越深可能越慢，部分服務不支援。自動模式下，本機 Qwen 預設不開啟思考。" }))
+                            .child(div().id("reset_tuning").cursor_pointer().child("還原預設").on_click(cx.listener(|this, _, _, cx| {
+                                if this.change_tuning(|tuning| *tuning = Default::default()) { cx.notify(); }
+                            })))
+                    ))
+            ))
+            .when(self.show_tools && self.show_tuning, |view| view.child(div().mx_4().text_sm().child("模型參數區可向下捲動，查看更多設定。")))
+            .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("審校流程").children(
+                [(10u8, "第十版"), (11, "智慧審校")].into_iter().map(|(version, label)| {
+                    div().id(("quick_review_version", version as usize)).cursor_pointer().px_2().py_1().rounded_md()
+                        .bg(rgb(if self.project.settings.advanced.review_version() == version { 0xffe7cd } else { 0xf4e6d5 }))
+                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.cancel.is_none() && !this.starting && (this.project.settings.advanced.review_version() != version || this.project.settings.advanced.v11.quality > 0) {
+                                this.undo = Some(this.project.clone());
+                                this.project.settings.advanced.select_review(version);
+                                this.project.settings.advanced.v11.quality = 0;
+                                this.flow.begin();
+                                this.revision += 1;
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() { eprintln!("SMOKE_QUICK_VERSION {version}"); }
+                                cx.notify();
+                            }
+                        }))
+                })
+            ))
+            .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("舊版故事校訂").children(
+                [(0u8, "快速"), (1, "精緻"), (2, "極致")].into_iter().map(|(quality, label)| {
+                    div().id(("quality", quality as usize)).cursor_pointer().px_2().py_1().rounded_md()
+                        .bg(rgb(if self.project.settings.advanced.v11.quality == quality { 0xffe7cd } else { 0xf4e6d5 }))
+                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.cancel.is_none() && !this.starting && !this.project.settings.advanced.review_v11 {
+                                this.project.settings.advanced.v11.quality = quality;
+                                this.revision += 1;
+                                cx.notify();
+                            }
+                        }))
+                })
+            ).when(self.project.settings.advanced.v11.quality > 0, |row| row.children([(false, false, false, false, "整段快看"), (true, false, false, false, "逐句細看"), (true, true, false, false, "獨立重譯"), (true, true, true, false, "多版比對（試用）"), (true, true, true, true, "語意重審（試用）")].into_iter().enumerate().map(|(index, (deep, independent, ranked, semantic, label))| {
+                div().id(("v11_depth", index)).cursor_pointer().px_2().py_1().rounded_md()
+                    .bg(rgb(if (self.project.settings.advanced.v11.deep, self.project.settings.advanced.v11.independent, self.project.settings.advanced.v11.ranked, self.project.settings.advanced.v11.semantic) == (deep, independent, ranked, semantic) { 0xffe7cd } else { 0xf4e6d5 }))
+                    .child(label).on_click(cx.listener(move |this, _, _, cx| {
+                        if this.cancel.is_none() && !this.starting && select_v11_depth(&mut this.project, deep, independent, ranked, semantic) {
+                            if std::env::var_os("SUBTRANS_SMOKE_ENDPOINT").is_some() { eprintln!("SMOKE_V11_DEPTH {index}"); }
+                            this.revision += 1; cx.notify();
+                        }
+                    }))
+            }))).child(div().text_sm().child(if self.project.settings.advanced.v11.quality == 0 && self.project.settings.advanced.review_v10 { "先核對名詞，再看前後文。" } else if self.project.settings.advanced.v11.semantic { "先比較多版，再讀前後文找錯誤、改口語；平手保留原稿。" } else if self.project.settings.advanced.v11.ranked { "再翻兩版，換順序比兩次。意見不同就留原句。" } else if self.project.settings.advanced.v11.independent { "不看初稿再譯，比較新舊，不全覆寫。" } else if self.project.settings.advanced.v11.deep { "逐句核對前後譯文。" } else { "整段查看並找出問題。" })))
+            .when(!self.project.v11.pending.is_empty() || !self.project.v11.conflicts.is_empty(), |view| view.child(div().mx_4().id("v11_pending").cursor_pointer().child(format!("{} 項待確認，點此查看", self.project.v11.pending.len() + self.project.v11.conflicts.len())).on_click(cx.listener(|this, _, _, cx| {
+                if let Some(index) = this.project.v11.pending.first().copied().or_else(|| this.project.v11.conflicts.first().map(|item| item.id)).and_then(|id| this.project.cues.iter().position(|cue| cue.id == id)) { this.selected = index; this.filter = false; this.issue_filter = false; this.show_v11_changes = true; cx.notify(); }
+            }))))
+            .when(self.project.v11.complete || !self.project.v11.records.is_empty() || !self.project.v11.conflicts.is_empty(), |view| view.child(
+                div().mx_4().flex().flex_col().gap_1()
+                    .child(div().id("v11_changes").cursor_pointer().child(format!("{} · 改善 {} 句，待確認 {} 項", if self.show_v11_changes { "收起改善紀錄" } else { "查看改善與還原" }, self.project.v11.applied, self.project.v11.pending.len() + self.project.v11.conflicts.len())).on_click(cx.listener(|this, _, _, cx| { this.show_v11_changes = !this.show_v11_changes; cx.notify(); })))
+                    .when(self.show_v11_changes && !self.project.v11.conflicts.is_empty(), |view| view.child(div().id("v11_conflicts").max_h(px(90.)).overflow_y_scroll().children(self.project.v11.conflicts.iter().enumerate().map(|(index, conflict)| {
+                        let id = conflict.id;
+                        div().id(("v11_conflict", index)).cursor_pointer().child(format!("待查 #{} · {}：{} · 原文：{} · 建議譯名：{}", id, conflict.kind, conflict.claim, conflict.quote, conflict.preferred)).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(position) = this.project.cues.iter().position(|cue| cue.id == id) { this.selected = position; this.filter = false; this.issue_filter = false; cx.notify(); }
+                        }))
+                    }))))
+                    .when(self.show_v11_changes, |view| view.child(div().id("v11_records").max_h(px(130.)).overflow_y_scroll().children(self.project.v11.records.iter().enumerate().map(|(index, record)| {
+                        let can_restore = can_restore_v11(&self.project, index);
+                        div().flex().flex_wrap().gap_2().child(format!("#{} · {} · {} → {}", record.id, record.outcome, record.original, record.proposed))
+                            .when(can_restore, |row| row.child(div().id(("v11_restore", index)).cursor_pointer().px_2().bg(rgb(0xffe7cd)).child("還原這句").on_click(cx.listener(move |this, _, _, cx| {
+                                if this.cancel.is_none() && !this.starting {
+                                    let id = this.project.v11.records[index].id;
+                                    if restore_v11(&mut this.project, index) {
+                                        this.revision += 1;
+                                        this.restore_review();
+                                        this.status = format!("已還原字幕 #{}", id);
+                                    }
+                                    cx.notify();
+                                }
+                            }))))
+                    }))))
+            ))
+            .child(self.flow_strip(pending, issues,cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .id("sidebar")
+                            .w(px(180.))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .bg(rgb(0xfaf3e7))
+                            .border_r_1()
+                            .border_color(rgb(0xe5d5c5))
+                            .child(
+                                div()
+                                    .id("full_review")
+                                    .cursor_pointer()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(0xf4e6d5))
+                                    .child(match self.mode { Mode::Full => "AI 檢查全部", Mode::Risk => "AI 檢查問題句", _ => "AI 抽查字幕" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.no_file {
+                                            this.status = "請先開啟自己的字幕檔".into();
+                                            cx.notify();
+                                        } else {
+                                            this.start_full_review(false, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child("翻譯方式與設定 ▾")
+                                    .id("toggle_modes")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_modes = !this.show_modes;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.show_modes, |sidebar| {
+                                sidebar.child(
+                                    div()
+                                        .text_sm()
+                                        .child("快速：先翻再看；標準：兼顧速度與品質；風險：優先檢查可疑句；智慧：依內容挑選；完整：每句都檢查；手動：自己決定。切換後下一批生效。"),
+                                )
+                            })
+                            .when(self.show_modes, |sidebar| {
+                                sidebar.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .rounded_md()
+                                        .p_1()
+                                        .bg(rgb(0xfffdf9))
+                                        .children(
+                                            [
+                                                (Mode::Quick, "快速"),
+                                                (Mode::Standard, "標準"),
+                                                (Mode::Risk, "風險"),
+                                                (Mode::Smart, "智慧"),
+                                                (Mode::Full, "完整"),
+                                                (Mode::Manual, "手動"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(
+                                                |(i, (mode, label))| {
+                                                    div()
+                                                        .id(("mode", i))
+                                                        .cursor_pointer()
+                                                        .w(px(49.))
+                                                        .text_center()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .text_color(rgb(if self.mode == mode {
+                                                            0xfffdf9
+                                                        } else {
+                                                            0x432d26
+                                                        }))
+                                                        .bg(rgb(if self.mode == mode {
+                                                            0xad452a
+                                                        } else {
+                                                            0xf4e6d5
+                                                        }))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.mode = mode;
+                                                                this.project
+                                                                    .settings
+                                                                    .advanced
+                                                                    .mode = mode;
+                                                                this.project.settings.advanced.translation_mode = None;
+                                                                if let Some(active) = &this.job_mode
+                                                                {
+                                                                    if let Ok(mut active) =
+                                                                        active.lock()
+                                                                    {
+                                                                        *active = mode;
+                                                                    }
+                                                                }
+                                                                this.status =
+                                                                    "流程已切換，下一批生效".into();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        ),
+                                )
+                            })
+                            .child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
+                                "已翻 {} / {}",
+                                count - pending,
+                                count
+                            )))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(0xe5d5c5))
+                                    .child(
+                                        div()
+                                            .w(gpui::relative(if count == 0 {
+                                                0.
+                                            } else {
+                                                (count - pending) as f32 / count as f32
+                                            }))
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgb(0x13826f)),
+                                    ),
+                            )
+                            .child(div().text_sm().text_color(rgb(0x806d62)).child("查看字幕"))
+                            .child(
+                                div()
+                                    .rounded_md()
+                                    .bg(rgb(0xfffdf9))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("all")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter = false;
+                                                this.issue_filter = false;
+                                                cx.notify();
+                                            }))
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(rgb(if !self.filter && !self.issue_filter {
+                                                0xffe7cd
+                                            } else {
+                                                0xfffdf9
+                                            }))
+                                            .flex()
+                                            .justify_between()
+                                            .child("全部字幕")
+                                            .child(
+                                                div()
+                                                    .rounded_full()
+                                                    .px_2()
+                                                    .bg(rgb(0xf4e6d5))
+                                                    .child(count.to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pending")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter = true;
+                                                this.issue_filter = false;
+                                                if let Some(index) = this
+                                                    .project
+                                                    .cues
+                                                    .iter()
+                                                    .position(|cue| cue.translation.is_empty())
+                                                {
+                                                    this.selected = index;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(rgb(if self.filter { 0xffe7cd } else { 0xfffdf9 }))
+                                            .flex()
+                                            .justify_between()
+                                            .child("還沒翻")
+                                            .child(
+                                                div()
+                                                    .rounded_full()
+                                                    .px_2()
+                                                    .bg(rgb(0xf4e6d5))
+                                                    .child(pending.to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .p_3()
+                                            .text_color(rgb(0xa65e16))
+                                            .id("issues")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter = false;
+                                                this.issue_filter = true;
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .justify_between()
+                                            .rounded_md()
+                                            .bg(rgb(if self.issue_filter {
+                                                0xffe7cd
+                                            } else {
+                                                0xfffdf9
+                                            }))
+                                            .child("需要看一下")
+                                            .child(
+                                                div()
+                                                    .rounded_full()
+                                                    .px_2()
+                                                    .bg(rgb(0xf4e6d5))
+                                                    .child(issues.to_string()),
+                                            ),
+                                    ),
+                            )
+                            .when(self.show_modes, |sidebar| {
+                                sidebar.child(div().text_sm().child("更多設定"))
+                            })
+                            .when(self.show_modes, |sidebar| {
+                                sidebar.child(
+                                    div()
+                                        .rounded_md()
+                                        .bg(rgb(0xfffdf9))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id("advanced_import")
+                                                .cursor_pointer()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_b_1()
+                                                .border_color(rgb(0xf4e6d5))
+                                                .hover(|style| style.bg(rgb(0xfff2e3)))
+                                                .child("匯入進階設定")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.action("advanced_import", cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("advanced_export")
+                                                .cursor_pointer()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_b_1()
+                                                .border_color(rgb(0xf4e6d5))
+                                                .hover(|style| style.bg(rgb(0xfff2e3)))
+                                                .child("匯出進階設定")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.action("advanced_export", cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("review_model")
+                                                .cursor_pointer()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_b_1()
+                                                .border_color(rgb(0xf4e6d5))
+                                                .hover(|style| style.bg(rgb(0xfff2e3)))
+                                                .child("選擇審校模型")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_review_model(cx)
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .m_2()
+                            .rounded_lg()
+                            .bg(rgb(0xfffdf9))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_4()
+                                    .p_4()
+                                    .text_sm()
+                                    .text_color(rgb(0x806d62))
+                                    .child(div().w(px(12.)).flex_shrink_0())
+                                    .child(div().w(px(105.)).flex_shrink_0().child("時間"))
+                                    .child(div().flex_1().min_w_0().child("原文"))
+                                    .child(div().flex_1().min_w_0().child("譯文")),
+                            )
+                            .child(
+                                div()
+                                    .id("rows")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .when(rows.is_empty(), |list| {
+                                        list.child(
+                                            div()
+                                                .p_4()
+                                                .child("這裡都檢查好了，點「全部字幕」繼續。"),
+                                        )
+                                    })
+                                    .children(rows),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("inspector")
+                            .w(px(260.))
+                            .m_2()
+                            .rounded_lg()
+                            .bg(rgb(0xfffdf9))
+                            .overflow_y_scroll()
+                            .p_5()
+                            .border_l_1()
+                            .border_color(rgb(0xe5d5c5))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .when(self.project.cues.get(self.selected).is_none(), |panel| panel.child("這裡都檢查好了，點「全部字幕」繼續。"))
+                            .when(self.project.cues.get(self.selected).is_some(), |panel| panel
+                            .child(div().text_sm().text_color(rgb(0x806d62)).child("改這一句"))
+                            .child(div().text_xl().child(
+                                if self.project.cues.get(self.selected).is_some() {
+                                    format!("字幕 #{:02}", selected.id)
+                                } else {
+                                    "沒有可選字幕".to_string()
+                                },
+                            ))
+                            .child(div().text_sm().text_color(rgb(0x806d62)).child("原文"))
+                            .child(div().child(selected.original))
+                            .child(div().text_sm().text_color(rgb(0x806d62)).child("譯文"))
+                            .child(div().child(if selected.translation.is_empty() {
+                                "尚未翻譯".to_string()
+                            } else {
+                                selected.translation.clone()
+                            }))
+                            .child(div().text_color(rgb(if selected_findings.is_empty() { 0x806d62 } else { 0xa65e16 })).child(
+                                if suggestion.is_some() && selected_findings.is_empty() { String::new() } else if selected_findings.is_empty() {
+                                    if selected.translation.trim().is_empty() {
+                                        if self.cancel.is_some() || self.starting { "這句還沒翻好，請稍等。".to_string() } else if self.should_offer_film() { "選擇上網查片名，或只用字幕翻譯。".to_string() } else { "這句還沒翻譯，按上方按鈕開始。".to_string() }
+                                    } else {
+                                        "這句目前沒有需要注意的地方。".to_string()
+                                    }
+                                } else {
+                                    selected_findings
+                                },
+                            ))
+                            .child(
+                                div().text_color(rgb(0xad452a)).child(
+                                    suggestion
+                                        .as_ref()
+                                        .map(|s| {
+                                            format!(
+                                                "建議：{}\n依據：{}\n原因：{}",
+                                                s.replacement, s.evidence, s.reason
+                                            )
+                                        })
+                                        .unwrap_or_default(),
+                                ),
+                            )
+                            .when(self.project.settings.advanced.review_v5 && suggestion.is_some(), |panel| {
+                                let members = self.project.review_session.units.iter()
+                                    .find(|unit| unit.suggestions.iter().any(|item| item.cue_id == selected.id))
+                                    .map(|unit| unit.suggestions.iter().filter(|item| item.cue_id != selected.id)
+                                        .map(|item| format!("字幕 #{}：{}", item.cue_id, item.replacement))
+                                        .collect::<Vec<_>>().join("\n"))
+                                    .unwrap_or_default();
+                                panel.child(div().text_color(rgb(0xad452a)).child(members))
+                            })
+                            .child(
+                                div()
+                                    .rounded_md()
+                                    .bg(rgb(0xfffdf9))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("retranslate")
+                                            .cursor_pointer()
+                                            .p_2()
+                                            .rounded_md()
+                                            .border_b_1()
+                                            .border_color(rgb(0xf4e6d5))
+                                            .hover(|style| style.bg(rgb(0xfff2e3)))
+                                            .child("重翻這句")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.start(true, cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("review")
+                                            .cursor_pointer()
+                                            .p_2()
+                                            .rounded_md()
+                                            .border_b_1()
+                                            .border_color(rgb(0xf4e6d5))
+                                            .hover(|style| style.bg(rgb(0xfff2e3)))
+                                            .child(if self.project.settings.advanced.review_v11 { "智慧審校全片" } else { "請 AI 檢查" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.no_file {
+                                                    this.status = "請先開啟自己的字幕檔".into();
+                                                    cx.notify();
+                                                } else {
+                                                    this.start_full_review(!this.project.settings.advanced.review_v11, cx);
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .when(suggestion.is_some(), |panel| {
+                                panel
+                                    .child(
+                                        div()
+                                            .id("accept")
+                                            .cursor_pointer()
+                                            .p_2()
+                                            .bg(rgb(0xffe7cd))
+                                            .child(if self.project.settings.advanced.review_v5 { "採用整組建議" } else { "採用建議" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.project.settings.advanced.review_v5 {
+                                                    this.decide_v5(true);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if this.project.cues.get(this.selected).and_then(
+                                                    |cue| {
+                                                        review_prompt(
+                                                            &this.project,
+                                                            cue.id,
+                                                            &this.review_model,
+                                                        )
+                                                        .map(|prompt| {
+                                                            this.suggestion_prompts.get(&cue.id)
+                                                                == Some(&prompt)
+                                                        })
+                                                    },
+                                                ) != Some(true)
+                                                {
+                                                    this.status = "建議已過期，請重新審校".into();
+                                                } else if let Some(cue) =
+                                                    this.project.cues.get(this.selected).cloned()
+                                                {
+                                                    if let Some(suggestion) = this
+                                                        .suggestions
+                                                        .iter()
+                                                        .find(|s| s.cue_id == cue.id)
+                                                    {
+                                                        let replacement =
+                                                            suggestion.replacement.clone();
+                                                        let decision_suggestion =
+                                                            suggestion.clone();
+                                                        let decision_prompt = this
+                                                            .suggestion_prompts
+                                                            .get(&cue.id)
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        let previous = this.project.clone();
+                                                        if qa::guard::validate(&this.project.cues, cue.id, &replacement, &qa::terms::retained_terms(&this.project.cues, &this.project.settings.advanced.terms), &this.project.settings.advanced.characters).is_ok() && engine::apply_translation(
+                                                            &mut this.project,
+                                                            cue.id,
+                                                            cue.version,
+                                                            replacement,
+                                                        ) {
+                                                            this.undo = Some(previous);
+                                                            this.revision += 1;
+                                                            this.status = "已接受建議".into();
+                                                            this.project.review_session.decide(
+                                                                decision_suggestion,
+                                                                qa::session::signature(
+                                                                    &decision_prompt,
+                                                                ),
+                                                                if this.review_model.is_empty() {
+                                                                    this.project
+                                                                        .settings
+                                                                        .model
+                                                                        .clone()
+                                                                } else {
+                                                                    this.review_model.clone()
+                                                                },
+                                                                qa::decision::Decision::Accepted,
+                                                            );
+                                                            this.suggestions.retain(|item| {
+                                                                item.cue_id != cue.id
+                                                            });
+                                                            this.suggestion_prompts.remove(&cue.id);
+                                                        } else {
+                                                            this.status =
+                                                                "字幕已保留或資料過期".into();
+                                                        }
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reject")
+                                            .cursor_pointer()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(rgb(0xf4e6d5))
+                                            .child(if self.project.settings.advanced.review_v5 { "保留整組原譯" } else { "保留原譯" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.project.settings.advanced.review_v5 {
+                                                    this.decide_v5(false);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if let Some(cue) =
+                                                    this.project.cues.get(this.selected)
+                                                {
+                                                    if let Some(suggestion) = this
+                                                        .suggestions
+                                                        .iter()
+                                                        .find(|s| s.cue_id == cue.id)
+                                                        .cloned()
+                                                    {
+                                                        let prompt = this
+                                                            .suggestion_prompts
+                                                            .get(&cue.id)
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        this.project.review_session.decide(
+                                                            suggestion,
+                                                            qa::session::signature(&prompt),
+                                                            if this.review_model.is_empty() {
+                                                                this.project.settings.model.clone()
+                                                            } else {
+                                                                this.review_model.clone()
+                                                            },
+                                                            qa::decision::Decision::Rejected,
+                                                        );
+                                                    }
+                                                    this.suggestions.retain(|s| s.cue_id != cue.id);
+                                                    this.revision += 1;
+                                                    this.status = "已忽略建議".into();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .id("edit")
+                                    .cursor_pointer()
+                                    .p_3()
+                                    .bg(rgb(0xffe7cd))
+                                    .child("自己改")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.filter
+                                            || this
+                                                .project
+                                                .cues
+                                                .get(this.selected)
+                                                .is_some_and(|cue| cue.translation.is_empty())
+                                        {
+                                            this.action("edit", cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("lock")
+                                    .cursor_pointer()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(0xf4e6d5))
+                                    .child(if selected.locked {
+                                        "解除鎖定"
+                                    } else {
+                                        "鎖定這句"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(cue) = this.project.cues.get(this.selected) {
+                                            let id = cue.id;
+                                            let previous = this.project.clone();
+                                            if engine::toggle_lock(&mut this.project, id) {
+                                                this.undo = Some(previous);
+                                                this.revision += 1;
+                                                this.restore_review();
+                                                this.status = if this.project.settings.advanced.review_v5 { "已更新鎖定狀態；含鎖定字幕的整組建議已排除" } else { "已更新保留狀態" }.into();
+                                            } else {
+                                                this.status = "版本已達上限，無法更新鎖定狀態".into();
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("undo")
+                                    .cursor_pointer()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(0xf4e6d5))
+                                    .child("復原上次變更")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.cancel.is_none() && !this.starting {
+                                            if let Some(project) = this.undo.take() {
+                                                this.project = project;
+                                                this.preview_cache.invalidate();
+                                                this.restore_review();
+                                                this.selected = 0;
+                                                this.revision += 1;
+                                                this.status = "已復原".into();
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(36.))
+                    .px_5()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(0xe5d5c5))
+                    .text_sm()
+                    .text_color(rgb(0x806d62))
+                    .justify_between()
+                    .child(div().min_w_0().overflow_hidden().child(if self.status == self.file_title { "準備好了".to_string() } else { self.status.clone() })),
+            )
+    }
+}
+
+#[cfg(test)]
+fn valid_smoke_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.strip_suffix("/v1/chat/completions"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0 && port != 8080)
+}
+
+#[cfg(test)]
+fn smoke_endpoint() -> Option<String> {
+    std::env::var("SUBTRANS_SMOKE_ENDPOINT")
+        .ok()
+        .filter(|endpoint| valid_smoke_endpoint(endpoint))
+}
+
+fn main() {
+    application().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("字幕小隊".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                #[cfg(not(test))]
+                let path = std::env::args_os().nth(1);
+                #[cfg(test)]
+                let path: Option<std::ffi::OsString> = None;
+                #[cfg(not(test))]
+                let fresh = path.as_ref().is_none_or(|path| {
+                    Path::new(path)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+                });
+                let filename = path
+                    .as_ref()
+                    .map(Path::new)
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")))
+                    .map(gui_film::basename)
+                    .unwrap_or_default();
+                let (initial, status) = match path {
+                    Some(path) => {
+                        let path = Path::new(&path);
+                        let loaded = if path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+                        {
+                            fs::read_to_string(path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|text| srt::parse(&text))
+                                .map(|cues| Project {
+                                    cues,
+                                    ..new_gui_project()
+                                })
+                        } else {
+                            engine::load(path)
+                        };
+                        match loaded {
+                            Ok(project) => {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                let chars: Vec<char> = name.chars().collect();
+                                let name = if chars.len() > 32 {
+                                    format!(
+                                        "{}…{}",
+                                        chars[..18].iter().collect::<String>(),
+                                        chars[chars.len() - 12..].iter().collect::<String>()
+                                    )
+                                } else {
+                                    name.into_owned()
+                                };
+                                (Some(project), format!("已載入 {name}"))
+                            }
+                            Err(error) => (None, format!("載入失敗：{error}")),
+                        }
+                    }
+                    None => (None, "準備好了".into()),
+                };
+                let no_file = initial.is_none();
+                let file_title = if no_file {
+                    "尚未開啟字幕".to_string()
+                } else {
+                    status.clone()
+                };
+                let initial_mode = initial
+                    .as_ref()
+                    .map(|project| project.settings.advanced.mode)
+                    .unwrap_or(Mode::Full);
+                cx.new(|cx| {
+                    let mut studio = Studio {
+                        focus,
+                        dependency_status: None,
+                        flow: Flow::default(),
+                        journey: if cfg!(test)
+                            && std::env::var_os("SUBTRANS_JOURNEY_SMOKE").is_none()
+                        {
+                            gui_journey::Journey::Workbench
+                        } else if no_file {
+                            gui_journey::Journey::Home
+                        } else {
+                            gui_journey::Journey::Ready
+                        },
+                        output_path: None,
+                        preview_frame: None,
+                        preview_cache: Default::default(),
+                        show_preview: false,
+                        show_flow_details: true,
+                        #[cfg(test)]
+                        last_smoke_stage: None,
+                        lookup: gui_film::Lookup::new(filename),
+                        dependency_running: false,
+                        model_checks: 0,
+                        show_settings: false,
+                        project: initial.unwrap_or_else(new_gui_project),
+                        selected: 0,
+                        show_tools: false,
+                        show_modes: false,
+                        show_tuning: false,
+                        show_v11_changes: false,
+                        no_file,
+                        file_title,
+                        filter: false,
+                        issue_filter: false,
+                        quality_cache: Default::default(),
+                        quality_report: None,
+                        issue_cache: None,
+                        undo: None,
+                        status,
+                        revision: 0,
+                        mode: initial_mode,
+                        job_mode: None,
+                        cancel: None,
+                        starting: false,
+                        job_error: false,
+                        suggestions: Vec::new(),
+                        suggestion_prompts: Default::default(),
+                        review_model: String::new(),
+                    };
+                    #[cfg(test)]
+                    if let Some(endpoint) = smoke_endpoint() {
+                        studio.project.settings.endpoint = endpoint;
+                        studio.project.settings.model = "mock".into();
+                    }
+                    studio.restore_review();
+                    #[cfg(not(test))]
+                    if fresh {
+                        studio.detect_local_model(cx);
+                    }
+                    studio.check_dependencies(cx);
+                    studio
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod gui_tests {
+    use super::*;
+    use subtitle_crew::model::Cue;
+
+    #[test]
+    fn new_gui_defaults_do_not_change_legacy_settings() {
+        let project = new_gui_project();
+        let settings = &project.settings.advanced;
+        assert!(settings.review_v10 && settings.review_v9 && settings.enable_memory);
+        assert_eq!(settings.mode, Mode::Full);
+        assert_eq!(settings.translation_mode, Some(Mode::Standard));
+        assert_eq!(settings.tuning.temperature, Some(0.2));
+        assert_eq!(settings.max_batch_chars, 1100);
+        assert_eq!(settings.max_output_tokens, 4096);
+        assert_eq!(settings.v11.quality, 0);
+        let saved = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.settings.advanced.translation_mode,
+            Some(Mode::Standard)
+        );
+        let legacy: subtitle_crew::model::AdvancedSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.review_v10 && !legacy.enable_memory);
+        assert_eq!(legacy.mode, Mode::Standard);
+        assert_eq!(legacy.translation_mode, None);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("translation_mode")
+            .is_none());
+    }
+
+    #[test]
+    fn selected_smart_review_survives_new_file_and_project_roundtrip() {
+        let mut home = new_gui_project();
+        home.settings.advanced.select_review(11);
+        home.settings.advanced.smart_concurrency = 2;
+        let opened = Project {
+            cues: vec![Cue {
+                id: 1,
+                original: "hello".into(),
+                ..Default::default()
+            }],
+            settings: gui_glossary::fresh(home.settings, false),
+            ..Default::default()
+        };
+        assert_eq!(opened.settings.advanced.review_version(), 11);
+        let restored: Project =
+            serde_json::from_str(&serde_json::to_string(&opened).unwrap()).unwrap();
+        assert_eq!(restored.settings.advanced.review_version(), 11);
+        assert_eq!(restored.settings.advanced.smart_concurrency, 2);
+
+        let legacy: subtitle_crew::model::AdvancedSettings =
+            serde_json::from_str("{\"review_v10\":true}").unwrap();
+        assert_eq!(legacy.review_version(), 10);
+        assert_eq!(legacy.smart_concurrency, 1);
+    }
+
+    #[test]
+    fn chinese_punctuation_setting_is_guarded_and_persisted() {
+        let mut project = Project::default();
+        assert!(!project.settings.advanced.postprocess.chinese_punctuation);
+        assert!(!set_chinese_punctuation(&mut project, true, true));
+        assert!(!project.settings.advanced.postprocess.chinese_punctuation);
+        assert!(set_chinese_punctuation(&mut project, false, true));
+        assert!(!set_chinese_punctuation(&mut project, false, true));
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut restored: Project = serde_json::from_str(&saved).unwrap();
+        assert!(restored.settings.advanced.postprocess.chinese_punctuation);
+        assert!(!set_chinese_punctuation(&mut restored, true, false));
+        assert!(set_chinese_punctuation(&mut restored, false, false));
+    }
+
+    #[test]
+    fn job_updates_follow_versions_without_overwriting_edits() {
+        let mut project = Project::default();
+        project.cues.push(Cue {
+            id: 1,
+            ..Default::default()
+        });
+        let mut versions = [(1, 0)].into_iter().collect();
+        assert!(apply_job_result(
+            &mut project,
+            &mut versions,
+            1,
+            "first".into(),
+            None
+        ));
+        assert!(apply_job_result(
+            &mut project,
+            &mut versions,
+            1,
+            "better".into(),
+            Some(2)
+        ));
+        assert!(engine::apply_translation(
+            &mut project,
+            1,
+            2,
+            "human".into()
+        ));
+        assert!(!apply_job_result(
+            &mut project,
+            &mut versions,
+            1,
+            "late".into(),
+            Some(3)
+        ));
+        assert!(!apply_job_result(
+            &mut project,
+            &mut versions,
+            1,
+            "later".into(),
+            None
+        ));
+        assert_eq!(project.cues[0].translation, "human");
+    }
+
+    #[test]
+    fn restore_improvement_respects_later_edits() {
+        let mut project = Project::default();
+        project.cues.push(Cue {
+            id: 1,
+            translation: "old".into(),
+            ..Default::default()
+        });
+        assert!(engine::apply_translation(&mut project, 1, 0, "new".into()));
+        project.v11.records.push(subtitle_crew::v11::Record {
+            id: 1,
+            original: "old".into(),
+            proposed: "new".into(),
+            outcome: "採用".into(),
+            reason: String::new(),
+            votes: Vec::new(),
+        });
+        let mut edited = project.clone();
+        assert!(engine::apply_translation(&mut edited, 1, 1, "human".into()));
+        assert!(engine::apply_translation(&mut edited, 1, 2, "new".into()));
+        assert!(!restore_v11(&mut edited, 0));
+        assert!(restore_v11(&mut project, 0));
+        assert_eq!(project.cues[0].translation, "old");
+    }
+
+    #[test]
+    fn restore_semantic_edits_in_order_rejects_manual_changes() {
+        let mut project = Project::default();
+        project.settings.advanced.v11.semantic = true;
+        project.cues.push(Cue {
+            id: 1,
+            translation: "原稿".into(),
+            ..Default::default()
+        });
+        for (version, original, proposed) in [(0, "原稿", "多版"), (1, "多版", "語意重審")]
+        {
+            assert!(engine::apply_translation(
+                &mut project,
+                1,
+                version,
+                proposed.into()
+            ));
+            project.v11.records.push(subtitle_crew::v11::Record {
+                id: 1,
+                original: original.into(),
+                proposed: proposed.into(),
+                outcome: "採用".into(),
+                reason: String::new(),
+                votes: Vec::new(),
+            });
+        }
+        let mut between = Project::default();
+        between.cues.push(Cue {
+            id: 1,
+            translation: "原稿".into(),
+            ..Default::default()
+        });
+        assert!(engine::apply_translation(&mut between, 1, 0, "多版".into()));
+        between.v11.records.push(project.v11.records[0].clone());
+        assert!(engine::apply_translation(&mut between, 1, 1, "人工".into()));
+        assert!(engine::apply_translation(&mut between, 1, 2, "多版".into()));
+        assert!(engine::apply_translation(
+            &mut between,
+            1,
+            3,
+            "語意重審".into()
+        ));
+        between.v11.records.push(project.v11.records[1].clone());
+        assert!(restore_v11(&mut between, 1));
+        assert!(!restore_v11(&mut between, 0));
+        assert!(!restore_v11(&mut project.clone(), 0));
+        let mut edited = project.clone();
+        assert!(engine::apply_translation(&mut edited, 1, 2, "人工".into()));
+        assert!(engine::apply_translation(
+            &mut edited,
+            1,
+            3,
+            "語意重審".into()
+        ));
+        assert!(!restore_v11(&mut edited, 1));
+        let mut locked = project.clone();
+        locked.cues[0].locked = true;
+        assert!(!restore_v11(&mut locked, 1));
+        assert!(restore_v11(&mut project, 1));
+        let mut edited = project.clone();
+        assert!(engine::apply_translation(&mut edited, 1, 3, "人工".into()));
+        assert!(engine::apply_translation(&mut edited, 1, 4, "多版".into()));
+        assert!(!restore_v11(&mut edited, 0));
+        assert!(restore_v11(&mut project, 0));
+        assert_eq!(project.cues[0].translation, "原稿");
+    }
+
+    #[test]
+    fn depth_selection_preserves_edits_and_saved_progress() {
+        let mut project = Project::default();
+        project.cues.push(Cue {
+            id: 1,
+            translation: "人工修改".into(),
+            version: 3,
+            ..Default::default()
+        });
+        project.v11.complete = true;
+        assert!(!select_v11_depth(&mut project, true, false, false, false));
+        project.settings.advanced.v11.quality = 1;
+        assert!(select_v11_depth(&mut project, true, false, false, false));
+        assert_eq!(project.cues[0].translation, "人工修改");
+        assert_eq!(project.cues[0].version, 3);
+        assert!(!project.v11.complete);
+        assert!(!select_v11_depth(&mut project, true, false, false, false));
+        assert!(select_v11_depth(&mut project, true, true, false, false));
+        assert!(project.settings.advanced.v11.independent);
+        assert!(select_v11_depth(&mut project, true, false, false, false));
+        assert!(!project.settings.advanced.v11.independent);
+        assert!(select_v11_depth(&mut project, false, false, false, false));
+        assert!(!project.settings.advanced.v11.independent);
+        assert!(!project.settings.advanced.v11.deep);
+        assert!(select_v11_depth(&mut project, true, true, false, false));
+        assert!(select_v11_depth(&mut project, true, true, true, false));
+        assert!(project.settings.advanced.v11.ranked);
+        assert!(select_v11_depth(&mut project, true, true, true, true));
+        assert!(project.settings.advanced.v11.semantic);
+        assert!(!select_v11_depth(&mut project, true, true, true, true));
+        assert!(select_v11_depth(&mut project, true, true, true, false));
+        assert!(!project.settings.advanced.v11.semantic);
+        assert_eq!(project.cues[0].translation, "人工修改");
+        assert!(select_v11_depth(&mut project, true, true, false, false));
+        assert!(!project.settings.advanced.v11.ranked);
+        let saved = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&saved).unwrap();
+        assert!(restored.settings.advanced.v11.deep);
+        assert!(restored.settings.advanced.v11.independent);
+        assert_eq!(restored.cues[0].translation, "人工修改");
+    }
+
+    #[test]
+    fn automatic_local_detection_preserves_existing_models() {
+        assert!(may_update_local_model(LOCAL_ENDPOINT, LOCAL_MODEL));
+        assert!(!may_update_local_model(LOCAL_ENDPOINT, LEGACY_LOCAL_MODEL));
+        assert!(!may_update_local_model(LOCAL_ENDPOINT, "mock"));
+        assert!(!may_update_local_model(
+            "http://localhost:1234",
+            LOCAL_MODEL
+        ));
+    }
+
+    #[test]
+    fn partial_v6_decision_survives_reopening_and_old_versions_stay_unchanged() {
+        let mut project = Project::default();
+        project.settings.advanced.review_v5 = true;
+        project.settings.advanced.review_v6 = true;
+        project.cues.push(Cue {
+            id: 1,
+            original: "Hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        });
+        let unit = qa::session::UnitResult {
+            ids: vec![1],
+            prompt: "old".into(),
+            model: "model".into(),
+            succeeded: false,
+            suggestions: vec![qa::ai::Suggestion {
+                cue_id: 1,
+                evidence: "e".into(),
+                reason: "r".into(),
+                replacement: "您好".into(),
+            }],
+        };
+        project.review_session.record(unit.clone());
+        preserve_unresolved(&mut project, &unit, "model");
+        let restored: Project =
+            serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        let saved = &restored.review_session.units[0];
+        assert!(!saved.succeeded);
+        assert!(saved.suggestions.is_empty());
+        assert_eq!(
+            saved.prompt,
+            qa::session::signature(&review_prompt(&restored, 1, "model").unwrap())
+        );
+        project.settings.advanced.review_v6 = false;
+        project.review_session.record(unit.clone());
+        preserve_unresolved(&mut project, &unit, "model");
+        assert_eq!(project.review_session.units[0].prompt, "old");
+        assert_eq!(project.review_session.units[0].suggestions.len(), 1);
+    }
+
+    #[test]
+    fn v6_export_converts_copy_and_respects_locked_cues() {
+        let mut project = Project::default();
+        project.settings.advanced.review_v5 = true;
+        project.settings.advanced.review_v6 = true;
+        project.cues = vec![
+            Cue {
+                id: 1,
+                translation: "简体".into(),
+                ..Default::default()
+            },
+            Cue {
+                id: 2,
+                translation: "简体".into(),
+                locked: true,
+                ..Default::default()
+            },
+        ];
+        let output = export_translation(&project).unwrap();
+        assert!(output.contains("簡體"));
+        assert!(output.contains("简体"));
+        assert_eq!(project.cues[0].translation, "简体");
+        project.settings.advanced.review_v6 = false;
+        assert!(!export_translation(&project).unwrap().contains("簡體"));
+    }
+
+    #[test]
+    fn v6_staging_accepts_simplified_locked_term() {
+        let mut project = Project::default();
+        project.settings.advanced.review_v5 = true;
+        project.settings.advanced.review_v6 = true;
+        project.cues.push(Cue {
+            id: 1,
+            original: "dragon".into(),
+            translation: "龍".into(),
+            ..Default::default()
+        });
+        project.settings.advanced.terms.push(qa::Term {
+            source: "dragon".into(),
+            preferred: "龍".into(),
+            aliases: vec![],
+            forbidden: vec![],
+        });
+        let suggestion = qa::ai::Suggestion {
+            cue_id: 1,
+            evidence: "dragon".into(),
+            reason: "fix".into(),
+            replacement: "龙来了".into(),
+        };
+        assert!(stage_v5(&project, &[suggestion]).is_some());
+    }
+
+    #[test]
+    fn v5_staging_is_atomic() {
+        let mut project = Project {
+            cues: (1..=2)
+                .map(|id| Cue {
+                    id,
+                    original: "Hello".into(),
+                    translation: "你好".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let suggestions: Vec<_> = (1..=2)
+            .map(|cue_id| qa::ai::Suggestion {
+                cue_id,
+                evidence: "test".into(),
+                reason: "test".into(),
+                replacement: "您好".into(),
+            })
+            .collect();
+        let staged = stage_v5(&project, &suggestions).unwrap();
+        assert!(staged.cues.iter().all(|cue| cue.translation == "您好"));
+        assert!(project.cues.iter().all(|cue| cue.translation == "你好"));
+        project.cues[1].locked = true;
+        assert!(stage_v5(&project, &suggestions).is_none());
+        assert_eq!(project.cues[0].translation, "你好");
+        project.cues[1].locked = false;
+        project.cues[1].version = u64::MAX;
+        assert!(stage_v5(&project, &suggestions).is_none());
+        assert_eq!(project.cues[0].translation, "你好");
+    }
+
+    #[test]
+    #[ignore]
+    fn gui_smoke() {
+        assert!(smoke_endpoint().is_some());
+        main();
+    }
+
+    #[test]
+    fn smoke_endpoint_rejects_other_services() {
+        assert!(valid_smoke_endpoint(
+            "http://127.0.0.1:34567/v1/chat/completions"
+        ));
+        for endpoint in [
+            "http://127.0.0.1:0/v1/chat/completions",
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://localhost:34567/v1/chat/completions",
+            "http://127.0.0.1:34567/other",
+        ] {
+            assert!(!valid_smoke_endpoint(endpoint));
+        }
+    }
+
+    #[test]
+    fn tuning_changes_review_signature() {
+        let mut project = Project::default();
+        project.cues.push(Cue {
+            id: 3,
+            original: "Hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        });
+        let old = review_prompt(&project, 3, "model").unwrap();
+        project.settings.advanced.tuning.temperature = Some(0.2);
+        let changed = review_prompt(&project, 3, "model").unwrap();
+        assert_ne!(
+            qa::session::signature(&old),
+            qa::session::signature(&changed)
+        );
+    }
+
+    #[test]
+    fn v5_signature_tracks_distant_related_context() {
+        let mut project = Project::default();
+        project.settings.advanced.review_v5 = true;
+        project.cues = (0..12)
+            .map(|id| Cue {
+                id,
+                original: if id == 0 || id == 10 {
+                    "Rareword".into()
+                } else {
+                    format!("line {id}")
+                },
+                translation: "譯文".into(),
+                ..Default::default()
+            })
+            .collect();
+        let before = review_prompt(&project, 0, "model").unwrap();
+        project.cues[10].translation = "新的譯文".into();
+        assert_ne!(before, review_prompt(&project, 0, "model").unwrap());
+    }
+
+    #[test]
+    fn v5_signature_tracks_terms_from_distant_context() {
+        let cues: Vec<_> = (0..12)
+            .map(|id| Cue {
+                id,
+                original: if id == 0 {
+                    "Rareword".into()
+                } else if id == 10 {
+                    "Rareword tracking".into()
+                } else {
+                    format!("line {id}")
+                },
+                ..Default::default()
+            })
+            .collect();
+        let mut terms = vec![qa::Term {
+            source: "tracking".into(),
+            preferred: "追蹤".into(),
+            aliases: vec![],
+            forbidden: vec![],
+        }];
+        let before = qa::v5::context_prompt("prompt", &cues, &[0], &terms);
+        terms[0].preferred = "跟蹤".into();
+        assert_ne!(
+            before,
+            qa::v5::context_prompt("prompt", &cues, &[0], &terms)
+        );
+    }
+
+    #[test]
+    fn v5_setting_and_version_survive_round_trip_and_invalidate_signature() {
+        let mut project = Project::default();
+        project.settings.advanced.review_v5 = true;
+        project.settings.advanced.review_model = "review-model".into();
+        project.cues.push(Cue {
+            id: 1,
+            original: "Hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        });
+        let before = review_prompt(&project, 1, "model").unwrap();
+        let mut restored: Project =
+            serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert!(restored.settings.advanced.review_v5);
+        assert_eq!(restored.settings.advanced.review_model, "review-model");
+        restored.settings.endpoint = project.settings.endpoint.clone();
+        assert_eq!(before, review_prompt(&restored, 1, "model").unwrap());
+        restored.cues[0].version += 1;
+        assert_ne!(before, review_prompt(&restored, 1, "model").unwrap());
+    }
+
+    #[test]
+    fn video_title_keeps_track_after_long_filename() {
+        let track = video::Track {
+            index: 4,
+            label: "繁體中文".into(),
+        };
+        let title = video_title(
+            Path::new("abcdefghijklmnopqrstuvwxyz0123456789-long.mkv"),
+            &track,
+        );
+        assert!(title.contains("軌 4：繁體中文"));
+        assert!(title.contains('…'));
+    }
+
+    #[test]
+    fn next_step_tracks_progress() {
+        assert_eq!(next_step(true, 2, 0), "import");
+        assert_eq!(next_step(false, 0, 0), "import");
+        assert_eq!(next_step(false, 2, 1), "start_main");
+        assert_eq!(next_step(false, 2, 0), "export");
+    }
+
+    #[test]
+    fn review_prompt_uses_actual_model_for_signature() {
+        let mut project = Project::default();
+        project.settings.endpoint = LOCAL_ENDPOINT.into();
+        project.settings.model = LOCAL_MODEL.into();
+        project.cues.push(Cue {
+            id: 3,
+            original: "Hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        });
+        let implicit = review_prompt(&project, 3, "").expect("prompt");
+        let explicit = review_prompt(&project, 3, LOCAL_MODEL).expect("prompt");
+        assert_eq!(
+            qa::session::signature(&implicit),
+            qa::session::signature(&explicit)
+        );
+    }
+}

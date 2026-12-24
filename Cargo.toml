@@ -1,0 +1,27 @@
+[package]
+name = "subtitle-crew"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/KarlSideProjects/subtitle-crew"
+
+[features]
+default = ["gui"]
+gui = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+gpui = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+ferrous-opencc = "0.4"
+
+[profile.dev]
+debug = 0
+
+[[bin]]
+name = "subtitle-crew"
+path = "src/main.rs"
+required-features = ["gui"]

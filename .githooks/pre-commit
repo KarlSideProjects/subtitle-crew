@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$PATH"
+while IFS= read -r -d '' path; do
+    lower=${path,,}
+    case "/$lower" in
+        */.env|*/.env.*|*.srt|*.ass|*.ssa|*.vtt|*.sub|*.sbv|*.pem|*.key|*.p12|*.pfx|*/id_rsa|*/id_ed25519|*/private/*|*/private-acceptance/*|*/私人驗收/*)
+            printf '禁止提交私人資料或金鑰：%s\n' "$path" >&2
+            exit 1
+            ;;
+    esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+git diff --cached --check
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+while IFS= read -r -d '' path; do
+    case "$path" in
+        *.rs)
+            git show ":$path" > "$tmp/staged.rs"
+            rustfmt --edition 2021 --config skip_children=true --check "$tmp/staged.rs"
+            ;;
+        *.sh|.githooks/*)
+            git show ":$path" > "$tmp/staged.sh"
+            bash -n "$tmp/staged.sh"
+            ;;
+    esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
