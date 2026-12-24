@@ -2817,7 +2817,8 @@ impl Render for Studio {
                             .w(px(276.))
                             .flex()
                             .items_center()
-                            .gap_4()
+                            .gap_2()
+                            .child(gui_journey::crew_logo())
                             .child(
                                 div()
                                     .text_xl()
@@ -3743,6 +3744,13 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("subtitle-crew".into()),
+                icon: image::load_from_memory_with_format(
+                    gui_journey::LOGO_PNG,
+                    image::ImageFormat::Png,
+                )
+                .ok()
+                .map(|logo| Arc::new(logo.into_rgba8())),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("字幕小隊".into()),
                     ..Default::default()

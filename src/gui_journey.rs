@@ -1,58 +1,30 @@
 use super::*;
 use gpui::{ExternalPaths, FontWeight};
 
+pub(super) const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
 pub(super) fn crew_logo() -> Div {
+    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    let logo = LOGO
+        .get_or_init(|| {
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                LOGO_PNG.to_vec(),
+            ))
+        })
+        .clone();
     div()
         .relative()
-        .w(px(38.))
+        .w(px(48.))
         .h(px(38.))
         .flex_shrink_0()
+        .overflow_hidden()
         .child(
-            div()
+            gpui::img(logo)
                 .absolute()
-                .left(px(8.))
-                .top(px(26.))
-                .w(px(9.))
-                .h(px(10.))
-                .rounded_sm()
-                .bg(rgb(0xad452a)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .w(px(38.))
-                .h(px(30.))
-                .rounded_xl()
-                .bg(rgb(0xad452a))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(10.))
-                        .top(px(9.))
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(rgb(0xffffff)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(23.))
-                        .top(px(9.))
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(rgb(0xffffff)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(10.))
-                        .top(px(20.))
-                        .w(px(18.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(0xffffff)),
-                ),
+                .top(px(-5.))
+                .left(px(0.))
+                .size(px(48.)),
         )
 }
 

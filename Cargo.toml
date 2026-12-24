@@ -7,11 +7,12 @@ repository = "https://github.com/KarlSideProjects/subtitle-crew"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:gpui_platform"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:image"]
 
 [dependencies]
 gpui = { version = "0.3.0", optional = true }
 gpui_platform = { version = "0.3.0", features = ["x11", "wayland"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"

@@ -62,6 +62,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 改動第十一版智慧審校、工作事件、快取、並行或流程切換時，必讀 docs/驗收.md 的「智慧審校與即時流程圖」。既有故事分析與新分流要分開測。執行 ./scripts/check.sh，核對模擬紀錄與 target/gui-smoke 畫面。鎖定列異動、過期寫回、失敗變完成、未授權切換一律阻止交付。實機對照使用專案外的同版初稿，只對覆蓋相同且無漏回的測試報速度。未通過三片雙評前維持第十版預設。
 
 ## 七畫面修改
+軟體圖示取自 assets/logo.svg，等比例置中輸出透明 512×512 的 assets/logo.png。更換後重新建置，依 docs/驗收.md 檢查頂欄與桌面啟動項目。
 使用 C 版雙欄配置。左欄放小隊與操作，右欄放七步即時流程。核對兩種視窗尺寸的預設展開、收合及重新展開，確認 SMOKE_FLOW_DETAILS 依序記錄 closed 和 open。設定、選軌和工作台沿用暖色底、深棕文字與磚紅主按鈕。
 替換工作小隊圖集時，執行 frame_positions_skip_padding_and_cover_the_sheet 與完整驗收，依 docs/驗收.md「字幕工作小隊」核對 target/gui-smoke 的光圈與流程列。步驟錯位或圖集接縫須保留證據、修正後重驗。
 
