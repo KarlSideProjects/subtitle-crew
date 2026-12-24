@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="512" viewBox="0 0 160 128" role="img" aria-labelledby="title">
+  <title id="title">字幕小隊標誌</title>
+  <defs>
+    <path id="tail" d="M122 68 C144 72 157 57 151 39 C147 27 134 27 131 34 C127 42 137 43 137 50 C137 56 131 58 123 55 Z"/>
+    <path id="owl" d="M18 66 C15 57 16 42 20 34 L19 24 L29 29 Q39 25 49 30 L56 26 L54 38 C58 47 57 59 54 66 Z"/>
+    <path id="cat" d="M52 65 C47 57 48 43 53 35 L51 19 Q51 15 55 17 L65 24 Q80 19 91 24 L101 17 Q105 15 105 19 L103 35 C109 44 109 57 105 65 Z"/>
+    <path id="squirrel" d="M103 66 C100 58 101 46 106 39 Q103 32 109 29 Q115 27 119 33 Q125 32 131 36 Q137 32 141 38 Q144 43 139 47 C142 56 140 62 137 67 Z"/>
+    <path id="bubble" d="M24 68 H136 Q146 68 146 78 V101 Q146 111 136 111 H42 L27 119 L29 111 H24 Q14 111 14 101 V78 Q14 68 24 68 Z"/>
+  </defs>
+  <g fill="none" stroke="#FFF3DF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#tail"/><use href="#owl"/><use href="#squirrel"/><use href="#cat"/><use href="#bubble"/>
+  </g>
+  <use href="#tail" fill="#B95E30" stroke="#4A2418" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M130 63 Q149 62 146 45 Q145 39 139 38" fill="none" stroke="#E58D4E" stroke-width="3" stroke-linecap="round"/>
+  <use href="#owl" fill="#8C7180" stroke="#4A2418" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M31 32 L36 36 L41 32" fill="none" stroke="#624655" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="28" cy="45" rx="9" ry="11" fill="#FFF3DF"/>
+  <ellipse cx="44" cy="45" rx="9" ry="11" fill="#FFF3DF"/>
+  <g fill="#4A2418"><circle cx="30" cy="46" r="2.5"/><circle cx="42" cy="46" r="2.5"/></g>
+  <path d="M33 52 L39 52 L36 57 Z" fill="#F7C657" stroke="#4A2418" stroke-width="1.5" stroke-linejoin="round"/>
+  <use href="#squirrel" fill="#B95E30" stroke="#4A2418" stroke-width="3.5" stroke-linejoin="round"/>
+  <ellipse cx="113" cy="53" rx="7" ry="8" fill="#FFE3BA"/>
+  <ellipse cx="132" cy="53" rx="7" ry="8" fill="#FFE3BA"/>
+  <g fill="#4A2418"><circle cx="114" cy="46" r="2.3"/><circle cx="130" cy="46" r="2.3"/></g>
+  <path d="M120 52 Q122 54 124 52 M122 53 Q122 58 118 57 M122 53 Q122 58 126 57" fill="none" stroke="#4A2418" stroke-width="2" stroke-linecap="round"/>
+  <use href="#cat" fill="#F6A04D" stroke="#4A2418" stroke-width="3.5" stroke-linejoin="round"/>
+  <g fill="none" stroke="#CE712D" stroke-width="3" stroke-linecap="round"><path d="M72 25 L73 31 M83 25 L82 31 M51 42 L57 44 M104 42 L98 44"/></g>
+  <g fill="#4A2418"><circle cx="66" cy="45" r="2.4"/><circle cx="90" cy="45" r="2.4"/></g>
+  <g fill="#F5B2A0"><ellipse cx="60" cy="51" rx="4" ry="2.5"/><ellipse cx="96" cy="51" rx="4" ry="2.5"/></g>
+  <path d="M75 50 Q78 53 81 50 M78 52 Q78 57 74 56 M78 52 Q78 57 82 56" fill="none" stroke="#4A2418" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <use href="#bubble" fill="#AD432A" stroke="#4A2418" stroke-width="3.5" stroke-linejoin="round"/>
+  <g stroke="#4A2418" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M21 64 Q22 58 28 59 Q34 60 34 66 L33 71 Q28 74 23 71 Z" fill="#8C7180"/>
+    <path d="M56 65 Q56 59 61 59 Q66 59 66 65 V70 Q61 73 56 70 Z" fill="#FFF3DF"/>
+    <path d="M90 65 Q90 59 95 59 Q100 59 100 65 V70 Q95 73 90 70 Z" fill="#FFF3DF"/>
+    <path d="M126 65 Q126 59 132 59 Q138 59 138 65 L137 70 Q132 73 127 70 Z" fill="#FFE3BA"/>
+  </g>
+  <g fill="none" stroke="#FFF3DF" stroke-width="6.5" stroke-linecap="round"><path d="M43 85 H117"/><path d="M57 100 H103"/></g>
+</svg>
