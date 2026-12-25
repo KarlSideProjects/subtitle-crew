@@ -60,28 +60,42 @@ if [[ ${1:-} == --inside ]]; then
     # Exercise the actual subtitle-only button before any lookup.
     xdotool mousemove --window "$window" 900 50 click 1
     wait_event SMOKE_SUBTITLE_ONLY
+    wait_event 'SMOKE_INLINE confirm_names'
+    sleep .4
+    xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_TRANSLATION_STARTED
     ! grep -q SMOKE_FILM_LOOKUP "$SMOKE_LOG/app.log" || exit 1
     xdotool mousemove --window "$window" 460 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     xdotool mousemove --window "$window" 50 90 click 1
     wait_event SMOKE_FILE_LOADED 2
+    wait_event 'SMOKE_VIDEO_TRACK 2'
     test -f "$SMOKE_TMP/original.srt"
     grep -q 'Second track only' "$SMOKE_TMP/original.srt"
     touch "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 488 50 click 1
+    wait_event 'SMOKE_INLINE film_input'
+    sleep .4
+    xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_NO_FILM
+    wait_event 'SMOKE_INLINE confirm_names' 2
+    sleep .4
+    xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_TRANSLATION_STARTED 2
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-fallback.png"
     xdotool mousemove --window "$window" 458 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED 2
     rm "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
+    wait_event 'SMOKE_INLINE film_input' 2
     sleep .75
     xdotool windowfocus "$window" key Escape
     sleep .5
     ! grep -q SMOKE_FILM_APPLIED "$SMOKE_LOG/app.log" || exit 1
     xdotool mousemove --window "$window" 810 285 click 1
+    wait_event 'SMOKE_INLINE film_input' 3
+    sleep .4
+    xdotool windowfocus "$window" key ctrl+Return
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film.png"
     xdotool windowsize "$window" 980 660
@@ -108,9 +122,20 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 1078 540 click 5 click 5 click 5
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/scrolled.png"
-    xdotool mousemove --window "$window" 1018 708 click 1
-    sleep 2
-    grep -q "第二個測試 0" "$SMOKE_TMP/edit-input"
+    xdotool mousemove --window "$window" 1018 696 click 1
+    wait_event 'SMOKE_INLINE edit'
+    sleep .4
+    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit.png"
+    xdotool windowsize "$window" 980 660
+    sleep 1
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit-small.png"
+    xdotool windowsize "$window" 1200 760
+    sleep 1
+    xdotool windowfocus "$window" key ctrl+a ctrl+c
+    [[ $(xclip -selection clipboard -o) == '第二個測試 0' ]]
+    xdotool type --clearmodifiers 'Edited translation'
+    xdotool key ctrl+Return
+    wait_event 'SMOKE_INLINE_SAVED edit'
     xdotool mousemove --window "$window" 588 50 click 1
     sleep 2
     test -f "$SMOKE_TMP/export.srt"
@@ -232,7 +257,7 @@ trap cleanup EXIT
 trap "exit 143" TERM
 export XDG_RUNTIME_DIR="$SMOKE_TMP/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
-for cmd in Xvfb xvfb-run xdotool ffmpeg ffprobe dbus-run-session timeout cargo xwininfo xauth python3; do command -v "$cmd" >/dev/null; done
+for cmd in Xvfb xvfb-run xdotool ffmpeg ffprobe dbus-run-session timeout cargo xwininfo xauth python3 xclip; do command -v "$cmd" >/dev/null; done
 mkdir -p "$SMOKE_TMP/bin"
 cat > "$SMOKE_TMP/bin/zenity" <<'ZENITY'
 #!/usr/bin/env bash
@@ -240,15 +265,12 @@ set -euo pipefail
 printf '%s\n' "$*" >> "$SMOKE_LOG/dialogs.log"
 case "$*" in
   *--version*) echo '4.0';;
-  *--list*) cat > "$SMOKE_TMP/tracks"; grep -qx 2 "$SMOKE_TMP/tracks"; echo 2;;
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
   *'選擇影片或字幕檔'*) echo "$SMOKE_TMP/second.srt";;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
   *'另存原文字幕'*) echo "$SMOKE_TMP/original.srt";;
+  *'尚未儲存的變更'*) echo '捨棄變更';;
   *'輸出譯文 SRT'*) if [[ ${SUBTRANS_JOURNEY_SMOKE:-} ]]; then echo "$SMOKE_TMP/journey-export.srt"; else echo "$SMOKE_TMP/export.srt"; fi;;
-  *'編輯譯文'*) cat > "$SMOKE_TMP/edit-input"; echo 'Edited translation';;
-  *'確認不確定的名詞'*) cat;;
-  *'更換影片'*) exit 0;;
   *) exit 1;;
 esac
 ZENITY
@@ -263,7 +285,7 @@ cat > "$SMOKE_TMP/second.srt" <<'SRT'
 00:00:01,000 --> 00:00:02,000
 Second track only
 SRT
-ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=320x240:rate=1:duration=3 -i "$SMOKE_TMP/first.srt" -i "$SMOKE_TMP/second.srt" -map 0 -map 1 -map 2 -c:v mpeg4 -c:s srt "$SMOKE_TMP/input.mkv"
+ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=320x240:rate=1:duration=3 -i "$SMOKE_TMP/first.srt" -i "$SMOKE_TMP/second.srt" -map 0 -map 1 -map 2 -metadata:s:s:0 language=jpn -metadata:s:s:1 language=eng -c:v mpeg4 -c:s srt "$SMOKE_TMP/input.mkv"
 sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
 : > "$SMOKE_LOG/dialogs.log"
 : > "$SMOKE_LOG/build.log"

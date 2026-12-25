@@ -96,6 +96,8 @@ pub struct Edit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_language: Option<String>,
     pub v11: crate::v11::Options,
     pub tuning: ModelTuning,
     pub review_v5: bool,
@@ -133,6 +135,7 @@ pub struct AdvancedSettings {
 impl Default for AdvancedSettings {
     fn default() -> Self {
         Self {
+            source_language: None,
             v11: crate::v11::Options::default(),
             tuning: ModelTuning::default(),
             review_v5: false,

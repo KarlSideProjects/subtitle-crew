@@ -106,7 +106,13 @@ impl Studio {
 
     pub(super) fn journey_render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let scene_width = (window.viewport_size().width / px(1.) - 48.) * 0.34 - 32.;
-        let scene_height = scene_width * 2. / 3.;
+        let compact_video = self.journey == Journey::Ready && self.video_source.is_some();
+        let scene_height = if compact_video {
+            90.
+        } else {
+            scene_width * 2. / 3.
+        };
+        let image_width = if compact_video { 135. } else { scene_width };
         if self.journey == Journey::Review && self.current_journey() == Journey::Done {
             self.journey = Journey::Done;
         }
@@ -159,7 +165,7 @@ impl Studio {
         let _ = stage_name;
         let page = match self.journey {
             Journey::Home => self.journey_home(cx),
-            Journey::Ready => self.journey_ready(cx),
+            Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
             Journey::Working => self.journey_working(cx),
             Journey::Review => self.journey_review(cx),
             Journey::Done => self.journey_done(cx),
@@ -171,7 +177,7 @@ impl Studio {
             self.output_path.is_some(),
         );
         let next = match self.journey {
-            Journey::Home => "下一步：確認字幕",
+            Journey::Home => "下一步：選擇影片或字幕檔",
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
@@ -193,6 +199,10 @@ impl Studio {
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
             .font_family("Noto Sans CJK TC")
+            .when(self.draft_prompt, |panel| panel.child(self.draft_panel(cx)))
+            .when(self.inline_undo == Some(self.revision), |d| {
+                d.child(self.undo_notice(cx))
+            })
             .child(
                 div()
                     .h(px(64.))
@@ -223,7 +233,7 @@ impl Studio {
                             .gap_5()
                             .items_center()
                             .text_sm()
-                            .text_color(rgb(0x806d62))
+                            .text_color(rgb(0x6b584e))
                             .when(!self.no_file, |row| {
                                 row.child(
                                     div()
@@ -295,15 +305,16 @@ impl Studio {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(scene_width))
+                                    .w(px(image_width))
                                     .h(px(scene_height))
+                                    .when(compact_video, |scene| scene.mx_auto())
                                     .flex_shrink_0()
                                     .rounded_xl()
                                     .overflow_hidden()
                                     .child(crate::gui_cat::cat_scene(step, active)),
                             )
                             .child(div().id("journey_panel").w_full().child(page))
-                            .child(div().text_sm().text_color(rgb(0x806d62)).child(next)),
+                            .child(div().text_sm().text_color(rgb(0x6b584e)).child(next)),
                     )
                     .child(
                         div()
@@ -336,7 +347,7 @@ impl Studio {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child("選好檔案，剩下的就交給我們。"),
             )
             .child(self.version_choices(cx))
@@ -371,7 +382,7 @@ impl Studio {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child("也可以將檔案拖放到這裡。"),
             )
             .when(self.status != "準備好了", |panel| {
@@ -426,7 +437,7 @@ impl Studio {
                         "太好了，全部確認好了！"
                     }),
             )
-            .child(div().text_sm().text_color(rgb(0x806d62)).child(if stale {
+            .child(div().text_sm().text_color(rgb(0x6b584e)).child(if stale {
                 "部分建議已過期，原譯保留；可重新審校。"
             } else {
                 "字幕已準備好，可以另存新檔。"
@@ -442,7 +453,7 @@ impl Studio {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x806d62))
+                            .text_color(rgb(0x6b584e))
                             .child(format!("{} 句已翻譯", self.project.cues.len())),
                     ),
             )
@@ -505,7 +516,7 @@ impl Studio {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child(self.status.clone()),
             )
     }

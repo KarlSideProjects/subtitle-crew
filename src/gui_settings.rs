@@ -20,7 +20,7 @@ impl Studio {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .children(
                 [
                     (10u8, "第十版 看懂再翻", "逐組仔細核對"),
@@ -31,12 +31,30 @@ impl Studio {
                     let selected = self.project.settings.advanced.review_version() == version;
                     div()
                         .id(("journey_version", version as usize))
-                        .cursor_pointer()
+                        .when(!busy, |choice| {
+                            choice
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0xffd9b5)))
+                        })
                         .px_2()
                         .py_1()
                         .text_sm()
                         .rounded_md()
-                        .bg(rgb(if selected { 0xffe7cd } else { 0xfaf3e7 }))
+                        .bg(rgb(if busy {
+                            0xeee7df
+                        } else if selected {
+                            0xffe7cd
+                        } else {
+                            0xfaf3e7
+                        }))
+                        .text_color(rgb(if busy {
+                            0x6b584e
+                        } else if selected {
+                            0x92361f
+                        } else {
+                            0x432d26
+                        }))
+                        .when(selected, |choice| choice.font_weight(FontWeight::BOLD))
                         .child(format!(
                             "{}  {} · {}",
                             if selected { "●" } else { "○" },
@@ -120,6 +138,7 @@ impl Studio {
                             .child("完成，返回")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_settings = false;
+                                this.show_tuning = false;
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_JOURNEY_SETTINGS close");
@@ -209,9 +228,6 @@ impl Studio {
                                     [
                                         ("settings", "設定服務網址與模型"),
                                         ("local", "使用本機模型"),
-                                        ("advanced", "進階參數"),
-                                        ("advanced_import", "匯入設定"),
-                                        ("advanced_export", "匯出設定"),
                                     ]
                                     .into_iter()
                                     .map(|(id, label)| {
@@ -241,128 +257,182 @@ impl Studio {
                             )))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child("溫度")
-                                    .children(
+                                    .id("settings_advanced_toggle")
+                                    .cursor_pointer()
+                                    .text_color(rgb(0xad452a))
+                                    .child(if self.show_tuning {
+                                        "進階設定 ▴"
+                                    } else {
+                                        "進階設定 ▾"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_tuning = !this.show_tuning;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.show_tuning, |view| {
+                                view.child(
+                                    div().flex().flex_wrap().gap_2().children(
                                         [
-                                            ("預設", None),
-                                            ("0", Some(0.0)),
-                                            ("0.2", Some(0.2)),
-                                            ("0.6", Some(0.6)),
-                                            ("1", Some(1.0)),
+                                            ("advanced", "進階參數"),
+                                            ("advanced_import", "匯入設定"),
+                                            ("advanced_export", "匯出設定"),
                                         ]
                                         .into_iter()
-                                        .enumerate()
                                         .map(
-                                            |(i, (label, value))| {
+                                            |(id, label)| {
                                                 div()
-                                                    .id(("settings_temperature", i))
+                                                    .id(id)
                                                     .cursor_pointer()
                                                     .px_3()
-                                                    .py_1()
+                                                    .py_2()
                                                     .rounded_md()
-                                                    .bg(rgb(if tuning.temperature == value {
-                                                        0xffe7cd
-                                                    } else {
-                                                        0xfaf3e7
-                                                    }))
+                                                    .bg(rgb(0xfaf3e7))
                                                     .child(label)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if this.change_tuning(|t| {
-                                                            t.temperature = value
-                                                        }) {
-                                                            cx.notify();
+                                                        if this.cancel.is_none() && !this.starting {
+                                                            this.action(id, cx);
                                                         }
                                                     }))
                                             },
                                         ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child("思考強度")
-                                    .children(
-                                        [
-                                            ("自動", None, None),
-                                            ("關閉", Some(false), None),
-                                            ("低", Some(true), Some("low")),
-                                            ("中", Some(true), Some("medium")),
-                                            ("高", Some(true), Some("high")),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(
-                                            |(i, (label, thinking, effort))| {
-                                                div()
-                                                    .id(("settings_thinking", i))
-                                                    .cursor_pointer()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(rgb(
-                                                        if tuning.thinking == thinking
-                                                            && tuning.effort.as_deref() == effort
-                                                        {
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child("溫度")
+                                        .children(
+                                            [
+                                                ("預設", None),
+                                                ("0", Some(0.0)),
+                                                ("0.2", Some(0.2)),
+                                                ("0.6", Some(0.6)),
+                                                ("1", Some(1.0)),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(
+                                                |(i, (label, value))| {
+                                                    div()
+                                                        .id(("settings_temperature", i))
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .bg(rgb(if tuning.temperature == value {
                                                             0xffe7cd
                                                         } else {
                                                             0xfaf3e7
-                                                        },
-                                                    ))
-                                                    .child(label)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if this.change_tuning(|t| {
-                                                            t.thinking = thinking;
-                                                            t.effort = effort.map(str::to_string);
-                                                        }) {
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child("智慧審校並行數")
-                                    .children([1usize, 2].into_iter().map(|n| {
-                                        div()
-                                            .id(("settings_concurrency", n))
-                                            .cursor_pointer()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgb(
-                                                if self.project.settings.advanced.smart_concurrency
-                                                    == n
-                                                {
-                                                    0xffe7cd
-                                                } else {
-                                                    0xfaf3e7
+                                                        }))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if this.change_tuning(|t| {
+                                                                    t.temperature = value
+                                                                }) {
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
                                                 },
-                                            ))
-                                            .child(n.to_string())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.cancel.is_none() && !this.starting {
-                                                    this.project
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child("思考強度")
+                                        .children(
+                                            [
+                                                ("自動", None, None),
+                                                ("關閉", Some(false), None),
+                                                ("低", Some(true), Some("low")),
+                                                ("中", Some(true), Some("medium")),
+                                                ("高", Some(true), Some("high")),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(
+                                                |(i, (label, thinking, effort))| {
+                                                    div()
+                                                        .id(("settings_thinking", i))
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .bg(rgb(
+                                                            if tuning.thinking == thinking
+                                                                && tuning.effort.as_deref()
+                                                                    == effort
+                                                            {
+                                                                0xffe7cd
+                                                            } else {
+                                                                0xfaf3e7
+                                                            },
+                                                        ))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if this.change_tuning(|t| {
+                                                                    t.thinking = thinking;
+                                                                    t.effort =
+                                                                        effort.map(str::to_string);
+                                                                }) {
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child("智慧審校並行數")
+                                        .children([1usize, 2].into_iter().map(|n| {
+                                            div()
+                                                .id(("settings_concurrency", n))
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgb(
+                                                    if self
+                                                        .project
                                                         .settings
                                                         .advanced
-                                                        .smart_concurrency = n;
-                                                    this.revision += 1;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                    })),
-                            )
+                                                        .smart_concurrency
+                                                        == n
+                                                    {
+                                                        0xffe7cd
+                                                    } else {
+                                                        0xfaf3e7
+                                                    },
+                                                ))
+                                                .child(n.to_string())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.cancel.is_none() && !this.starting {
+                                                        this.project
+                                                            .settings
+                                                            .advanced
+                                                            .smart_concurrency = n;
+                                                        this.revision += 1;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        })),
+                                )
+                            })
                             .when(busy, |view| {
                                 view.child(div().text_sm().child("工作進行中，設定暫時無法修改。"))
                             })
@@ -394,6 +464,7 @@ impl Studio {
                                     .child("開啟專業編輯 ›")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_settings = false;
+                                        this.show_tuning = false;
                                         this.journey = gui_journey::Journey::Workbench;
                                         cx.notify();
                                     })),

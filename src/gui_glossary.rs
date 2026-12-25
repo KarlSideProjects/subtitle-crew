@@ -2,6 +2,7 @@ use super::*;
 use subtitle_crew::{glossary as g, model::Settings};
 
 pub(super) fn fresh(mut settings: Settings, scanned: bool) -> Settings {
+    settings.advanced.source_language = None;
     if settings.advanced.review_v9 || scanned {
         settings.advanced.terms.clear();
     }
@@ -17,7 +18,7 @@ pub(super) fn activate(p: &mut Project) {
     p.review_session.units.clear();
 }
 
-fn apply_rows(p: &mut Project, text: &str) -> Result<(), String> {
+pub(super) fn apply_rows(p: &mut Project, text: &str) -> Result<(), String> {
     let mut answers = std::collections::BTreeMap::new();
     for line in text
         .lines()
@@ -49,7 +50,7 @@ fn apply_rows(p: &mut Project, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn confirmation_text(p: &Project) -> String {
+pub(super) fn confirmation_text(p: &Project) -> String {
     let mut text = String::from("# 只修改等號右邊的譯名。刪掉整行就略過。取消會保留進度。\n");
     for t in &p.glossary.pending {
         if let Some(c) = p
@@ -82,14 +83,6 @@ fn confirmation_text(p: &Project) -> String {
     text
 }
 
-pub(super) fn confirm(p: &mut Project) -> Result<(), String> {
-    if p.glossary.pending.is_empty() {
-        return Ok(());
-    }
-    let text = confirmation_text(p);
-    let edited = edit_named(&text, "確認不確定的名詞").ok_or("已暫停，按翻譯可繼續確認")?;
-    apply_rows(p, &edited)
-}
 pub(super) fn action(mut p: Project, action: &str) -> Result<(Option<Project>, String), String> {
     match action {
         "series_in" => {
@@ -114,39 +107,6 @@ pub(super) fn action(mut p: Project, action: &str) -> Result<(Option<Project>, S
             activate(&mut p);
             Ok((Some(p), "已載入字庫。按翻譯，先整理這集的名字。".into()))
         }
-        "edit_names" => {
-            let mut text = String::from(
-                "# 每行一筆，格式為 英文 = 中文。新增或改名後按確定。刪除該行會移除詞條。\n",
-            );
-            let current = &p.settings.advanced.terms;
-            for t in current {
-                text.push_str(&format!("{} = {}\n", t.source, t.preferred));
-            }
-            let edited = edit_named(&text, "編輯這集的字庫").ok_or("已取消修改")?;
-            let mut next = vec![];
-            for line in edited
-                .lines()
-                .filter(|s| !s.trim().is_empty() && !s.starts_with("# "))
-            {
-                let (key, value) = line
-                    .split_once(" = ")
-                    .ok_or("請依照 英文 = 中文 的格式填寫")?;
-                let mut t = current
-                    .iter()
-                    .find(|t| t.source == key)
-                    .cloned()
-                    .unwrap_or_else(|| g::term(key.into(), String::new()));
-                t.preferred = subtitle_crew::opencc::to_tw(value.trim())?;
-                next.push(t);
-            }
-            g::validate(&next)?;
-            p.glossary
-                .pending
-                .retain(|item| !next.iter().any(|t| t.source == item.source));
-            p.settings.advanced.terms = next;
-            activate(&mut p);
-            Ok((Some(p), "字庫已更新。按「核對名詞」檢查已有的譯文。".into()))
-        }
         "series_out" => {
             let terms = &p.settings.advanced.terms;
             if terms.is_empty() {
@@ -170,7 +130,6 @@ pub(super) fn action(mut p: Project, action: &str) -> Result<(Option<Project>, S
             ))
         }
         _ => {
-            confirm(&mut p)?;
             let count = g::harmonize(&mut p)?;
             let missing = g::audit(&p.cues, &p.settings.advanced.terms)?;
             let mut summary = format!("已統一 {count} 條，還有 {} 處要確認。", missing.len());
@@ -180,36 +139,84 @@ pub(super) fn action(mut p: Project, action: &str) -> Result<(Option<Project>, S
                     first.id, first.source, first.preferred
                 ));
             }
-            if !missing.is_empty() {
-                let detail = missing
-                    .iter()
-                    .map(|m| {
-                        format!(
-                            "第 {} 條　{} → {} {}",
-                            m.id,
-                            m.source,
-                            m.preferred,
-                            if m.locked { "（已鎖定）" } else { "" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let _ = dialog(&[
-                    "--info",
-                    "--no-markup",
-                    "--title=請查看這些名字",
-                    "--text",
-                    &detail,
-                ]);
-            }
             Ok((Some(p), summary))
         }
+    }
+}
+
+pub(super) fn names_text(p: &Project) -> String {
+    let mut text = String::from("# 每行一筆，格式為 英文 = 中文。刪除該行會移除詞條。\n");
+    for t in &p.settings.advanced.terms {
+        text.push_str(&format!("{} = {}\n", t.source, t.preferred));
+    }
+    text
+}
+pub(super) fn apply_names(p: &mut Project, text: &str) -> Result<(), String> {
+    let current = &p.settings.advanced.terms;
+    let mut next = vec![];
+    for line in text
+        .lines()
+        .filter(|s| !s.trim().is_empty() && !s.starts_with("# "))
+    {
+        let (key, value) = line
+            .split_once(" = ")
+            .ok_or("請依照 英文 = 中文 的格式填寫")?;
+        let mut t = current
+            .iter()
+            .find(|t| t.source == key)
+            .cloned()
+            .unwrap_or_else(|| g::term(key.into(), String::new()));
+        t.preferred = subtitle_crew::opencc::to_tw(value.trim())?;
+        next.push(t);
+    }
+    g::validate(&next)?;
+    p.glossary
+        .pending
+        .retain(|item| !next.iter().any(|t| t.source == item.source));
+    p.settings.advanced.terms = next;
+    activate(p);
+    Ok(())
+}
+
+pub(super) fn details(p: &Project) -> String {
+    match g::audit(&p.cues, &p.settings.advanced.terms) {
+        Ok(missing) if missing.is_empty() => "沒有待確認的名字".into(),
+        Ok(missing) => missing
+            .iter()
+            .map(|m| {
+                format!(
+                    "第 {} 條　{} → {} {}",
+                    m.id,
+                    m.source,
+                    m.preferred,
+                    if m.locked { "（已鎖定）" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => e,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_clears_source_language_after_project_roundtrip() {
+        let mut project = Project::default();
+        project.settings.advanced.source_language = Some("jpn".into());
+        let saved = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.settings.advanced.source_language.as_deref(),
+            Some("jpn")
+        );
+        assert_eq!(
+            fresh(restored.settings, false).advanced.source_language,
+            None
+        );
+    }
+
     #[test]
     fn confirmation_counts_exact_candidates_and_keeps_single_quiet() {
         let mut p = Project::default();

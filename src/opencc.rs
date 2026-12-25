@@ -4,6 +4,45 @@ use std::sync::OnceLock;
 
 static CONVERTER: OnceLock<Result<OpenCC, String>> = OnceLock::new();
 
+fn split_ambiguous_phrase(ch: char, tail: &str) -> bool {
+    if ch == '家' {
+        return tail.starts_with("俱樂部") || tail.starts_with("俱乐部");
+    }
+    let adverb = matches!(ch, '那' | '這' | '这')
+        && [
+            "只解決",
+            "只解决",
+            "只代表",
+            "只意味著",
+            "只意味着",
+            "只會讓",
+            "只会让",
+            "只能靠",
+            "只需要",
+            "只剩下",
+        ]
+        .iter()
+        .any(|phrase| tail.starts_with(phrase));
+    if !adverb {
+        return false;
+    }
+    // shortcut: only common animal names, expand when further cases are verified.
+    let animal = tail
+        .split(|c: char| {
+            c.is_ascii_punctuation() || c.is_whitespace() || "，。；：！？、".contains(c)
+        })
+        .next()
+        .unwrap_or_default()
+        .split('的')
+        .skip(1)
+        .any(|part| {
+            part.chars()
+                .next()
+                .is_some_and(|c| "猫貓狗鸟鳥鱼魚兔鸡雞鸭鴨".contains(c))
+        });
+    !animal
+}
+
 pub fn to_tw(text: &str) -> Result<String, String> {
     let converter = CONVERTER
         .get_or_init(|| OpenCC::from_config(BuiltinConfig::S2tw).map_err(|error| error.to_string()))
@@ -11,12 +50,12 @@ pub fn to_tw(text: &str) -> Result<String, String> {
         .map_err(Clone::clone)?;
     let convert = |output: &mut String, segment: &str| {
         let mut remaining = segment;
-        // Split after 家 so OpenCC does not interpret 家俱樂部 as furniture.
-        while let Some((start, _)) = remaining.match_indices('家').find(|(start, _)| {
-            let tail = &remaining[start + '家'.len_utf8()..];
-            tail.starts_with("俱樂部") || tail.starts_with("俱乐部")
+        // Split ambiguous phrases before OpenCC chooses the wrong meaning.
+        while let Some((start, ch)) = remaining.char_indices().find(|(start, ch)| {
+            let tail = &remaining[start + ch.len_utf8()..];
+            split_ambiguous_phrase(*ch, tail)
         }) {
-            let end = start + '家'.len_utf8();
+            let end = start + ch.len_utf8();
             output.push_str(&converter.convert(&remaining[..end]));
             remaining = &remaining[end..];
         }
@@ -167,6 +206,47 @@ mod tests {
         let result = to_tw(input).unwrap();
         assert_eq!(result, "一家俱樂部、兩家俱樂部；傢俱、傢俱、傢俱、傢伙、傢俱樂部；<font title=\"家俱乐部\">一家俱樂部</font>");
         assert_eq!(to_tw(&result).unwrap(), result);
+    }
+    #[test]
+    fn preserves_adverb_only_without_changing_classifiers() {
+        let input = concat!(
+            "那只解決了问题，这只解决了问题；這只代表、那只意味著、这只会让、那只能靠、這只需要、那只剩下；",
+            "那只需要照顾的猫、那只解决了问题的狗、那只会让人笑的鸟、那只解決了我的問題；",
+            "那只猫、这只狗、一只鸟、那隻會說話的鳥、那只会说话的鸟、这只能飞的猫、那只手；",
+            "<font title=\"那只解决\">那只解决</font>"
+        );
+        let expected = concat!(
+            "那只解決了問題，這只解決了問題；這只代表、那只意味著、這只會讓、那只能靠、這只需要、那只剩下；",
+            "那隻需要照顧的貓、那隻解決了問題的狗、那隻會讓人笑的鳥、那只解決了我的問題；",
+            "那隻貓、這隻狗、一隻鳥、那隻會說話的鳥、那隻會說話的鳥、這隻能飛的貓、那隻手；",
+            "<font title=\"那只解决\">那只解決</font>"
+        );
+        let converted = to_tw(input).unwrap();
+        assert_eq!(converted, expected);
+        assert_eq!(to_tw(&converted).unwrap(), expected);
+        assert_eq!(
+            to_tw("那只解决了问题，走来的猫").unwrap(),
+            "那只解決了問題，走來的貓"
+        );
+        let project = Project {
+            cues: vec![
+                Cue {
+                    id: 1,
+                    translation: input.into(),
+                    ..Default::default()
+                },
+                Cue {
+                    id: 2,
+                    translation: input.into(),
+                    locked: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let result = finalize(&project).unwrap();
+        assert_eq!(result.cues[0].translation, expected);
+        assert_eq!(result.cues[1].translation, input);
     }
     #[test]
     fn confirmed_terms_keep_exact_spelling_during_finalize() {

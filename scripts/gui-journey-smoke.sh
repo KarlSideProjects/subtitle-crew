@@ -79,6 +79,9 @@ wait_event 'SMOKE_JOURNEY working'
 wait_event 'SMOKE_JOURNEY_STAGE glossary'
 capture glossary
 kill -CONT "$SMOKE_MOCK_PID"
+wait_event 'SMOKE_INLINE confirm_names'
+sleep .4
+xdotool windowfocus "$window" key ctrl+Return
 wait_event 'SMOKE_JOURNEY_STAGE translating'
 xdotool mousemove --window "$window" 1140 96 click 1
 wait_event 'SMOKE_FLOW_DETAILS closed'

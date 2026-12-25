@@ -55,7 +55,7 @@ impl Studio {
             ));
         }
     }
-    pub(super) fn journey_ready(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn journey_ready(&mut self, compact: bool, cx: &mut Context<Self>) -> Div {
         #[cfg(test)]
         if smoke_endpoint().is_some() {
             eprintln!(
@@ -63,17 +63,40 @@ impl Studio {
                 self.project.settings.advanced.review_version()
             );
         }
+        let title = self
+            .video_source
+            .as_ref()
+            .map(|(path, _, _)| {
+                let name = Path::new(path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let chars: Vec<char> = name.chars().collect();
+                if chars.len() > 16 {
+                    format!(
+                        "{}…{}",
+                        chars[..8].iter().collect::<String>(),
+                        chars[chars.len() - 7..].iter().collect::<String>()
+                    )
+                } else {
+                    name.into_owned()
+                }
+            })
+            .unwrap_or_else(|| self.file_title.clone());
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xad452a))
-                    .child("●  準備開始"),
-            )
+            .when(compact, |panel| panel.gap_2())
+            .when(!compact, |panel| panel.gap_3())
+            .when(!compact, |panel| {
+                panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xad452a))
+                        .child("●  準備開始"),
+                )
+            })
             .child(
                 div()
                     .text_2xl()
@@ -87,16 +110,15 @@ impl Studio {
                     .p_3()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(self.file_title.clone()),
-                    )
-                    .child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
+                    .child(div().font_weight(FontWeight::BOLD).child(title))
+                    .child(div().text_sm().text_color(rgb(0x6b584e)).child(format!(
                         "共 {} 句 · 原文 → 繁體中文",
                         self.project.cues.len()
                     ))),
             )
+            .when(self.video_source.is_some(), |panel| {
+                panel.child(self.track_choices(cx))
+            })
             .child(self.version_choices(cx))
             .child(
                 div()
@@ -122,7 +144,7 @@ impl Studio {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child("只用字幕也能翻譯，不會自動上網。"),
             )
             .child(
@@ -163,7 +185,7 @@ impl Studio {
                             preview.child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0x806d62))
+                                    .text_color(rgb(0x6b584e))
                                     .child("目前沒有影片畫格"),
                             )
                         })
@@ -178,7 +200,7 @@ impl Studio {
                 panel.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x806d62))
+                        .text_color(rgb(0x6b584e))
                         .child(self.status.clone()),
                 )
             })
@@ -232,7 +254,7 @@ impl Studio {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x806d62))
+                            .text_color(rgb(0x6b584e))
                             .child(display.count),
                     )
                     .when_some(percent, |row, value| {
@@ -248,7 +270,7 @@ impl Studio {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child(wait.unwrap_or_else(|| self.status.clone())),
             )
             .when_some(display.fraction, |panel, value| {
@@ -442,10 +464,10 @@ impl Studio {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x806d62))
+                    .text_color(rgb(0x6b584e))
                     .child(format!("還有 {} 句待確認，由你決定最後的譯法。", ids.len())),
             )
-            .child(div().text_xs().text_color(rgb(0x806d62)).child(reason))
+            .child(div().text_xs().text_color(rgb(0x6b584e)).child(reason))
             .child(
                 div()
                     .rounded_lg()

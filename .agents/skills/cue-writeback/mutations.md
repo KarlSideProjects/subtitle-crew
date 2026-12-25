@@ -18,3 +18,13 @@ cargo test --locked --offline --no-default-features --test cue_writeback normal_
 一般界限使用廣度優先，表中的路徑是該事件集合內首次檢出的最短路徑。正常重載是單獨的固定案例。五次均以最終驗證器實際測試失敗檢出。恢復原始 `engine.rs` 後重跑 `bounded`，通過，深度 5、8738 個狀態、18502 次轉移。以上未改動產品原始碼。
 
 更新版本上限後，在獨立暫存副本將 `next_version` 的 `< u64::MAX` 改成 `<= u64::MAX`，執行 `boundary_reload` 時確實因錯誤接受 MAX-1 寫入而失敗。還原副本後，四項有界驗證均通過，涵蓋 MAX-1 寫入及鎖定拒絕、原專案不變與重開，以及 MAX-2 正常遞增後重開。
+
+## 首次提交前的基準
+
+2026-12-20 使用 rustc 1.100.1（20ddd0171），當時尚無 HEAD。以下為歷史紀錄，不能證明目前提交已同步。從根目錄以 `sha256sum src/{engine,main,model}.rs` 比對。
+
+```
+3791f7b595efce7dd0fed30d00d6f51928cee570418e2e9bd11c389741492e16  src/engine.rs
+336013ee0cd2993e5ecef83700ae3616c6670b1b5a5600d8f6e6ffe01719ce6b  src/main.rs
+d0a59f71ad23cdc89af340d6deacb6048fe89d74492d7996fd3d8059f2d32562  src/model.rs
+```

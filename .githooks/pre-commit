@@ -2,15 +2,23 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/.cargo/bin:$PATH"
-while IFS= read -r -d '' path; do
-    lower=${path,,}
-    case "/$lower" in
-        */.env|*/.env.*|*.srt|*.ass|*.ssa|*.vtt|*.sub|*.sbv|*.pem|*.key|*.p12|*.pfx|*/id_rsa|*/id_ed25519|*/private/*|*/private-acceptance/*|*/私人驗收/*)
-            printf '禁止提交私人資料或金鑰：%s\n' "$path" >&2
-            exit 1
-            ;;
-    esac
-done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+check_paths() {
+    while IFS= read -r -d '' path; do
+        lower=${path,,}
+        case "/$lower" in
+            */.env|*/.env.*|*.srt|*.ass|*.ssa|*.vtt|*.sub|*.sbv|*.pem|*.key|*.p12|*.pfx|*/id_rsa|*/id_ed25519|*/private/*|*/private-acceptance/*|*/私人驗收/*)
+                printf '禁止提交私人資料或金鑰：%s\n' "$path" >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+if [[ ${1:-} == --tracked ]]; then
+    git ls-files -z | check_paths
+    exit 0
+fi
+git diff --cached --name-only --diff-filter=ACMR -z | check_paths
 
 git diff --cached --check
 tmp=$(mktemp -d)

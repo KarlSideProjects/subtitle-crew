@@ -1,8 +1,11 @@
 mod buddy;
 mod dependencies;
 mod gui_cat;
+mod gui_edit;
+mod gui_files;
 mod gui_film;
 mod gui_flow;
+mod gui_input;
 mod gui_studio;
 use gui_flow::Flow;
 mod gui_glossary;
@@ -13,8 +16,8 @@ mod gui_settings;
 mod video;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Div, FocusHandle, KeyDownEvent, Window,
-    WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, Context, Div, FocusHandle, Focusable,
+    KeyDownEvent, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use std::sync::{
@@ -22,14 +25,25 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use std::{
-    fs,
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{fs, io::Write, path::Path, process::Command};
 use subtitle_crew::model::{Mode, ModelTuning, Project};
 use subtitle_crew::{engine, qa, srt};
+
+fn advanced_preset(
+    settings: &subtitle_crew::model::AdvancedSettings,
+) -> subtitle_crew::model::AdvancedSettings {
+    let mut preset = settings.clone();
+    preset.source_language = None;
+    preset
+}
+
+fn apply_advanced_preset(
+    project: &mut Project,
+    mut preset: subtitle_crew::model::AdvancedSettings,
+) {
+    preset.source_language = project.settings.advanced.source_language.clone();
+    project.settings.advanced = preset;
+}
 
 fn new_gui_project() -> Project {
     let mut project = Project::default();
@@ -48,6 +62,11 @@ struct Studio {
     flow: Flow,
     journey: gui_journey::Journey,
     show_settings: bool,
+    video_source: Option<(String, Vec<video::Track>, usize)>,
+    original_path: Option<String>,
+    saved_project: Option<String>,
+    draft_prompt: bool,
+    track_menu: bool,
     output_path: Option<String>,
     preview_frame: Option<Arc<gpui::Image>>,
     preview_cache: gui_studio::PreviewCache,
@@ -84,6 +103,8 @@ struct Studio {
     suggestions: Vec<qa::ai::Suggestion>,
     suggestion_prompts: std::collections::HashMap<usize, String>,
     review_model: String,
+    inline_editor: Option<gui_edit::Editor>,
+    inline_undo: Option<u64>,
 }
 
 fn v11_tuning(options: &subtitle_crew::v11::Options, role: usize) -> &ModelTuning {
@@ -253,6 +274,19 @@ fn write_new(path: &str, data: impl AsRef<[u8]>) -> Result<(), String> {
         .open(path)
         .map_err(|e| e.to_string())?;
     file.write_all(data.as_ref()).map_err(|e| e.to_string())
+}
+
+fn project_changed(project: &Project, saved: Option<&str>) -> bool {
+    serde_json::to_string(project).ok().as_deref() != saved
+}
+
+fn save_progress(path: &str, original: Option<&str>, project: &Project) -> Result<(), String> {
+    if original.is_some_and(|source| {
+        path == source || matches!((fs::canonicalize(path), fs::canonicalize(source)), (Ok(a), Ok(b)) if a == b)
+    }) {
+        return Err("不能覆寫原始字幕或影片，請選擇其他位置".into());
+    }
+    engine::save(Path::new(path), project)
 }
 
 fn quality(project: &Project) -> qa::Report {
@@ -455,82 +489,6 @@ fn video_title(path: &Path, track: &video::Track) -> String {
         short_title(&path.file_name().unwrap_or_default().to_string_lossy()),
         track.index,
         short_title(&track.label)
-    )
-}
-
-fn choose_track(tracks: &[video::Track]) -> Result<Option<&video::Track>, String> {
-    if tracks.len() == 1 {
-        return Ok(tracks.first());
-    }
-    let mut child = Command::new("zenity")
-        .args([
-            "--list",
-            "--title=選擇影片字幕軌",
-            "--text=請選擇要讀取的字幕",
-            "--column=編號",
-            "--column=字幕軌",
-            "--hide-column=1",
-            "--print-column=1",
-            "--ok-label=讀取字幕",
-            "--cancel-label=取消",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut input) = child.stdin.take() {
-        for track in tracks {
-            writeln!(
-                input,
-                "{}\n軌 {}：{}",
-                track.index,
-                track.index,
-                track.label.replace(['\n', '\r'], " ")
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let index = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<usize>()
-        .map_err(|e| e.to_string())?;
-    tracks
-        .iter()
-        .find(|track| track.index == index)
-        .map(Some)
-        .ok_or_else(|| "字幕軌無效".to_string())
-}
-
-fn edit_text(text: &str) -> Option<String> {
-    edit_named(text, "編輯譯文")
-}
-fn edit_named(text: &str, title: &str) -> Option<String> {
-    let mut child = Command::new("zenity")
-        .args([
-            "--text-info",
-            "--editable",
-            "--title",
-            title,
-            "--width=640",
-            "--height=400",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(text.as_bytes()).ok()?;
-    let result = child.wait_with_output().ok()?;
-    if !result.status.success() {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&result.stdout)
-            .trim_end_matches('\n')
-            .to_string(),
     )
 }
 
@@ -746,7 +704,12 @@ impl Studio {
                 }
                 match result {
                     Ok(model) => {
+                        let clean = this.saved_project.as_ref()
+                            == serde_json::to_string(&this.project).ok().as_ref();
                         this.project.settings.model = model.clone();
+                        if clean {
+                            this.saved_project = serde_json::to_string(&this.project).ok();
+                        }
                         this.status = format!("已接上本機模型：{model}");
                     }
                     Err(_) => this.status = "找不到本機模型，請檢查服務或手動設定".into(),
@@ -834,6 +797,15 @@ impl Studio {
         if self.flow.dialog.is_some() || self.cancel.is_some() || self.starting {
             self.status = "已有工作進行中".into();
             cx.notify();
+            return;
+        }
+        if !review_only
+            && self.project.glossary.complete
+            && !self.project.glossary.pending.is_empty()
+            && (self.project.settings.advanced.review_v9
+                || self.project.settings.advanced.v11.quality > 0)
+        {
+            self.open_editor("confirm_names", cx);
             return;
         }
         if review_only
@@ -1050,7 +1022,7 @@ impl Studio {
                                 return Err("整理已停止".into());
                             }
                             let _ = progress.send((p.glossary.scanned, p.glossary.pending.len()));
-                            gui_glossary::confirm(&mut p)?;
+                            // 人工確認回到主執行緒，取消時保留掃描結果。
                             Ok(())
                         })();
                         if outcome.is_err() {
@@ -1090,6 +1062,13 @@ impl Studio {
                             this.flow.log("字庫尚未完成");
                             this.flow.error = Some(e.clone());
                             this.status = e;
+                            return false;
+                        }
+                        if !prepared.glossary.pending.is_empty() {
+                            this.project.settings.advanced.terms =
+                                prepared.settings.advanced.terms.clone();
+                            this.status = "確認名詞後繼續翻譯；取消會保留掃描進度".into();
+                            this.open_editor("confirm_names", cx);
                             return false;
                         }
                         this.flow.log(format!(
@@ -1719,33 +1698,7 @@ impl Studio {
             cx.notify();
             return;
         }
-        let current = self.review_model.clone();
-        let revision = self.revision;
-        let work = cx.background_executor().spawn(async move {
-            dialog(&[
-                "--entry",
-                "--title=審校模型",
-                "--text=留空時使用翻譯模型",
-                "--entry-text",
-                &current,
-            ])
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(model) = work.await {
-                this.update(cx, |this, cx| {
-                    if this.revision != revision || this.cancel.is_some() || this.starting {
-                        return;
-                    }
-                    this.project.settings.advanced.review_model = model;
-                    this.revision += 1;
-                    this.restore_review();
-                    this.status = "已更新審校模型".into();
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
+        self.open_editor("review_model", cx);
     }
 
     fn action(&mut self, action: &'static str, cx: &mut Context<Self>) {
@@ -1760,6 +1713,7 @@ impl Studio {
                     | "import"
                     | "video"
                     | "choose"
+                    | "track"
                     | "translation"
                     | "series_in"
                     | "series_out"
@@ -1784,14 +1738,50 @@ impl Studio {
             cx.notify();
             return;
         }
+        if action == "glossary" && !self.project.glossary.pending.is_empty() {
+            self.open_editor("confirm_glossary", cx);
+            return;
+        }
+        if matches!(
+            action,
+            "edit"
+                | "batch"
+                | "edit_names"
+                | "settings"
+                | "advanced"
+                | "v11_story_model"
+                | "v11_editor_model"
+                | "v11_judge_model"
+        ) {
+            self.open_editor(action, cx);
+            return;
+        }
+        if action == "export"
+            && self
+                .project
+                .cues
+                .iter()
+                .any(|cue| cue.translation.trim().is_empty())
+        {
+            self.draft_prompt = true;
+            cx.notify();
+            return;
+        }
+        let video_source = self.video_source.clone();
+        let original_path = self.original_path.clone();
+        let dirty = matches!(action, "choose" | "open" | "import" | "video" | "track")
+            && !self.no_file
+            && project_changed(&self.project, self.saved_project.as_deref());
         let project = self.project.clone();
-        let selected = self.selected;
         let review_model = self.review_model.clone();
         let revision = self.revision;
-        let suggested = format!(
-            "--filename={}",
-            gui_journey::suggested_filename(&self.file_title)
-        );
+        let filename = gui_journey::suggested_filename(&self.file_title);
+        let filename = if action == "export_draft" {
+            filename.replace(".srt", ".草稿.srt")
+        } else {
+            filename
+        };
+        let suggested = format!("--filename={filename}");
         let (station, task) = match action {
             "video" | "choose" => (0, "選影片或字幕"),
             "open" => (0, "開啟進度"),
@@ -1813,7 +1803,15 @@ impl Studio {
         let (output_sender, output_receiver) = std::sync::mpsc::channel();
         let (kind_sender, kind_receiver) = std::sync::mpsc::channel();
         let (preview_sender, preview_receiver) = std::sync::mpsc::channel();
+        let (video_sender, video_receiver) = std::sync::mpsc::channel();
+        let (saved_sender, saved_receiver) = std::sync::mpsc::channel();
+        let (original_sender, original_receiver) = std::sync::mpsc::channel();
         let work = cx.background_executor().spawn(async move {
+            let path_arg_index = if action == "track" {
+                path.as_deref().and_then(|p| p.parse::<usize>().ok())
+            } else {
+                None
+            };
             let chosen = if action == "choose" {
                 path.or_else(|| dialog(&["--file-selection", "--title=選擇影片或字幕檔"]))
             } else {
@@ -1835,25 +1833,30 @@ impl Studio {
                 action
             };
             let _ = kind_sender.send(action);
-            if matches!(action, "import" | "open")
-                && project
-                    .cues
-                    .iter()
-                    .any(|cue| !cue.translation.trim().is_empty() || cue.locked)
-                && !Command::new("zenity")
+            if matches!(action, "import" | "open" | "video" | "track") && dirty {
+                let answer = Command::new("zenity")
                     .args([
                         "--question",
-                        "--title=更換字幕",
-                        "--text=換檔會關閉目前字幕，還沒存的修改會消失。",
-                        "--ok-label=換檔",
-                        "--cancel-label=先不換",
-                        "--default-cancel",
+                        "--title=尚未儲存的變更",
+                        "--text=更換前要儲存目前進度嗎？",
+                        "--ok-label=儲存並更換",
+                        "--cancel-label=取消",
+                        "--extra-button=捨棄變更",
                     ])
-                    .status()
-                    .map(|status| status.success())
-                    .unwrap_or(false)
-            {
-                return None;
+                    .output();
+                match answer {
+                    Ok(output) if String::from_utf8_lossy(&output.stdout).trim() == "捨棄變更" =>
+                        {}
+                    Ok(output) if output.status.success() => {
+                        let path = dialog(&["--file-selection", "--save", "--title=儲存專案"])?;
+                        if let Err(error) = save_progress(&path, original_path.as_deref(), &project)
+                        {
+                            return Some(Err(error));
+                        }
+                        let _ = saved_sender.send(serde_json::to_string(&project).ok());
+                    }
+                    _ => return None,
+                }
             }
             match action {
                 "series_in" | "series_out" | "edit_names" | "glossary" => {
@@ -1874,12 +1877,14 @@ impl Studio {
                     })
                 }),
                 "save" => dialog(&["--file-selection", "--save", "--title=儲存專案"]).map(|p| {
-                    engine::save(Path::new(&p), &project).map(|()| (None, "已儲存專案".to_string()))
+                    save_progress(&p, original_path.as_deref(), &project)
+                        .map(|()| (None, "已儲存專案".to_string()))
                 }),
                 "import" => chosen
                     .or_else(|| dialog(&["--file-selection", "--title=匯入原文 SRT"]))
                     .map(|p| {
                         let _ = basename.send(gui_film::basename(Path::new(&p)));
+                        let _ = original_sender.send(p.clone());
                         fs::read_to_string(&p)
                             .map_err(|e| e.to_string())
                             .and_then(|data| srt::parse(&data))
@@ -1904,81 +1909,77 @@ impl Studio {
                                 )
                             })
                     }),
-                "video" => chosen
-                    .or_else(|| dialog(&["--file-selection", "--title=選擇含有內嵌字幕的影片"]))
-                    .and_then(|p| {
-                        let path = Path::new(&p);
-                        let result = (|| {
-                            let _ = progress.send("尋找影片字幕軌");
-                            let tracks = video::tracks(path)?;
-                            if tracks.is_empty() {
-                                return Err("影片沒有可用的字幕軌".to_string());
+                "video" | "track" => (if action == "track" {
+                    video_source.as_ref().map(|source| source.0.clone())
+                } else {
+                    chosen
+                        .or_else(|| dialog(&["--file-selection", "--title=選擇含有內嵌字幕的影片"]))
+                })
+                .and_then(|p| {
+                    let path = Path::new(&p);
+                    let result = (|| {
+                        let _ = progress.send("尋找影片字幕軌");
+                        let tracks = if action == "track" {
+                            video_source.as_ref().unwrap().1.clone()
+                        } else {
+                            video::tracks(path)?
+                        };
+                        let index = if action == "track" {
+                            path_arg_index
+                        } else {
+                            video::preferred(&tracks)
+                        };
+                        let track = tracks
+                            .iter()
+                            .find(|track| Some(track.index) == index)
+                            .ok_or_else(|| "影片沒有可用的字幕軌".to_string())?;
+                        let _ = progress.send("取出影片字幕");
+                        let cues = video::extract(path, track)?;
+                        if let Ok(frame) = Command::new("ffmpeg")
+                            .args(["-v", "error", "-i"])
+                            .arg(path)
+                            .args([
+                                "-frames:v",
+                                "1",
+                                "-vf",
+                                "scale=960:-2",
+                                "-f",
+                                "image2pipe",
+                                "-vcodec",
+                                "png",
+                                "-",
+                            ])
+                            .output()
+                        {
+                            if frame.status.success() && !frame.stdout.is_empty() {
+                                let _ = preview_sender.send(frame.stdout);
                             }
-                            let _ = progress.send("選擇要翻的字幕軌");
-                            let Some(track) = choose_track(&tracks)? else {
-                                return Ok(None);
-                            };
-                            let _ = progress.send("取出影片字幕");
-                            let cues = video::extract(path, track)?;
-                            if project
-                                .cues
-                                .iter()
-                                .any(|cue| !cue.translation.trim().is_empty() || cue.locked)
-                                && !Command::new("zenity")
-                                    .args([
-                                        "--question",
-                                        "--title=更換影片",
-                                        "--text=換影片會關閉目前字幕，還沒存的修改會消失。",
-                                        "--ok-label=換影片",
-                                        "--cancel-label=先不換",
-                                        "--default-cancel",
-                                    ])
-                                    .status()
-                                    .map(|status| status.success())
-                                    .unwrap_or(false)
-                            {
-                                return Ok(None);
-                            }
-                            if let Ok(frame) = Command::new("ffmpeg")
-                                .args(["-v", "error", "-i"])
-                                .arg(path)
-                                .args([
-                                    "-frames:v",
-                                    "1",
-                                    "-vf",
-                                    "scale=960:-2",
-                                    "-f",
-                                    "image2pipe",
-                                    "-vcodec",
-                                    "png",
-                                    "-",
-                                ])
-                                .output()
-                            {
-                                if frame.status.success() && !frame.stdout.is_empty() {
-                                    let _ = preview_sender.send(frame.stdout);
-                                }
-                            }
-                            let title = video_title(path, track);
-                            let _ = basename.send(gui_film::basename(path));
-                            Ok(Some((
-                                Some(Project {
-                                    cues,
-                                    settings: gui_glossary::fresh(
-                                        project.settings,
-                                        project.glossary.complete || project.glossary.scanned > 0,
-                                    ),
-                                    ..Default::default()
-                                }),
-                                format!("已開啟 {}", title),
-                            )))
-                        })();
-                        match result {
-                            Ok(Some(value)) => Some(Ok(value)),
-                            Ok(None) => None,
-                            Err(error) => Some(Err(error)),
                         }
-                    }),
+                        let title = video_title(path, track);
+                        let _ = video_sender.send((p.clone(), tracks.clone(), track.index));
+                        let mut settings = gui_glossary::fresh(
+                            project.settings,
+                            project.glossary.complete || project.glossary.scanned > 0,
+                        );
+                        settings.advanced.source_language =
+                            Some(track.language.clone().unwrap_or_else(|| "und".into()));
+                        let _ = basename.send(gui_film::basename(path));
+                        let _ = original_sender.send(p.clone());
+                        Ok(Some((
+                            Some(Project {
+                                cues,
+                                settings,
+                                ..Default::default()
+                            }),
+                            format!("已開啟 {}", title),
+                        )))
+                    })();
+                    match result {
+                        Ok(Some(value)) => Some(Ok(value)),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                }),
                 "original" => {
                     dialog(&["--file-selection", "--save", "--title=另存原文字幕"]).map(|p| {
                         write_new(&p, srt::export(&project.cues, false))
@@ -1994,44 +1995,30 @@ impl Studio {
                             Ok((Some(updated), "已匯入譯文字幕".to_string()))
                         })
                 }),
-                "export" => dialog(&[
+                "export" | "export_draft" => dialog(&[
                     "--file-selection",
                     "--save",
                     "--title=輸出譯文 SRT",
                     &suggested,
                 ])
-                .and_then(|p| {
-                    if project
-                        .cues
-                        .iter()
-                        .any(|cue| cue.translation.trim().is_empty())
-                        && !Command::new("zenity")
-                            .args([
-                                "--question",
-                                "--title=字幕尚未完成",
-                                "--text=仍有未翻譯字幕，確定輸出？",
-                            ])
-                            .status()
-                            .map(|status| status.success())
-                            .unwrap_or(false)
-                    {
-                        return None;
-                    }
+                .map(|p| {
                     if project.settings.advanced.review_v6 {
                         let _ = progress.send("轉成繁中，核對譯名");
                     }
-                    Some(export_translation(&project).and_then(|text| {
+                    export_translation(&project).and_then(|text| {
                         let _ = progress.send("寫入字幕檔");
                         write_new(&p, text).map(|()| {
                             let _ = output_sender.send(p.clone());
-                            let message = if project.settings.advanced.review_v6 {
+                            let message = if action == "export_draft" {
+                                "未完成草稿已存檔"
+                            } else if project.settings.advanced.review_v6 {
                                 "已存檔，鎖定字幕保留原樣"
                             } else {
                                 "字幕已存檔"
                             };
                             (None, message.to_string())
                         })
-                    }))
+                    })
                 }),
                 "report" => {
                     dialog(&["--file-selection", "--save", "--title=儲存品質報告"]).map(|p| {
@@ -2119,73 +2106,6 @@ impl Studio {
                         write_new(&p, output).map(|()| (None, "已輸出品質報告".to_string()))
                     })
                 }
-                "batch" => dialog(&[
-                    "--forms",
-                    "--title=批次取代",
-                    "--separator=|",
-                    "--add-entry=尋找",
-                    "--add-entry=取代為",
-                ])
-                .and_then(|input| {
-                    let (from, to) = input.split_once('|')?;
-                    if from.is_empty() {
-                        return Some(Err("尋找文字不可為空".into()));
-                    }
-                    let changes: Vec<_> = project
-                        .cues
-                        .iter()
-                        .filter(|c| !c.locked && c.translation.contains(from))
-                        .map(|c| {
-                            (
-                                c.id,
-                                c.version,
-                                c.translation.replace(from, to),
-                                c.translation.clone(),
-                            )
-                        })
-                        .collect();
-                    let preview = changes
-                        .iter()
-                        .map(|(id, _, new, old)| format!("#{}\n{}\n→ {}", id, old, new))
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    if changes.is_empty() {
-                        return Some(Err("沒有符合的字幕".into()));
-                    }
-                    let confirmed = Command::new("zenity")
-                        .args([
-                            "--question",
-                            "--title=確認批次修改",
-                            "--width=650",
-                            "--text",
-                            &preview,
-                        ])
-                        .status()
-                        .ok()?
-                        .success();
-                    if !confirmed {
-                        return None;
-                    }
-                    let mut updated = project;
-                    for (id, version, replacement, _) in changes {
-                        if !engine::apply_translation(&mut updated, id, version, replacement) {
-                            return Some(Err("字幕已保留、資料過期或版本已達上限".into()));
-                        }
-                    }
-                    Some(Ok((Some(updated), "已套用批次修改".to_string())))
-                }),
-                "edit" => project
-                    .cues
-                    .get(selected)
-                    .and_then(|cue| edit_text(&cue.translation))
-                    .map(|text| {
-                        let mut updated = project;
-                        let cue = updated.cues[selected].clone();
-                        if !engine::apply_translation(&mut updated, cue.id, cue.version, text) {
-                            return Err("字幕已保留或資料過期".into());
-                        }
-                        Ok((Some(updated), "已更新譯文".to_string()))
-                    }),
                 "advanced_import" => {
                     dialog(&["--file-selection", "--title=匯入進階設定"]).map(|path| {
                         fs::read_to_string(path)
@@ -2202,80 +2122,25 @@ impl Studio {
                             })
                             .map(|advanced| {
                                 let mut updated = project;
-                                updated.settings.advanced = advanced;
+                                apply_advanced_preset(&mut updated, advanced);
                                 (Some(updated), "已匯入進階設定".to_string())
                             })
                     })
                 }
                 "advanced_export" => {
                     dialog(&["--file-selection", "--save", "--title=匯出進階設定"]).map(|path| {
-                        serde_json::to_string_pretty(&project.settings.advanced)
+                        serde_json::to_string_pretty(&advanced_preset(&project.settings.advanced))
                             .map_err(|e| e.to_string())
                             .and_then(|data| write_new(&path, data))
                             .map(|()| (None, "已匯出進階設定".to_string()))
                     })
                 }
-                "advanced" => edit_text(
-                    &serde_json::to_string_pretty(&project.settings.advanced).unwrap_or_default(),
-                )
-                .map(|text| {
-                    serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&text)
-                        .map_err(|e| e.to_string())
-                        .and_then(|advanced| {
-                            advanced.tuning.validate()?;
-                            Ok(advanced)
-                        })
-                        .map(|advanced| {
-                            let mut updated = project;
-                            updated.settings.advanced = advanced;
-                            (Some(updated), "已更新進階設定".to_string())
-                        })
-                }),
                 "local" => Some(subtitle_crew::film::local_model().map(|model| {
                     let mut updated = project;
                     updated.settings.endpoint = LOCAL_ENDPOINT.into();
                     updated.settings.model = model.clone();
                     (Some(updated), format!("已接上本機模型：{model}"))
                 })),
-                "v11_story_model" | "v11_editor_model" | "v11_judge_model" => {
-                    let current = match action {
-                        "v11_story_model" => &project.settings.advanced.v11.story_model,
-                        "v11_editor_model" => &project.settings.advanced.v11.editor_model,
-                        _ => &project.settings.advanced.v11.judge_model,
-                    };
-                    dialog(&[
-                        "--entry",
-                        "--title=設定模型",
-                        "--text=留空沿用翻譯模型",
-                        "--entry-text",
-                        current,
-                    ])
-                    .map(|model| {
-                        let mut updated = project;
-                        match action {
-                            "v11_story_model" => &mut updated.settings.advanced.v11.story_model,
-                            "v11_editor_model" => &mut updated.settings.advanced.v11.editor_model,
-                            _ => &mut updated.settings.advanced.v11.judge_model,
-                        }
-                        .clone_from(&model);
-                        Ok((Some(updated), "已更新模型".to_string()))
-                    })
-                }
-                "settings" => dialog(&[
-                    "--forms",
-                    "--title=模型設定",
-                    "--text=請輸入服務網址與模型名稱",
-                    "--separator=|",
-                    "--add-entry=服務網址",
-                    "--add-entry=模型名稱",
-                ])
-                .map(|text| {
-                    let mut updated = project;
-                    let (endpoint, model) = text.split_once('|').unwrap_or((&text, ""));
-                    updated.settings.endpoint = endpoint.to_string();
-                    updated.settings.model = model.to_string();
-                    Ok((Some(updated), "已更新模型設定".to_string()))
-                }),
                 _ => None,
             }
         });
@@ -2302,19 +2167,32 @@ impl Studio {
             let action = kind_receiver.try_recv().unwrap_or(action);
             this.update(cx, |this, cx| {
                 this.flow.dialog = None;
+                if let Ok(Some(saved)) = saved_receiver.try_recv() {
+                    this.saved_project = Some(saved);
+                }
                 if let Some(result) = result {
                     match result {
                         Ok((Some(project), message))
                             if this.revision == revision
                                 && !(matches!(
                                     action,
-                                    "video" | "series_in" | "glossary" | "edit_names"
+                                    "video" | "track" | "series_in" | "glossary" | "edit_names"
                                 ) && (this.cancel.is_some() || this.starting)) =>
                         {
                             this.undo = Some(this.project.clone());
                             this.project = project;
                             this.preview_cache.invalidate();
-                            if matches!(action, "open" | "import" | "video") {
+                            if matches!(action, "open" | "import" | "video" | "track") {
+                                this.original_path = original_receiver.try_recv().ok();
+                                this.video_source = if matches!(action, "video" | "track") {
+                                    video_receiver.try_recv().ok()
+                                } else {
+                                    None
+                                };
+                                #[cfg(test)]
+                                if let Some((_, _, index)) = &this.video_source {
+                                    eprintln!("SMOKE_VIDEO_TRACK {index}");
+                                }
                                 this.flow = Flow::default();
                                 this.flow.log(format!(
                                     "{} · 讀入 {} 句",
@@ -2356,11 +2234,18 @@ impl Studio {
                                     | "settings"
                                     | "import"
                                     | "video"
+                                    | "track"
                                     | "series_in"
                                     | "edit_names"
                                     | "glossary"
                             ) {
                                 this.restore_review();
+                            }
+                            if matches!(action, "open" | "import" | "video" | "track") {
+                                this.saved_project = serde_json::to_string(&this.project).ok();
+                                this.show_preview = matches!(action, "video" | "track");
+                                this.track_menu = false;
+                                this.draft_prompt = false;
                             }
                             this.mode = this.project.settings.advanced.mode;
                             if this.filter {
@@ -2374,7 +2259,7 @@ impl Studio {
                                 this.selected = 0;
                             }
                             this.revision += 1;
-                            if matches!(action, "open" | "import" | "video" | "glossary")
+                            if matches!(action, "open" | "import" | "video" | "track" | "glossary")
                                 && this.journey != gui_journey::Journey::Workbench
                             {
                                 this.journey = this.current_journey();
@@ -2391,9 +2276,19 @@ impl Studio {
                             this.flow.error = None;
                             this.flow.stopped = false;
                             this.status = message;
+                            if action == "glossary" && !this.project.glossary.pending.is_empty() {
+                                this.open_editor("glossary_details", cx);
+                            }
                         }
                         Ok((Some(_), _)) => this.status = "資料已變更，操作結果未套用".into(),
                         Ok((None, message)) => {
+                            if action == "save" && this.revision == revision {
+                                this.saved_project = serde_json::to_string(&this.project).ok();
+                            }
+                            if matches!(action, "export" | "export_draft") {
+                                this.track_menu = false;
+                                this.draft_prompt = false;
+                            }
                             if action == "export" {
                                 this.output_path = output_receiver.try_recv().ok();
                                 #[cfg(test)]
@@ -2428,6 +2323,16 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = &mut self.inline_editor {
+            if editor.needs_focus {
+                editor.needs_focus = false;
+                window.focus(&editor.first.read(cx).focus_handle(cx), cx);
+            }
+            return self.editor_page(cx);
+        }
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         if self.show_settings {
             return self.settings_page(cx);
         }
@@ -2435,7 +2340,24 @@ impl Render for Studio {
             return self.film_page(cx);
         }
         if self.journey != gui_journey::Journey::Workbench {
-            return self.journey_render(window, cx);
+            let page = self.journey_render(window, cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(
+                    self.journey == gui_journey::Journey::Review && self.status == "已儲存專案",
+                    |view| {
+                        view.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .bg(rgb(0xfff4e8))
+                                .child(self.status.clone()),
+                        )
+                    },
+                )
+                .child(div().flex_1().min_h_0().child(page));
         }
         if self.no_file {
             return div()
@@ -2512,6 +2434,7 @@ impl Render for Studio {
                                 .text_color(rgb(0xad452a))
                                 .child("回到引導")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_tuning = false;
                                     this.journey = gui_journey::Journey::Home;
                                     cx.notify();
                                 })),
@@ -2800,6 +2723,7 @@ impl Render for Studio {
             .text_color(rgb(0x432d26))
             .font_family("Noto Sans CJK TC")
             .child(self.dependency_notice(cx))
+            .when(self.draft_prompt, |panel| panel.child(self.draft_panel(cx)))
             .child(
                 div()
                     .min_h(px(58.))
@@ -2858,7 +2782,7 @@ impl Render for Studio {
                     )
                     .when(self.should_offer_film() && self.cancel.is_none() && !self.starting, |header| header.child(div().id("subtitle_only").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("只用字幕翻譯").on_click(cx.listener(|this, _, _, cx| { this.skip_film(); this.start(false, cx); }))))
                     .when(pending == 0 && issues > 0 && !needs_v11, |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
-                    .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("回到引導").on_click(cx.listener(|this, _, _, cx| { this.journey = this.current_journey(); cx.notify(); })))
+                    .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("回到引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(
                         div()
                             .id("toggle_tools")
@@ -3708,16 +3632,19 @@ impl Render for Studio {
             )
             .child(
                 div()
-                    .h(px(36.))
+                    .h(px(if self.video_source.is_some() { 48. } else { 36. }))
                     .px_5()
                     .flex()
                     .items_center()
-                    .border_t_1()
+                    .gap_2()
+                    .when(self.video_source.is_none() || !self.track_menu, |bar| bar.border_t_1())
                     .border_color(rgb(0xe5d5c5))
                     .text_sm()
                     .text_color(rgb(0x806d62))
                     .justify_between()
-                    .child(div().min_w_0().overflow_hidden().child(if self.status == self.file_title { "準備好了".to_string() } else { self.status.clone() })),
+                    .when(self.video_source.is_some(), |bar| bar.child(div().relative().w(px(300.)).h(px(32.)).flex_shrink_0().child(div().absolute().bottom(px(0.)).left(px(0.)).w(px(300.)).bg(rgb(0xfaf3e7)).child(self.track_choices(cx)))))
+                    .child(div().min_w_0().overflow_hidden().child(if self.status == self.file_title { "準備好了".to_string() } else { self.status.clone() }))
+                    .when(self.inline_undo == Some(self.revision), |d| d.child(self.undo_notice(cx))),
             )
     }
 }
@@ -3740,6 +3667,7 @@ fn smoke_endpoint() -> Option<String> {
 
 fn main() {
     application().run(|cx: &mut App| {
+        gui_input::bind(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
@@ -3776,6 +3704,11 @@ fn main() {
                     .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")))
                     .map(gui_film::basename)
                     .unwrap_or_default();
+                let original_path = path
+                    .as_ref()
+                    .map(Path::new)
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")))
+                    .map(|p| p.to_string_lossy().into_owned());
                 let (initial, status) = match path {
                     Some(path) => {
                         let path = Path::new(&path);
@@ -3837,6 +3770,13 @@ fn main() {
                         } else {
                             gui_journey::Journey::Ready
                         },
+                        video_source: None,
+                        original_path: if no_file { None } else { original_path },
+                        saved_project: initial
+                            .as_ref()
+                            .and_then(|project| serde_json::to_string(project).ok()),
+                        draft_prompt: false,
+                        track_menu: false,
                         output_path: None,
                         preview_frame: None,
                         preview_cache: Default::default(),
@@ -3872,6 +3812,8 @@ fn main() {
                         suggestions: Vec::new(),
                         suggestion_prompts: Default::default(),
                         review_model: String::new(),
+                        inline_editor: None,
+                        inline_undo: None,
                     };
                     #[cfg(test)]
                     if let Some(endpoint) = smoke_endpoint() {
@@ -3897,6 +3839,43 @@ fn main() {
 mod gui_tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn saved_snapshot_tracks_persistent_changes_and_protects_original() {
+        let mut project = Project::default();
+        let saved = serde_json::to_string(&project).unwrap();
+        assert!(!project_changed(&project, Some(&saved)));
+        project.settings.model = "changed".into();
+        assert!(project_changed(&project, Some(&saved)));
+        project.settings.model.clear();
+        assert!(!project_changed(&project, Some(&saved)));
+        assert!(save_progress("original.srt", Some("original.srt"), &project).is_err());
+    }
+
+    #[test]
+    fn advanced_presets_preserve_video_language_and_project_saves_it() {
+        let mut project = Project::default();
+        project.settings.advanced.source_language = Some("jpn".into());
+        let preset = serde_json::to_string(&advanced_preset(&project.settings.advanced)).unwrap();
+        assert!(!preset.contains("source_language"));
+        let imported =
+            serde_json::from_str(r#"{"source_language":"eng","max_batch_chars":1234}"#).unwrap();
+        apply_advanced_preset(&mut project, imported);
+        assert_eq!(
+            project.settings.advanced.source_language.as_deref(),
+            Some("jpn")
+        );
+        assert_eq!(project.settings.advanced.max_batch_chars, 1234);
+        let saved = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.settings.advanced.source_language.as_deref(),
+            Some("jpn")
+        );
+        project.settings.advanced.source_language = None;
+        apply_advanced_preset(&mut project, serde_json::from_str(&preset).unwrap());
+        assert_eq!(project.settings.advanced.source_language, None);
+    }
 
     #[test]
     fn new_gui_defaults_do_not_change_legacy_settings() {
@@ -4399,6 +4378,9 @@ mod gui_tests {
         let track = video::Track {
             index: 4,
             label: "繁體中文".into(),
+            language: Some("zh".into()),
+            default: false,
+            forced: false,
         };
         let title = video_title(
             Path::new("abcdefghijklmnopqrstuvwxyz0123456789-long.mkv"),

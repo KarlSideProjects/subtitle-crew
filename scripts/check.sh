@@ -9,6 +9,10 @@ if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != --no-gui ]]; }; then
     exit 2
 fi
 
+if [[ $(git rev-parse --show-toplevel 2>/dev/null || true) == "$PWD" ]]; then
+    bash .githooks/pre-commit --tracked
+fi
+
 for tool in bash cargo rustfmt ffmpeg ffprobe python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '缺少必要工具：%s\n' "$tool" >&2

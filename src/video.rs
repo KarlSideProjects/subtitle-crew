@@ -6,6 +6,9 @@ use subtitle_crew::{model::Cue, srt};
 pub struct Track {
     pub index: usize,
     pub label: String,
+    pub language: Option<String>,
+    pub default: bool,
+    pub forced: bool,
 }
 
 fn local_path(path: &Path) -> Result<PathBuf, String> {
@@ -41,6 +44,69 @@ fn run(command: &mut Command, tool: &str) -> Result<Vec<u8>, String> {
         return Err(format!("{tool} 無法讀取此影片或字幕軌"));
     }
     Ok(output.stdout)
+}
+
+fn valid_language(code: &str) -> bool {
+    let mut parts = code.split(['-', '_']);
+    let Some(base) = parts.next() else {
+        return false;
+    };
+    code.len() <= 63
+        && (2..=3).contains(&base.len())
+        && base.bytes().all(|c| c.is_ascii_alphabetic())
+        && !matches!(base.to_ascii_lowercase().as_str(), "und" | "unk")
+        && parts.all(|part| {
+            !part.is_empty() && part.len() <= 8 && part.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+fn language_name(code: &str) -> &'static str {
+    match code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "zho" | "chi" | "zh" => "中文",
+        "eng" | "en" => "英文",
+        "jpn" | "ja" => "日文",
+        "kor" | "ko" => "韓文",
+        "fra" | "fre" | "fr" => "法文",
+        "deu" | "ger" | "de" => "德文",
+        "spa" | "es" => "西班牙文",
+        "tel" | "te" => "泰盧固文",
+        "hin" | "hi" => "印地文",
+        "tam" | "ta" => "泰米爾文",
+        "ita" | "it" => "義大利文",
+        "por" | "pt" => "葡萄牙文",
+        "rus" | "ru" => "俄文",
+        "tha" | "th" => "泰文",
+        "vie" | "vi" => "越南文",
+        "ind" | "id" => "印尼文",
+        "ara" | "ar" => "阿拉伯文",
+        _ => "其他語言",
+    }
+}
+
+pub fn preferred(tracks: &[Track]) -> Option<usize> {
+    tracks
+        .iter()
+        .min_by_key(|track| {
+            let english = track.language.as_deref().is_some_and(|language| {
+                matches!(language.split(['-', '_']).next(), Some("en" | "eng"))
+            });
+            if english && !track.forced {
+                0
+            } else if english {
+                1
+            } else if track.default {
+                2
+            } else {
+                3
+            }
+        })
+        .map(|track| track.index)
 }
 
 pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
@@ -104,31 +170,29 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
         else {
             continue;
         };
-        let language = stream["tags"]["language"].as_str().unwrap_or("und");
-        let name = match language.to_ascii_lowercase().as_str() {
-            "zho" | "chi" | "zh" => "中文",
-            "eng" | "en" => "英文",
-            "jpn" | "ja" => "日文",
-            "kor" | "ko" => "韓文",
-            "fra" | "fre" | "fr" => "法文",
-            "deu" | "ger" | "de" => "德文",
-            "spa" | "es" => "西班牙文",
-            "und" => "未知語言",
-            _ => "其他語言",
-        };
+        let raw = stream["tags"]["language"].as_str().unwrap_or("und");
+        let language = valid_language(raw).then(|| raw.to_ascii_lowercase());
+        let name = language
+            .as_deref()
+            .map(language_name)
+            .unwrap_or("未知語言（自動判讀）");
         let title = stream["tags"]["title"].as_str().unwrap_or("");
-        let mut label = format!("{name} ({language})");
+        let mut label = format!("{name} ({})", language.as_deref().unwrap_or("und"));
         if !title.is_empty() {
+            let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
             label.push_str(&format!(" - {title}"));
         }
         if stream["disposition"]["forced"].as_i64() == Some(1) {
             label.push_str(" [強制]");
         }
         if stream["disposition"]["default"].as_i64() == Some(1) {
-            label.push_str(" [預設]");
+            label.push_str(" [影片預設]");
         }
         tracks.push(Track {
             index,
+            language,
+            default: stream["disposition"]["default"].as_i64() == Some(1),
+            forced: stream["disposition"]["forced"].as_i64() == Some(1),
             label: label.chars().filter(|c| !c.is_control()).collect(),
         });
     }
@@ -165,6 +229,37 @@ pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_codes_and_preferred_track() {
+        assert_eq!(super::language_name("en-US"), "英文");
+        assert_eq!(super::language_name("tel"), "泰盧固文");
+        assert_eq!(super::language_name("xyz"), "其他語言");
+        assert_eq!(super::language_name("ita"), "義大利文");
+        assert_eq!(super::language_name("por-BR"), "葡萄牙文");
+        assert!(!super::valid_language(&format!("en-{}", "a-".repeat(40))));
+        assert!(!super::valid_language("und"));
+        assert!(!super::valid_language("en\nINJECT"));
+        assert!(super::valid_language("zh-Hant"));
+        let track = |index, language: Option<&str>, default, forced| super::Track {
+            index,
+            label: String::new(),
+            language: language.map(str::to_owned),
+            default,
+            forced,
+        };
+        let mut tracks = vec![
+            track(2, Some("ja"), true, false),
+            track(5, Some("en"), false, true),
+            track(9, Some("en-us"), false, false),
+        ];
+        assert_eq!(super::preferred(&tracks), Some(9));
+        tracks.truncate(1);
+        assert_eq!(super::preferred(&tracks), Some(2));
+        tracks[0].default = false;
+        assert_eq!(super::preferred(&tracks), Some(2));
+        assert_eq!(super::preferred(&[]), None);
+    }
+
     #[test]
     fn extracts_second_track() {
         for tool in ["ffmpeg", "ffprobe"] {

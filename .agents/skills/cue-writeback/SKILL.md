@@ -5,34 +5,25 @@ description: 修改字幕寫回、鎖定、版本號、編輯歷史或專案存�
 
 # 字幕寫回
 
-舊結果不能覆蓋後來的編輯。接受新譯文後，使用者也必須能重新開啟儲存的專案。違反前者會改掉已校好的字幕，違反後者會讓整份專案無法開啟。
+舊結果不得覆蓋後來的編輯。成功寫回的專案必須能儲存再開。
 
 ## 執行
 
-從 subtitle-crew 根目錄執行 `bash .agents/skills/cue-writeback/run.sh`。驗證環境使用 rustc 1.100.1（20ddd0171）、Cargo.lock 和離線套件快取。首次若缺套件可先執行 `cargo fetch --locked`。腳本複製目前工作目錄下的正式原始碼至暫存目錄，無需模型或 GUI。若建置失敗，先解決工具或相依性問題，不能記為性質失敗。
+從根目錄跑 `bash .agents/skills/cue-writeback/run.sh`。腳本在暫存副本用 Cargo.lock 和離線快取驗證，不需模型或 GUI。缺套件先跑 `cargo fetch --locked`。建置失敗要先排查工具與相依性，不能判定寫回錯誤。
 
-只排查晚到結果時可加 `--bounded-only`。此選項略過版本上限，交付時請重跑完整命令。scripts/check.sh 與無介面 CI 都會執行完整驗證。
+只查晚到結果可加 `--bounded-only`，仍會跑普通重載，但略過兩個版本邊界。交付前須跑完整驗證，`./scripts/check.sh` 已包含。
 
 ## 判讀
 
-- 先讀 verifier.rs 的 bounded。以兩句不同版本的字幕為起點，按廣度優先探索最多五步。每句只保留一份最近的請求快照，可重送。檢查準駁、版本、其他字幕及編輯歷史。拒絕後專案必須保持原狀。改回相同文字也算編輯。
-- 一步寫回對應 src/engine.rs 的 apply_translation 持有獨占可變參照的區間。start_translation 在取得專案鎖後用請求時的版本呼叫它。鎖定使用 engine::toggle_lock，與 apply_translation 都由 next_version 限制版本。匯入配對 src/srt.rs 的 pair_translation 另有單元測試，不在五步模型內。資料欄位見 src/model.rs 的 Cue、Project、Edit。
-- 遇到反例先按輸出順序重放，逐步對照編號、請求版本、當前版本、鎖定與歷史。若實際呼叫能產生同一序列且違反承諾，保留失敗與最短路徑。若介面、事件切分或輸入前提不同，先記錄差異再修正模型。蓄意改規格時同步更新預期結果和破壞測試，再跑完整命令。
-- boundary_reload 直接呼叫 src/engine.rs 的 save、load 和 apply_translation。版本 18446744073709551614 可載入，但寫回及切換鎖定必須拒絕且不改動專案。penultimate_reload 驗證低一個版本仍可寫回並成功重載。舊版會寫到無法重載的上限，見 mutations.md 的重現紀錄。
-- 不涵蓋實際排程、取消訊號與鎖之間的競爭、復原整個專案、不同專案間的切換、任意長度的事件序列、磁碟故障或譯文語意。
+先對照 [verifier.rs](verifier.rs) 與 src/engine.rs。
 
-破壞測試與最短反例見 [mutations.md](mutations.md)。未取得快照就回傳時，模型使用版本 0 代表無效請求。初始版本分別為 1 和 3。normal_reload 另確認普通版本寫回後可以讀取。
+- `bounded` 用兩句字幕做五步廣度優先搜尋，快照可重送。核對準駁、版本、其他句與歷史。拒絕不改專案，改回相同文字也算編輯。初始狀態與無效快照值見驗證器。
+- 一步寫回對應 `apply_translation` 獨占專案的區間。確認 `start_translation` 取得鎖後傳入請求版本，寫回和 `toggle_lock` 都遵守 `next_version`。
+- `normal_reload` 驗證普通重載。`boundary_reload` 驗證 u64::MAX−1 可讀，拒絕寫回及切換鎖定且原案不變。`penultimate_reload` 驗證再低一版仍可遞增並重載。
+- 搜尋只驗單次寫入。匯入配對另看 src/srt.rs 的 `pair_translation`。第五版整組回滾、遠距上下文過期及重審決策另查 src/main.rs 的 `stage_v5` 與 GUI 測試。不要外推到實際排程、取消與鎖的競爭、專案復原或切換、任意長度事件、磁碟故障或譯文語意。
 
-第五版的 stage_v5 在專案副本逐條呼叫 apply_translation，整組成功才替換專案。上面的搜尋只驗證單次寫入。整組回滾、遠距上下文過期與重審決策另由 GUI 單元測試驗證。
+## 反例與同步
 
-## 同步紀錄
+依輸出順序重放編號、請求版本、當前版本、鎖定和歷史。若實作可重現，保存失敗與最短路徑。若介面、事件切分或輸入前提不同，先記差異再修模型。改規格須同步更新預期與[故障注入](mutations.md)，重跑完整驗證。
 
-2026-12-20 核對時儲存庫尚無第一筆提交，沒有可填的 HEAD。執行 `sha256sum src/{engine,main,model}.rs` 比對下列基準，任何差異都要重看上述對應關係。
-
-```
-3791f7b595efce7dd0fed30d00d6f51928cee570418e2e9bd11c389741492e16  src/engine.rs
-336013ee0cd2993e5ecef83700ae3616c6670b1b5a5600d8f6e6ffe01719ce6b  src/main.rs
-d0a59f71ad23cdc89af340d6deacb6048fe89d74492d7996fd3d8059f2d32562  src/model.rs
-```
-
-首次提交後，確認涵蓋檔案與提交內容一致、模型仍符合程式，並在副本分別移除版本與鎖定檢查、破壞歷史及重載，確認各自失敗，恢復後再重跑。完成後才以 git rev-parse HEAD 記錄同步提交。日後執行 /maintain-formal-verification-skill 依相同步驟更新。
+src/engine.rs、src/main.rs 或 src/model.rs 與[舊基準](mutations.md#首次提交前的基準)不同時，重核模型與實作。依 `/maintain-formal-verification-skill` 在獨立副本逐一破壞版本、鎖定、歷史與重載。各反例確實被抓到、還原後全數通過，且涵蓋檔案與提交一致，才用 `git rev-parse HEAD` 記錄同步提交。不可只更新雜湊。

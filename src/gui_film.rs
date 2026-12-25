@@ -41,7 +41,8 @@ enum LookupError {
 }
 
 fn lookup(
-    _filename: &str,
+    title: String,
+    summary: String,
     job: &AtomicBool,
     progress: std::sync::mpsc::Sender<&'static str>,
 ) -> Result<Film, LookupError> {
@@ -63,19 +64,11 @@ fn lookup(
         }
         return film::confident(&q, &results).ok_or(LookupError::Failed("無法確定是哪部影片"));
     }
-    let input = dialog(&[
-        "--forms",
-        "--title=提供片名或劇情介紹",
-        "--text=輸入片名或英文維基百科／TMDB 連結；也可直接提供劇情介紹，無須上網。",
-        "--add-entry=片名或影片連結（選填）",
-        "--add-entry=劇情介紹（選填，最多 1500 字）",
-        "--separator=\t",
-    ])
-    .ok_or(LookupError::Cancelled)?;
     if job.load(Ordering::Relaxed) {
         return Err(LookupError::Cancelled);
     }
-    let (title, summary) = input.split_once('\t').unwrap_or((&input, ""));
+    let title = title.as_str();
+    let summary = summary.as_str();
     if !summary.trim().is_empty() {
         let title = if title.contains("://") { "" } else { title };
         return film::user_film(title, summary).ok_or(LookupError::Input("片介過長或無效"));
@@ -156,14 +149,20 @@ impl Studio {
         if smoke_endpoint().is_some() {
             eprintln!("SMOKE_FILM_LOOKUP");
         }
+        if self.project.film.is_none() {
+            self.open_editor("film_input", cx);
+            return;
+        }
         self.lookup.attempted = true;
         if let Some(film) = self.project.film.clone() {
             self.lookup.candidate = Some(film);
             cx.notify();
-            return;
         }
+    }
+
+    pub fn start_film(&mut self, title: String, summary: String, cx: &mut Context<Self>) {
+        self.lookup.attempted = true;
         let revision = self.revision;
-        let filename = self.lookup.filename.clone();
         let job = Arc::new(AtomicBool::new(false));
         self.lookup.job = Some(job.clone());
         self.lookup.stage = "請輸入片名、連結或劇情介紹";
@@ -173,7 +172,7 @@ impl Studio {
         let cancel = job.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { lookup(&filename, &cancel, tx) });
+            .spawn(async move { lookup(title, summary, &cancel, tx) });
         cx.spawn(async move |this, cx| {
             while !job.load(Ordering::Relaxed) {
                 match rx.try_recv() {
