@@ -23,12 +23,40 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     #[serde(default)]
+    pub failure_diagnostics: Vec<crate::diagnostics::FailureDiagnostic>,
+    #[serde(default)]
     pub v11: crate::v11::State,
     #[serde(default)]
     pub film: Option<crate::film::Film>,
     #[serde(default)]
     pub glossary: crate::glossary::Book,
     pub cues: Vec<Cue>,
+    #[serde(default)]
+    pub original_baseline: Option<Vec<Cue>>,
+    #[serde(default)]
+    pub original_path: Option<String>,
+    #[serde(default)]
+    pub final_review_progress: Option<FinalReviewProgress>,
+    #[serde(default)]
+    pub video_fps: Option<(u32, u32)>,
+    #[serde(default)]
+    pub video_path: Option<String>,
+    #[serde(default)]
+    pub video_track: Option<usize>,
+    #[serde(default)]
+    pub independent_review: Option<Vec<crate::final_review::IndependentRow>>,
+    #[serde(default)]
+    pub smart_audit_snapshot: Option<crate::blind_audit::Snapshot>,
+    #[serde(default)]
+    pub smart_checkpoint: Option<serde_json::Value>,
+    #[serde(default)]
+    pub blind_audit_progress: Option<crate::blind_audit::Progress>,
+    #[serde(default)]
+    pub previous_blind_audits: Vec<crate::blind_audit::Progress>,
+    #[serde(default)]
+    pub prior_independent_review: Option<Vec<crate::final_review::IndependentRow>>,
+    #[serde(default)]
+    pub video_review_digest: Option<String>,
     pub settings: Settings,
     #[serde(default)]
     pub history: Vec<Edit>,
@@ -40,6 +68,12 @@ pub struct Project {
     pub memory: TranslationMemory,
     #[serde(default)]
     pub review_session: crate::qa::session::Session,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FinalReviewProgress {
+    pub digest: String,
+    pub decisions: Vec<crate::final_review::Decision>,
 }
 
 impl Project {
@@ -99,6 +133,8 @@ pub struct AdvancedSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_language: Option<String>,
     pub v11: crate::v11::Options,
+    #[serde(skip_serializing_if = "is_false")]
+    pub hybrid_draft: bool,
     pub tuning: ModelTuning,
     pub review_v5: bool,
     pub review_v6: bool,
@@ -137,6 +173,7 @@ impl Default for AdvancedSettings {
         Self {
             source_language: None,
             v11: crate::v11::Options::default(),
+            hybrid_draft: false,
             tuning: ModelTuning::default(),
             review_v5: false,
             review_v6: false,
@@ -307,6 +344,11 @@ mod tuning_tests {
     #[test]
     fn old_settings_default_tuning_and_validate_combinations() {
         let settings: AdvancedSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.hybrid_draft);
+        assert!(serde_json::to_value(&settings)
+            .unwrap()
+            .get("hybrid_draft")
+            .is_none());
         assert!(!settings.review_v5);
         assert!(!settings.review_v6);
         assert!(!settings.review_v7);

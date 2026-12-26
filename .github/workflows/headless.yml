@@ -19,10 +19,8 @@ jobs:
       - name: Show GUI diagnostics
         if: failure() && steps.check.outcome == 'failure'
         run: |
-          for log in target/gui-smoke/{,legacy/}{session.log,journey-session.log,build.log,app.log,journey.log}; do
-            if [[ -f "$log" ]]; then
-              printf '\n--- %s ---\n' "$log"
-              tail -n 100 "$log" || true
-            fi
-          done
+          run_id='${{ steps.check.outputs.gui_run_id }}'
+          if [[ $run_id =~ ^run\.[a-zA-Z0-9]+$ && -d target/gui-runs/$run_id ]]; then
+            find "target/gui-runs/$run_id" -type f -name '*.log' -exec grep -ohE 'SMOKE_[A-Z0-9_]+' {} + | tail -n 100 || true
+          fi
       - run: cargo check --locked --offline --no-default-features --examples

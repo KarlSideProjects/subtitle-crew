@@ -21,6 +21,15 @@ fn write_json(
     fs::rename(tmp, path)?;
     Ok(())
 }
+fn trace_private(entry: &mut Value, enabled: bool, prompt: &str, result: &Result<String, String>) {
+    if enabled {
+        entry["prompt"] = json!(prompt);
+        if let Ok(raw) = result {
+            entry["raw_response"] = json!(raw);
+        }
+    }
+}
+
 fn optional_env(name: &str) -> Result<Option<String>, env::VarError> {
     match env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -209,6 +218,9 @@ fn export_story_cache(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::var("SUBTRANS_REVIEW_V10").as_deref() == Ok("true") {
+        return Err("第十版已移除，請改用 smart_film 執行智慧審校".into());
+    }
     let args: Vec<String> = env::args().collect();
     if !(3..=5).contains(&args.len()) {
         return Err(
@@ -293,7 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tuning.effort = Some("high".into());
         }
     }
-    let v10 = quality > 0 || env::var("SUBTRANS_REVIEW_V10").as_deref() == Ok("true");
+    let v10 = quality > 0;
     let v9 = v10 || env::var("SUBTRANS_REVIEW_V9").as_deref() == Ok("true");
     if v9 {
         subtitle_crew::glossary::validate(&configured)?;
@@ -380,6 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let dir = Path::new(&args[2]);
     let mut identity = json!({"input":input,"configured_terms":configured,"instructions":instructions,"endpoint":endpoint,"model":model});
+    identity["draft_pipeline"] = json!("context-4");
     if let Some(cache) = cache_identity {
         identity["story_cache"] = cache;
     }
@@ -398,7 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if v9 {
         if v10 {
             identity["review_v10"] = json!(true);
-            identity["draft_pipeline"] = json!("context-3");
+            identity["review_v10_revision"] = json!(subtitle_crew::engine::REVIEW_V10_REVISION);
         }
         identity["review_v9"] = json!(true);
         identity["scan"] = json!(scanned);
@@ -988,7 +1001,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ))
                             .ok()
                         });
-                        trace.push(json!({"level":level,"response":parsed,"parse_ok":parsed.is_some(),"request_ok":result.is_ok(),"prompt_tokens":meter.prompt_tokens,"completion_tokens":meter.completion_tokens}));
+                        let mut entry = json!({"level":level,"response":parsed,"parse_ok":parsed.is_some(),"request_ok":result.is_ok(),"prompt_tokens":meter.prompt_tokens,"completion_tokens":meter.completion_tokens});
+                        trace_private(
+                            &mut entry,
+                            env::var("SUBTRANS_PRIVATE_TRACE").as_deref() == Ok("1"),
+                            text,
+                            &result,
+                        );
+                        trace.push(entry);
                         write_json(&dir.join(format!("review-trace-{index}.json")), &trace)
                             .map_err(|error| error.to_string())?;
                         eprintln!(
@@ -1001,7 +1021,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             } else {
                 qa::ai::review_detailed(&prompt, &project.cues, ids, &terms, &[], &mut |text| {
-                    engine::request(&config, &mut meter, &endpoint, &model, "", text)
+                    let result = engine::request(&config, &mut meter, &endpoint, &model, "", text);
+                    let parsed = result.as_ref().ok().and_then(|raw| {
+                        serde_json::from_str::<Value>(subtitle_crew::provider::json_content(raw))
+                            .ok()
+                    });
+                    let mut entry = json!({"level": 0, "response": parsed, "parse_ok": parsed.is_some(), "request_ok": result.is_ok(), "prompt_tokens": meter.prompt_tokens, "completion_tokens": meter.completion_tokens});
+                    trace_private(
+                        &mut entry,
+                        env::var("SUBTRANS_PRIVATE_TRACE").as_deref() == Ok("1"),
+                        text,
+                        &result,
+                    );
+                    trace.push(entry);
+                    write_json(&dir.join(format!("review-trace-{index}.json")), &trace)
+                        .map_err(|error| error.to_string())?;
+                    result
                 })
             };
             match result {
@@ -1139,6 +1174,19 @@ mod story_cache_tests {
     use super::*;
     use std::hash::{Hash, Hasher};
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn private_trace_is_opt_in_and_excludes_errors() {
+        let mut entry = json!({"level": 2});
+        trace_private(&mut entry, false, "prompt", &Ok("bad json".into()));
+        assert!(entry.get("prompt").is_none());
+        trace_private(&mut entry, true, "prompt", &Ok("bad json".into()));
+        assert_eq!(entry["raw_response"], "bad json");
+        let mut failed = json!({"level": 2});
+        trace_private(&mut failed, true, "prompt", &Err("secret error".into()));
+        assert!(failed.get("raw_response").is_none());
+        assert!(!failed.to_string().contains("secret error"));
+    }
 
     fn fixture() -> (Project, TranslationConfig, StoryCache) {
         let cues = vec![Cue {

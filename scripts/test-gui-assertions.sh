@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/gui-assertions.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+log=$tmp/events.log
+printf '%s\n' 'SMOKE_TRANSLATION_STARTED' > "$log"
+gui_require_event "$log" SMOKE_TRANSLATION_STARTED
+gui_forbid_event "$log" 'SMOKE_INLINE confirm_names'
+for event in 'SMOKE_INLINE confirm_names' 'SMOKE_JOURNEY exported' SMOKE_HYBRID_REVIEW; do
+    printf '%s\n' "$event" >> "$log"
+    if gui_forbid_event "$log" "$event" 2>/dev/null; then exit 1; fi
+done
+if gui_require_event "$log" MISSING 2>/dev/null; then exit 1; fi
+for path in "$tmp/missing" "$tmp"; do
+    if gui_forbid_event "$path" anything 2>/dev/null; then exit 1; fi
+    if gui_require_event "$path" anything 2>/dev/null; then exit 1; fi
+done
+chmod 000 "$log"
+if [[ ! -r $log ]]; then
+    if gui_forbid_event "$log" anything 2>/dev/null; then exit 1; fi
+    if gui_require_event "$log" anything 2>/dev/null; then exit 1; fi
+fi
+printf '%s\n' 'GUI 事件斷言通過'
+chmod 600 "$log"
+# A completed automatic repair must follow the exact request sequence.
+printf '%s\n' 'draft first,second,last reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=1' 'review' > "$log"
+gui_repair_requests "$log" success
+for bad in missing early duplicate disorder failure; do
+    cp "$log" "$tmp/bad"
+    case $bad in
+        missing) sed -i '2d' "$tmp/bad" ;;
+        early) sed -i '2i review' "$tmp/bad" ;;
+        duplicate) sed -i '2i draft first reason=0' "$tmp/bad" ;;
+        disorder) sed -i '2s/reason=0/reason=1/' "$tmp/bad" ;;
+        failure) sed -i 's/draft first reason=1/draft second reason=1/' "$tmp/bad" ;;
+    esac
+    if gui_repair_requests "$tmp/bad" success 2>/dev/null; then exit 1; fi
+done
+printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_INLINE_SAVED edit' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_SMART_OUTCOME 3 3 0' 'SMOKE_TRANSLATION_FINISHED' > "$log"
+gui_repair_events "$log" manual
+for bad in missing duplicate early outcome error duplicate_started late_saved; do
+    cp "$log" "$tmp/bad"
+    case $bad in
+        missing) sed -i '5d' "$tmp/bad" ;;
+        duplicate) sed -i '5p' "$tmp/bad" ;;
+        early) sed -i '2i SMOKE_SMART_OUTCOME 3 3 0' "$tmp/bad" ;;
+        outcome) sed -i 's/OUTCOME 3 3 0/OUTCOME 3 2 1/' "$tmp/bad" ;;
+        error) sed -i '$i SMOKE_JOB_ERROR 其他錯誤' "$tmp/bad" ;;
+        duplicate_started) sed -i '6i SMOKE_TRANSLATION_STARTED' "$tmp/bad" ;;
+        late_saved) sed -i '5d;6a SMOKE_INLINE_SAVED edit' "$tmp/bad" ;;
+    esac
+    if gui_repair_events "$tmp/bad" manual 2>/dev/null; then exit 1; fi
+done
+printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' > "$log"
+gui_repair_events "$log" cancel
+sed -i '5i SMOKE_INLINE_SAVED edit' "$log"
+if gui_repair_events "$log" cancel 2>/dev/null; then exit 1; fi

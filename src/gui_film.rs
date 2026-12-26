@@ -304,6 +304,7 @@ impl Studio {
                     )
                     .child(
                         div()
+                            .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(if current {

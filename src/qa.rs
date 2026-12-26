@@ -1,4 +1,6 @@
 //! Offline subtitle quality checks. Findings are advisory and never modify subtitles.
+pub mod evidence;
+pub mod semantic;
 use crate::model::Cue;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,8 @@ pub fn check_with_terms(cues: &[Cue], options: &extra::Options, terms: &[Term]) 
             .any(|existing| existing.cue_id == item.cue_id)
     }));
     findings.extend(alignment);
+    findings.extend(semantic::findings(cues));
+    findings.extend(evidence::findings(cues));
     Report {
         total: cues.len(),
         translated: cues
@@ -352,7 +356,7 @@ pub mod guard;
 pub mod ai;
 
 /// Normalize common numeric forms and conservative, exact unit conversions.
-fn quantities(text: &str) -> Vec<String> {
+pub(crate) fn quantities(text: &str) -> Vec<String> {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| Regex::new(r"(?i)(\d[\d,]*(?:\.\d+)?(?:[:/\-]\d+)*)(?:\s*)((?:people|persons?|dollars?|usd|twd|ntd|kilometers?|km|miles?|meters?|m|hours?|hrs?|minutes?|mins?|seconds?|secs?|kg|g)(?-u:\b)|人|美元|新台幣|台幣|元|塊|公里|千米|英里|公尺|米|小時|分鐘|秒|公斤|克|%|％)?").expect("valid regex"));
     let normalized = numbers::normalize(text);

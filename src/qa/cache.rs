@@ -30,7 +30,9 @@ impl Cache {
                 _ => {
                     let mut local = check_with_terms(group, options, terms).findings;
                     local.retain(|finding| {
-                        finding.code != "alignment" && finding.code != "alignment_number"
+                        finding.code != "alignment"
+                            && finding.code != "alignment_number"
+                            && !finding.code.starts_with("semantic_")
                     });
                     local.extend(super::terms::check(group, &options.term_rules));
                     local.extend(check_terms(group, terms));
@@ -69,6 +71,7 @@ impl Cache {
                 .any(|existing| existing.cue_id == item.cue_id)
         }));
         findings.extend(alignment);
+        findings.extend(super::semantic::findings(cues));
         extra::deduplicate(&mut findings);
         Report {
             total: cues.len(),
@@ -84,6 +87,37 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_context_updates_across_units() {
+        let mut cues = vec![
+            Cue {
+                id: 1,
+                original: "The doctor is here.".into(),
+                translation: "醫生來了。".into(),
+                ..Default::default()
+            },
+            Cue {
+                id: 2,
+                original: "Yes, sir.".into(),
+                translation: "是，長官。".into(),
+                ..Default::default()
+            },
+        ];
+        let mut cache = Cache::default();
+        let options = extra::Options::default();
+        assert!(cache
+            .refresh(&cues, &[], &options)
+            .findings
+            .iter()
+            .any(|f| f.code == "semantic_address"));
+        cues[0].original = "The captain is here.".into();
+        cues[0].translation = "隊長來了。".into();
+        assert!(!cache
+            .refresh(&cues, &[], &options)
+            .findings
+            .iter()
+            .any(|f| f.code == "semantic_address"));
+    }
     #[test]
     fn changing_neighbor_invalidates_results() {
         let mut cues = vec![

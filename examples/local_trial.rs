@@ -82,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TranslationEvent::Applied(id) => eprintln!("Translated {id}"),
             TranslationEvent::Failed(ids, error) => eprintln!("Failed {ids:?}: {error}"),
             TranslationEvent::Review {
+                audit,
                 ids,
                 suggestions,
                 unresolved,
@@ -102,7 +103,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ids,
                     prompt: signature(&decorated),
                     model,
-                    succeeded: unresolved.is_empty(),
+                    audit,
+                    pending: if project.settings.advanced.review_v10 {
+                        unresolved.clone()
+                    } else {
+                        vec![]
+                    },
+                    succeeded: project.settings.advanced.review_v10 || unresolved.is_empty(),
                     suggestions,
                 });
             }
@@ -122,9 +129,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tuning.signature()
                 );
                 project.review_session.record(UnitResult {
-                    ids,
+                    ids: ids.clone(),
                     prompt: signature(&decorated),
                     model,
+                    audit: vec![subtitle_crew::qa::ai::ReviewAudit {
+                        ids: ids.clone(),
+                        stage: "review".into(),
+                        code: subtitle_crew::qa::session::error_code(&error).into(),
+                    }],
+                    pending: vec![],
                     succeeded: false,
                     suggestions: vec![],
                 });

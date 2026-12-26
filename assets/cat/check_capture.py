@@ -4,16 +4,36 @@ import subprocess
 import sys
 
 
-def pixels(path, width, height, time=None):
+def pixels(path, width, height, time=None, scale=True):
     command = ["ffmpeg", "-v", "error"]
     if time is not None:
         command += ["-ss", str(time)]
-    command += ["-i", path, "-frames:v", "1", "-vf", f"scale={width}:{height}",
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    command += ["-i", path, "-frames:v", "1"]
+    if scale:
+        command += ["-vf", f"scale={width}:{height}"]
+    command += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     data = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
     if len(data) != width * height * 3:
         raise SystemExit(f"Incomplete capture: {path}")
     return data
+
+
+def check_ready_spacing(path):
+    width, height = (980, 660) if path.endswith("-small.png") else (1200, 760)
+    data = pixels(path, width, height, scale=False)
+    border, background = bytes((234, 217, 200)), bytes((250, 243, 231))
+    for x in (100, 520):
+        def pixel(y):
+            offset = (y * width + x) * 3
+            return data[offset:offset + 3]
+
+        if pixel(63) != border:
+            raise SystemExit(f"Top bar border not found in {path} at x={x}")
+        y = 64
+        while y < height and pixel(y) == background:
+            y += 1
+        if y - 64 < 8 or y == height or pixel(y) != border:
+            raise SystemExit(f"Top bar/card spacing invalid in {path} at x={x}: {y - 64}px")
 
 
 def scene(path, time=None):
@@ -21,7 +41,7 @@ def scene(path, time=None):
     # Scale the left-card scene to the same 151 x 101 frame as the atlas.
     width, height, left = (520, 350, 21) if small else (504, 319, 17)
     data = pixels(path, width, height, time)
-    return data, width, left, 42 if small else 34
+    return data, width, left, 50 if small else 41
 
 
 def match_scene(path, expected, atlases):
@@ -66,6 +86,8 @@ for path in images:
     name = os.path.basename(path).removeprefix("journey-").removesuffix(".png").removesuffix("-small")
     if name not in stages:
         raise SystemExit(f"Unknown crew stage: {path}")
+    if name == "ready":
+        check_ready_spacing(path)
     match_scene(path, stages[name], atlases)
 
 for path in videos:

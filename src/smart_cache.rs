@@ -33,14 +33,16 @@ pub fn targets(
     config: &TranslationConfig,
 ) -> (HashSet<usize>, HashMap<usize, usize>) {
     let mut duplicates = duplicates(cues);
-    let findings = qa::check_with_terms(cues, &config.limits.qa_options, &config.terms);
-    let flagged: HashSet<_> = findings
-        .findings
-        .iter()
-        .chain(qa::check_terms(cues, &config.terms).iter())
-        .map(|f| f.cue_id)
-        .collect();
-    duplicates.retain(|id, first| flagged.contains(id) == flagged.contains(first));
+    let prechecks = smart::precheck_findings(cues, config);
+    let reasons = |id: &usize| {
+        prechecks
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
+    };
+    duplicates.retain(|id, first| reasons(id) == reasons(first));
     let targets = cues
         .iter()
         .filter(|c| {
@@ -58,7 +60,13 @@ pub fn expand(
     duplicates: &HashMap<usize, usize>,
 ) {
     outcome.counts.total += duplicates.len();
-    for (id, first) in duplicates {
+    let prechecks = smart::precheck_findings(cues, config);
+    let mut ordered: Vec<_> = duplicates.iter().collect();
+    ordered.sort_by_key(|(id, _)| **id);
+    for (id, first) in ordered {
+        if let Some(findings) = prechecks.get(id) {
+            outcome.prechecks.insert(*id, findings.clone());
+        }
         let Some(risk) = outcome.routes.get(first).cloned() else {
             outcome.counts.failed += 1;
             continue;
@@ -114,6 +122,7 @@ pub fn expand(
             }
         }
     }
+    outcome.proposals.sort_by_key(|proposal| proposal.id);
 }
 
 #[cfg(test)]
@@ -205,5 +214,54 @@ mod tests {
             (1, 1, 1)
         );
         assert!(!outcome.routes.contains_key(&4));
+    }
+
+    #[test]
+    fn duplicate_proposals_expand_in_id_order() {
+        let cues: Vec<_> = (1..=4)
+            .map(|id| Cue {
+                id,
+                original: "Hello.".into(),
+                translation: "你好。".into(),
+                start_ms: (id as u64) * 2000,
+                end_ms: (id as u64) * 2000 + 1000,
+                ..Cue::default()
+            })
+            .collect();
+        let config = TranslationConfig {
+            endpoint: String::new(),
+            model: String::new(),
+            key: String::new(),
+            terms: vec![],
+            characters: vec![],
+            summary: String::new(),
+            instructions: String::new(),
+            max_batch_chars: 100,
+            max_output_tokens: 100,
+            review_endpoint: String::new(),
+            review_model: String::new(),
+            review_key: String::new(),
+            limits: Default::default(),
+            manual_review: BTreeSet::new(),
+        };
+        let mut outcome = smart::Outcome::default();
+        outcome.routes.insert(1, "medium".into());
+        outcome.proposals.push(smart::Proposal {
+            id: 1,
+            version: 0,
+            original: "Hello.".into(),
+            old: "你好。".into(),
+            translation: "您好。".into(),
+        });
+        expand(
+            &mut outcome,
+            &cues,
+            &config,
+            &HashMap::from([(4, 1), (2, 1), (3, 1)]),
+        );
+        assert_eq!(
+            outcome.proposals.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
     }
 }

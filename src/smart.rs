@@ -1,10 +1,18 @@
 //! Independent, conservative post-translation review.
+pub(crate) const GUIDE_COMPARE: &str =
+    "比較兩個譯文忠實度；只回 JSON 物件，包含 id 和 better（A、B、tie）。原文：";
+pub(crate) const GUIDE_SINGLE: &str = "核對字幕並以台灣繁體中文修正錯誤；只回 JSON 物件，包含 id 和 translation。若無需修改，translation 為原譯。詞表：";
+pub(crate) const GUIDE_BATCH: &str = "批次核對字幕並以台灣繁體中文修正，逐一回傳 JSON 陣列，每項含 id 和 translation；無須修改時保留原譯。詞表：";
+pub(crate) const GUIDE_RETRY: &str = "只可輸出下列目標 ID；前後文僅供閱讀，絕不可輸出前後文。每個目標回傳 id 和 translation 的 JSON 陣列。詞表：";
+pub(crate) const GUIDE_FINAL_RISK: &str = "只評指定目標，前後文僅供閱讀，不可輸出背景。核對忠實度、動作方向、否定與確定程度。只回一筆 JSON 物件或單項陣列，包含 id 與 risk；risk 只能是 low、medium、high。字幕：";
+pub(crate) const GUIDE_FINAL_EDIT: &str = "只修正指定目標，前後文僅供閱讀，不可輸出背景。只回一筆 JSON 物件或單項陣列，包含 id 與 translation；無須修改時保留原譯。詞表：";
+pub(crate) const GUIDE_RISK: &str = "先依英文核對誰對誰做什麼、動作方向、否定和確定程度，再逐分句對照中文與上下文；留意漏譯、數字、術語、說話者和需聲畫確認的歧義。low 表示忠實無需修改；medium 表示局部措辭或術語問題；high 表示否定、主詞、數量或跨句矛盾等嚴重問題。逐一回傳 JSON 陣列，每項含 id 與 risk（low、medium、high），不得遺漏或增加編號。字幕：";
 use crate::engine::{self, Meter, TranslationConfig};
 use crate::model::Cue;
 use crate::qa;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,10 +57,40 @@ pub struct Proposal {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Outcome {
+    #[serde(default)]
+    pub diagnostics: Vec<crate::diagnostics::FailureDiagnostic>,
     pub proposals: Vec<Proposal>,
     pub counts: Progress,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_routes")]
     pub routes: HashMap<usize, String>,
+    #[serde(default)]
+    pub prechecks: BTreeMap<usize, Vec<qa::Finding>>,
+}
+
+fn serialize_routes<S: serde::Serializer>(
+    routes: &HashMap<usize, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    routes
+        .iter()
+        .collect::<BTreeMap<_, _>>()
+        .serialize(serializer)
+}
+
+/// Calculate fixed checks once for a frozen snapshot, without changing locks.
+pub fn precheck_findings(
+    cues: &[Cue],
+    config: &TranslationConfig,
+) -> BTreeMap<usize, Vec<qa::Finding>> {
+    let mut findings =
+        qa::check_with_terms(cues, &config.limits.qa_options, &config.terms).findings;
+    findings.extend(qa::check_terms(cues, &config.terms));
+    findings.sort_by(|a, b| (a.cue_id, &a.code, &a.detail).cmp(&(b.cue_id, &b.code, &b.detail)));
+    let mut result: BTreeMap<usize, Vec<qa::Finding>> = BTreeMap::new();
+    for finding in findings {
+        result.entry(finding.cue_id).or_default().push(finding);
+    }
+    result
 }
 
 #[derive(Deserialize)]
@@ -117,6 +155,30 @@ fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
     serde_json::from_str(crate::provider::json_content(raw)).ok()
 }
 
+pub(crate) type AttemptTracker =
+    std::sync::Arc<std::sync::Mutex<HashMap<(usize, &'static str), usize>>>;
+
+fn next_attempt(tracker: &AttemptTracker, id: usize, stage: &'static str) -> usize {
+    let mut attempts = tracker.lock().unwrap_or_else(|error| error.into_inner());
+    let count = attempts.entry((id, stage)).or_default();
+    *count += 1;
+    *count
+}
+
+fn record_diagnostic(
+    out: &mut Outcome,
+    checkpoint: Option<&(dyn Fn(&Outcome) + Sync)>,
+    diagnostic: crate::diagnostics::FailureDiagnostic,
+) {
+    if let Some(checkpoint) = checkpoint {
+        checkpoint(&Outcome {
+            diagnostics: vec![diagnostic.clone()],
+            ..Default::default()
+        });
+    }
+    out.diagnostics.push(diagnostic);
+}
+
 fn add_progress(total: &mut Progress, batch: &Progress) {
     total.completed += batch.completed;
     total.low += batch.low;
@@ -151,7 +213,7 @@ fn review_prechecked<F: FnMut(&Progress)>(
     config: &TranslationConfig,
     cancel: &AtomicBool,
     progress: F,
-    prechecked: Option<&HashSet<usize>>,
+    prechecked: Option<&BTreeMap<usize, Vec<qa::Finding>>>,
 ) -> Result<Outcome, String> {
     let mut meter = Meter::default();
     review_prechecked_meter(cues, config, cancel, progress, prechecked, &mut meter)
@@ -162,13 +224,28 @@ fn review_prechecked_meter<F: FnMut(&Progress)>(
     config: &TranslationConfig,
     cancel: &AtomicBool,
     progress: F,
-    prechecked: Option<&HashSet<usize>>,
+    prechecked: Option<&BTreeMap<usize, Vec<qa::Finding>>>,
     meter: &mut Meter,
+) -> Result<Outcome, String> {
+    review_prechecked_meter_mode(cues, config, cancel, progress, prechecked, meter, 0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_prechecked_meter_mode<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    prechecked: Option<&BTreeMap<usize, Vec<qa::Finding>>>,
+    meter: &mut Meter,
+    retry: u8,
+    checkpoint: Option<&(dyn Fn(&Outcome) + Sync)>,
 ) -> Result<Outcome, String> {
     let url = reqwest::Url::parse(&config.endpoint).map_err(|_| "無效的本機端點")?;
     if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
         return Err("V11 僅支援本機端點".into());
     }
+    let tracker = meter.smart_attempts.clone();
     let mut ask = |prompt: &str, deep: bool| {
         let mut stage = config.clone();
         stage.limits.tuning = if deep {
@@ -186,6 +263,19 @@ fn review_prechecked_meter<F: FnMut(&Progress)>(
             &config.key,
             &format!("{prompt}\n只回 JSON，不要審核摘要、說明或 Markdown。"),
         );
+        if let Some(path) = std::env::var_os("SUBTRANS_SMART_TRACE") {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|_| "無法保存智慧審校紀錄".to_string())?;
+            let record = match &result {
+                Ok(raw) => json!({"prompt": prompt, "deep": deep, "response": raw}),
+                Err(error) => json!({"prompt": prompt, "deep": deep, "error": error}),
+            };
+            writeln!(file, "{record}").map_err(|_| "無法保存智慧審校紀錄".to_string())?;
+        }
         if std::env::var("SUBTRANS_SMART_DIAGNOSTIC").as_deref() == Ok("1") {
             match &result {
                 Ok(raw) => eprintln!("智慧審校回覆：{raw}"),
@@ -194,7 +284,9 @@ fn review_prechecked_meter<F: FnMut(&Progress)>(
         }
         result
     };
-    let outcome = review_with(cues, config, cancel, progress, &mut ask, prechecked)?;
+    let outcome = review_with_mode(
+        cues, config, cancel, progress, &mut ask, prechecked, retry, checkpoint, &tracker,
+    )?;
     if (config.limits.run_budget_usd > 0.0 || config.limits.run_token_limit > 0)
         && (meter.unknown
             || (config.limits.run_budget_usd > 0.0
@@ -249,9 +341,88 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
     config: &TranslationConfig,
     cancel: &AtomicBool,
     concurrency: usize,
-    mut progress: F,
+    progress: F,
     meter: &mut Meter,
 ) -> Result<Outcome, String> {
+    review_selected_impl(
+        cues,
+        targets,
+        config,
+        cancel,
+        concurrency,
+        progress,
+        meter,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn review_selected_checkpoint<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    targets: &HashSet<usize>,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    concurrency: usize,
+    progress: F,
+    meter: &mut Meter,
+    checkpoint: &(dyn Fn(&Outcome) + Sync),
+) -> Result<Outcome, String> {
+    review_selected_impl(
+        cues,
+        targets,
+        config,
+        cancel,
+        concurrency,
+        progress,
+        meter,
+        None,
+        Some(checkpoint),
+    )
+}
+
+type OfflineReply<'a> = dyn FnMut(&str, bool) -> Result<String, String> + 'a;
+
+pub fn review_selected_offline<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    targets: &HashSet<usize>,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    ask: &mut OfflineReply<'_>,
+) -> Result<Outcome, String> {
+    review_selected_impl(
+        cues,
+        targets,
+        config,
+        cancel,
+        1,
+        progress,
+        &mut Meter::default(),
+        Some(ask),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_selected_impl<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    targets: &HashSet<usize>,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    concurrency: usize,
+    mut progress: F,
+    meter: &mut Meter,
+    mut offline: Option<&mut OfflineReply<'_>>,
+    checkpoint: Option<&(dyn Fn(&Outcome) + Sync)>,
+) -> Result<Outcome, String> {
+    if offline.is_some()
+        && (concurrency != 1
+            || config.limits.run_budget_usd > 0.0
+            || config.limits.run_token_limit > 0)
+    {
+        return Err("離線重播僅支援無用量限制的單線程".into());
+    }
     if !(1..=2).contains(&concurrency) {
         return Err("並行數只能是 1 或 2".into());
     }
@@ -269,8 +440,18 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
             c
         })
         .collect();
+    let prechecks = precheck_findings(cues, config);
     if config.limits.run_budget_usd > 0.0 || config.limits.run_token_limit > 0 {
-        return review_prechecked_meter(&selected, config, cancel, progress, None, meter);
+        return review_prechecked_meter_mode(
+            &selected,
+            config,
+            cancel,
+            progress,
+            Some(&prechecks),
+            meter,
+            0,
+            checkpoint,
+        );
     }
     let groups: Vec<Vec<usize>> = batches(&selected, config.max_batch_chars.max(1))
         .into_iter()
@@ -279,13 +460,6 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
     let mut result = Outcome::default();
     result.counts.total = groups.iter().map(Vec::len).sum();
     progress(&result.counts);
-    let findings = qa::check_with_terms(cues, &config.limits.qa_options, &config.terms);
-    let flagged: HashSet<_> = findings
-        .findings
-        .iter()
-        .chain(qa::check_terms(cues, &config.terms).iter())
-        .map(|f| f.cue_id)
-        .collect();
     if concurrency == 1 {
         for ids in &groups {
             let targets: HashSet<_> = ids.iter().copied().collect();
@@ -299,19 +473,40 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
                     cue
                 })
                 .collect();
+            let tracker = meter.smart_attempts.clone();
             let mut run = || {
-                review_prechecked_meter(
-                    &snapshot,
-                    config,
-                    cancel,
-                    |batch| {
-                        let mut current = result.counts.clone();
-                        add_progress(&mut current, batch);
-                        progress(&current);
-                    },
-                    Some(&flagged),
-                    meter,
-                )
+                if let Some(ask) = offline.as_mut() {
+                    review_with_mode(
+                        &snapshot,
+                        config,
+                        cancel,
+                        |batch| {
+                            let mut current = result.counts.clone();
+                            add_progress(&mut current, batch);
+                            progress(&current);
+                        },
+                        ask,
+                        Some(&prechecks),
+                        0,
+                        checkpoint,
+                        &tracker,
+                    )
+                } else {
+                    review_prechecked_meter_mode(
+                        &snapshot,
+                        config,
+                        cancel,
+                        |batch| {
+                            let mut current = result.counts.clone();
+                            add_progress(&mut current, batch);
+                            progress(&current);
+                        },
+                        Some(&prechecks),
+                        meter,
+                        0,
+                        checkpoint,
+                    )
+                }
             };
             let outcome = run();
             let mut outcome = match outcome {
@@ -321,8 +516,10 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
                 _ => run()?,
             };
             add_progress(&mut result.counts, &outcome.counts);
+            result.diagnostics.append(&mut outcome.diagnostics);
             result.proposals.append(&mut outcome.proposals);
             result.routes.extend(outcome.routes);
+            result.prechecks.extend(outcome.prechecks);
             progress(&result.counts);
         }
         if cancel.load(Ordering::Relaxed) {
@@ -352,17 +549,24 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
                     c
                 })
                 .collect();
+            let (waiting, smart_attempts) = {
+                let meter = shared_meter.lock().unwrap();
+                (meter.waiting.clone(), meter.smart_attempts.clone())
+            };
             let mut batch_meter = Meter {
-                waiting: shared_meter.lock().unwrap().waiting.clone(),
+                waiting,
+                smart_attempts,
                 ..Default::default()
             };
-            let outcome = review_prechecked_meter(
+            let outcome = review_prechecked_meter_mode(
                 &snapshot,
                 config,
                 cancel,
                 report,
-                Some(&flagged),
+                Some(&prechecks),
                 &mut batch_meter,
+                0,
+                checkpoint,
             );
             let mut total = shared_meter.lock().unwrap();
             total.prompt_tokens = total
@@ -435,8 +639,10 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
                 }
             };
             add_progress(&mut result.counts, &outcome.counts);
+            result.diagnostics.append(&mut outcome.diagnostics);
             result.proposals.append(&mut outcome.proposals);
             result.routes.extend(outcome.routes);
+            result.prechecks.extend(outcome.prechecks);
         }
         progress(&result.counts);
     }
@@ -446,17 +652,177 @@ pub fn review_selected_meter<F: FnMut(&Progress)>(
     Ok(result)
 }
 
+pub fn review_failed_one<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+) -> Result<Outcome, String> {
+    let mut meter = Meter::default();
+    review_failed_one_meter(cues, id, config, cancel, progress, &mut meter)
+}
+
+pub fn review_failed_one_meter<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    meter: &mut Meter,
+) -> Result<Outcome, String> {
+    let prechecks = precheck_findings(cues, config);
+    let selected = retry_snapshot(cues, id)?;
+    review_prechecked_meter_mode(
+        &selected,
+        config,
+        cancel,
+        progress,
+        Some(&prechecks),
+        meter,
+        1,
+        None,
+    )
+}
+
+pub fn review_failed_one_offline<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    ask: &mut OfflineReply<'_>,
+) -> Result<Outcome, String> {
+    let prechecks = precheck_findings(cues, config);
+    let selected = retry_snapshot(cues, id)?;
+    review_with_mode(
+        &selected,
+        config,
+        cancel,
+        progress,
+        ask,
+        Some(&prechecks),
+        1,
+        None,
+        &Default::default(),
+    )
+}
+
+pub fn review_failed_one_final<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+) -> Result<Outcome, String> {
+    review_failed_one_final_meter(cues, id, config, cancel, progress, &mut Meter::default())
+}
+pub fn review_failed_one_final_meter<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    meter: &mut Meter,
+) -> Result<Outcome, String> {
+    let prechecks = precheck_findings(cues, config);
+    let selected = retry_snapshot(cues, id)?;
+    review_prechecked_meter_mode(
+        &selected,
+        config,
+        cancel,
+        progress,
+        Some(&prechecks),
+        meter,
+        2,
+        None,
+    )
+}
+pub fn review_failed_one_final_offline<F: FnMut(&Progress)>(
+    cues: &[Cue],
+    id: usize,
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    ask: &mut OfflineReply<'_>,
+) -> Result<Outcome, String> {
+    let prechecks = precheck_findings(cues, config);
+    let selected = retry_snapshot(cues, id)?;
+    review_with_mode(
+        &selected,
+        config,
+        cancel,
+        progress,
+        ask,
+        Some(&prechecks),
+        2,
+        None,
+        &Default::default(),
+    )
+}
+
+fn retry_snapshot(cues: &[Cue], id: usize) -> Result<Vec<Cue>, String> {
+    if cues
+        .iter()
+        .filter(|c| c.id == id && !c.locked && !c.translation.trim().is_empty())
+        .count()
+        != 1
+    {
+        return Err("重試目標不存在、重複、鎖定或未翻譯".into());
+    }
+    Ok(cues
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            if c.id != id {
+                c.locked = true;
+            }
+            c
+        })
+        .collect())
+}
+
+#[cfg(test)]
 fn review_with<F, A>(
+    cues: &[Cue],
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    progress: F,
+    ask: &mut A,
+    prechecked: Option<&BTreeMap<usize, Vec<qa::Finding>>>,
+) -> Result<Outcome, String>
+where
+    F: FnMut(&Progress),
+    A: FnMut(&str, bool) -> Result<String, String>,
+{
+    review_with_mode(
+        cues,
+        config,
+        cancel,
+        progress,
+        ask,
+        prechecked,
+        0,
+        None,
+        &Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_with_mode<F, A>(
     cues: &[Cue],
     config: &TranslationConfig,
     cancel: &AtomicBool,
     mut progress: F,
     ask: &mut A,
-    prechecked: Option<&HashSet<usize>>,
+    prechecked: Option<&BTreeMap<usize, Vec<qa::Finding>>>,
+    retry: u8,
+    checkpoint: Option<&(dyn Fn(&Outcome) + Sync)>,
+    tracker: &AttemptTracker,
 ) -> Result<Outcome, String>
 where
     F: FnMut(&Progress),
-    A: FnMut(&str, bool) -> Result<String, String>,
+    A: FnMut(&str, bool) -> Result<String, String> + ?Sized,
 {
     let mut ids = HashSet::new();
     if cues.iter().any(|c| c.id == 0 || !ids.insert(c.id)) {
@@ -466,29 +832,75 @@ where
     let groups = batches(cues, config.max_batch_chars.max(1));
     out.counts.total = groups.iter().map(Vec::len).sum();
     progress(&out.counts);
-    let owned_flags;
-    let flagged = if let Some(flags) = prechecked {
-        flags
+    let owned_prechecks;
+    let prechecks = if let Some(prechecks) = prechecked {
+        prechecks
     } else {
-        let findings = qa::check_with_terms(cues, &config.limits.qa_options, &config.terms);
-        owned_flags = findings
-            .findings
-            .iter()
-            .chain(qa::check_terms(cues, &config.terms).iter())
-            .map(|f| f.cue_id)
-            .collect::<HashSet<_>>();
-        &owned_flags
+        owned_prechecks = precheck_findings(cues, config);
+        &owned_prechecks
     };
     let positions: HashMap<_, _> = cues.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    let row_data = |c: &Cue| {
+        let position = positions[&c.id];
+        let context: Vec<_> = cues[position.saturating_sub(1)..(position + 2).min(cues.len())].iter().filter(|other| other.id != c.id).map(|other| json!({"id":other.id,"original":other.original,"translation":other.translation})).collect();
+        let reasons: Vec<_> = prechecks
+            .get(&c.id)
+            .into_iter()
+            .flatten()
+            .map(|f| json!({"code":f.code,"detail":f.detail}))
+            .collect();
+        json!({"id":c.id,"original":c.original,"translation":c.translation,"precheck":prechecks.contains_key(&c.id),"precheck_reasons":reasons,"context":context})
+    };
     for group in groups {
+        for cue in &group {
+            if let Some(findings) = prechecks.get(&cue.id) {
+                out.prechecks.insert(cue.id, findings.clone());
+            }
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
         }
-        let rows: Vec<_> = group.iter().map(|c| json!({"id":c.id,"original":c.original,"translation":c.translation,"precheck":flagged.contains(&c.id)})).collect();
-        let prompt = format!("快速審核字幕忠實度、漏譯、數字、術語及格式。low 表示忠實無需修改；medium 表示局部措辭或術語問題；high 表示否定、主詞、數量或跨句矛盾等嚴重問題。逐一回傳 JSON 陣列，每項含 id 與 risk（low、medium、high），不得遺漏或增加編號。字幕：{}", json!(rows));
+        let rows: Vec<_> = group
+            .iter()
+            .map(|c| {
+                let mut row = row_data(c);
+                if retry == 2 {
+                    if let Some(context) = row["context"].as_array_mut() {
+                        for item in context {
+                            item.as_object_mut().unwrap().remove("id");
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
+        let prompt = if retry == 2 {
+            format!(
+                "唯一目標 ID：{}。{}{}",
+                group[0].id,
+                GUIDE_FINAL_RISK,
+                json!(rows)
+            )
+        } else {
+            format!("{}{}", GUIDE_RISK, json!(rows))
+        };
+        let screening_attempts: HashMap<_, _> = group
+            .iter()
+            .map(|cue| (cue.id, next_attempt(tracker, cue.id, "screening")))
+            .collect();
+        let mut screening_error = "Invalid translation response".to_owned();
         let response = ask(&prompt, false)
+            .map_err(|error| screening_error = error)
             .ok()
-            .and_then(|s| parse::<Vec<Screening>>(&s));
+            .and_then(|s| {
+                if retry == 2 {
+                    parse::<Vec<Screening>>(&s)
+                        .filter(|v| v.len() == 1)
+                        .or_else(|| parse::<Screening>(&s).map(|v| vec![v]))
+                } else {
+                    parse::<Vec<Screening>>(&s)
+                }
+            });
         let mut risks = HashMap::new();
         let mut invalid = HashSet::new();
         if let Some(response) = response {
@@ -511,7 +923,7 @@ where
         for cue in &group {
             if let Some(risk) = risks.get(&cue.id) {
                 match risk.as_str() {
-                    "low" if !flagged.contains(&cue.id) => out.counts.low += 1,
+                    "low" if !prechecks.contains_key(&cue.id) => out.counts.low += 1,
                     "high" => out.counts.high += 1,
                     _ => out.counts.medium += 1,
                 }
@@ -523,22 +935,69 @@ where
             .filter(|c| {
                 risks
                     .get(&c.id)
-                    .is_some_and(|r| r == "medium" || (r == "low" && flagged.contains(&c.id)))
+                    .is_some_and(|r| r == "medium" || (r == "low" && prechecks.contains_key(&c.id)))
             })
             .collect();
         let mut edits = HashMap::new();
+        let mut editing_error = "Invalid translation response".to_owned();
+        let mut editing_attempts = HashMap::new();
         if !medium.is_empty() {
             let rows: Vec<_> = medium
                 .iter()
-                .map(|c| json!({"id":c.id,"original":c.original,"translation":c.translation}))
+                .map(|c| {
+                    let mut row = row_data(c);
+                    if retry > 0 {
+                        if let Some(context) = row["context"].as_array_mut() {
+                            for item in context {
+                                item.as_object_mut().unwrap().remove("id");
+                            }
+                        }
+                    }
+                    row
+                })
                 .collect();
-            let prompt = format!("批次核對字幕並以台灣繁體中文修正，逐一回傳 JSON 陣列，每項含 id 和 translation；無須修改時保留原譯。詞表：{}；字幕：{}", json!(config.terms), json!(rows));
+            let prompt = if retry == 2 {
+                format!(
+                    "唯一目標 ID：{}。{}{}；字幕：{}",
+                    medium[0].id,
+                    GUIDE_FINAL_EDIT,
+                    json!(config.terms),
+                    json!(rows)
+                )
+            } else if retry == 1 {
+                format!(
+                    "{}{}；唯一目標 ID：{}；字幕：{}",
+                    GUIDE_RETRY,
+                    json!(config.terms),
+                    json!(medium.iter().map(|c| c.id).collect::<Vec<_>>()),
+                    json!(rows)
+                )
+            } else {
+                format!(
+                    "{}{}；字幕：{}",
+                    GUIDE_BATCH,
+                    json!(config.terms),
+                    json!(rows)
+                )
+            };
             out.counts.editing_total += medium.len();
             out.counts.editing_active += medium.len();
             progress(&out.counts);
+            for cue in &medium {
+                editing_attempts.insert(cue.id, next_attempt(tracker, cue.id, "editing"));
+            }
             if let Some(response) = ask(&prompt, false)
+                .map_err(|error| editing_error = error)
                 .ok()
-                .and_then(|s| parse::<Vec<Edit>>(&s))
+                .and_then(|s| {
+                    if retry == 2 {
+                        parse::<Vec<Edit>>(&s)
+                            .filter(|v| v.len() == 1)
+                            .or_else(|| parse::<Edit>(&s).map(|v| vec![v]))
+                    } else {
+                        parse::<Vec<Edit>>(&s)
+                    }
+                })
             {
                 let mut invalid = HashSet::new();
                 for edit in response {
@@ -567,11 +1026,22 @@ where
                 return Err("已取消".into());
             }
             let Some(risk) = risks.get(&cue.id) else {
+                record_diagnostic(
+                    &mut out,
+                    checkpoint,
+                    crate::diagnostics::FailureDiagnostic::new(
+                        Some(cue.id),
+                        "smart_screening",
+                        screening_attempts[&cue.id],
+                        &screening_error,
+                        retry < 2,
+                    ),
+                );
                 out.counts.failed += 1;
                 progress(&out.counts);
                 continue;
             };
-            let risk = if risk == "low" && flagged.contains(&cue.id) {
+            let risk = if risk == "low" && prechecks.contains_key(&cue.id) {
                 "medium"
             } else {
                 risk.as_str()
@@ -583,12 +1053,22 @@ where
                     .iter()
                     .map(|c| json!({"id":c.id,"original":c.original,"translation":c.translation}))
                     .collect();
-                let prompt = format!("核對字幕並以台灣繁體中文修正錯誤；只回 JSON 物件，包含 id 和 translation。若無需修改，translation 為原譯。詞表：{}，上下文：{}，目標 id：{}", json!(config.terms), json!(context), cue.id);
+                let prompt = format!(
+                    "{}{}，上下文：{}，目標 id：{}",
+                    GUIDE_SINGLE,
+                    json!(config.terms),
+                    json!(context),
+                    cue.id
+                );
                 let edit = if risk == "high" {
                     out.counts.editing_total += 1;
                     out.counts.editing_active += 1;
                     progress(&out.counts);
-                    let edit = ask(&prompt, true).ok().and_then(|s| parse::<Edit>(&s));
+                    editing_attempts.insert(cue.id, next_attempt(tracker, cue.id, "editing"));
+                    let edit = ask(&prompt, true)
+                        .map_err(|error| editing_error = error)
+                        .ok()
+                        .and_then(|s| parse::<Edit>(&s));
                     out.counts.editing_active -= 1;
                     if edit
                         .as_ref()
@@ -605,6 +1085,17 @@ where
                     .as_ref()
                     .is_some_and(|e| e.id == cue.id && !e.translation.trim().is_empty())
                 {
+                    record_diagnostic(
+                        &mut out,
+                        checkpoint,
+                        crate::diagnostics::FailureDiagnostic::new(
+                            Some(cue.id),
+                            "smart_editing",
+                            editing_attempts[&cue.id],
+                            &editing_error,
+                            retry < 2,
+                        ),
+                    );
                     out.counts.failed += 1;
                     progress(&out.counts);
                     continue;
@@ -629,6 +1120,8 @@ where
                 }) {
                     let mut accepted = true;
                     let mut valid_votes = true;
+                    let mut voting_error = "Invalid translation response".to_owned();
+                    let mut voting_attempt = 0;
                     out.counts.voting_total += 1;
                     out.counts.voting_active += 1;
                     progress(&out.counts);
@@ -643,8 +1136,24 @@ where
                         } else {
                             (&cue.translation, &edit.translation)
                         };
-                        let prompt = format!("比較兩個譯文忠實度；只回 JSON 物件，包含 id 和 better（A、B、tie）。原文：{}；鄰句原文：{}；A：{}；B：{}；id：{}", cue.original, json!(cues[position.saturating_sub(1)..(position + 2).min(cues.len())].iter().filter(|c| c.id != cue.id).map(|c| &c.original).collect::<Vec<_>>()), a, b, cue.id);
+                        let prompt = format!(
+                            "{}{}；鄰句原文：{}；A：{}；B：{}；id：{}",
+                            GUIDE_COMPARE,
+                            cue.original,
+                            json!(
+                                cues[position.saturating_sub(1)..(position + 2).min(cues.len())]
+                                    .iter()
+                                    .filter(|c| c.id != cue.id)
+                                    .map(|c| &c.original)
+                                    .collect::<Vec<_>>()
+                            ),
+                            a,
+                            b,
+                            cue.id
+                        );
+                        voting_attempt = next_attempt(tracker, cue.id, "voting");
                         let vote = ask(&prompt, risk == "high")
+                            .map_err(|error| voting_error = error)
                             .ok()
                             .and_then(|s| parse::<Vote>(&s));
                         match vote {
@@ -668,6 +1177,17 @@ where
                     }
                     progress(&out.counts);
                     if !valid_votes {
+                        record_diagnostic(
+                            &mut out,
+                            checkpoint,
+                            crate::diagnostics::FailureDiagnostic::new(
+                                Some(cue.id),
+                                "smart_voting",
+                                voting_attempt,
+                                &voting_error,
+                                retry < 2,
+                            ),
+                        );
                         out.counts.failed += 1;
                         progress(&out.counts);
                         continue;
@@ -691,6 +1211,17 @@ where
             }
             out.routes.insert(cue.id, risk.to_owned());
             out.counts.completed += 1;
+            if let Some(checkpoint) = checkpoint {
+                let mut completed = Outcome::default();
+                completed.routes.insert(cue.id, risk.to_owned());
+                if let Some(findings) = out.prechecks.get(&cue.id) {
+                    completed.prechecks.insert(cue.id, findings.clone());
+                }
+                completed
+                    .proposals
+                    .extend(out.proposals.iter().filter(|p| p.id == cue.id).cloned());
+                checkpoint(&completed);
+            }
             progress(&out.counts);
         }
     }
@@ -734,6 +1265,95 @@ mod tests {
         }
     }
     #[test]
+    fn offline_replays_error_then_serial_retry() {
+        let cues = vec![cue(1)];
+        let mut calls = 0;
+        let mut ask = |_: &str, _: bool| {
+            calls += 1;
+            if calls == 1 {
+                Err("合成錯誤".into())
+            } else {
+                Ok(r#"[{"id":1,"risk":"low"}]"#.into())
+            }
+        };
+        let out = review_selected_offline(
+            &cues,
+            &HashSet::from([1]),
+            &config(),
+            &AtomicBool::new(false),
+            |_| {},
+            &mut ask,
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(out.counts.completed, 1);
+        assert_eq!(out.counts.failed, 0);
+    }
+
+    #[test]
+    fn first_failed_review_is_reported_before_retry_succeeds() {
+        let cues = vec![cue(1)];
+        let mut calls = 0;
+        let mut ask = |_: &str, _: bool| {
+            calls += 1;
+            if calls == 1 {
+                Err("Request failed".into())
+            } else {
+                Ok(r#"[{"id":1,"risk":"low"}]"#.into())
+            }
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let out = review_selected_impl(
+            &cues,
+            &HashSet::from([1]),
+            &config(),
+            &AtomicBool::new(false),
+            1,
+            |_| {},
+            &mut Meter::default(),
+            Some(&mut ask),
+            Some(&|partial| {
+                events.lock().unwrap().extend(partial.diagnostics.clone());
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.counts.completed, 1);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].cue_id, Some(1));
+        assert_eq!(events[0].reason, crate::diagnostics::Reason::Service);
+    }
+
+    #[test]
+    fn consecutive_review_failures_have_sequential_attempts() {
+        let cues = vec![cue(1)];
+        let mut ask = |_: &str, _: bool| Err("Request failed".into());
+        let events = std::sync::Mutex::new(Vec::new());
+        let out = review_selected_impl(
+            &cues,
+            &HashSet::from([1]),
+            &config(),
+            &AtomicBool::new(false),
+            1,
+            |_| {},
+            &mut Meter::default(),
+            Some(&mut ask),
+            Some(&|partial| {
+                events.lock().unwrap().extend(partial.diagnostics.clone());
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.counts.failed, 1);
+        let attempts: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.attempt)
+            .collect();
+        assert_eq!(attempts, vec![1, 2]);
+    }
+
+    #[test]
     fn low_pass_missing_and_duplicate_fail_safely() {
         let cues = vec![cue(1), cue(2), cue(3)];
         let mut ask = |_: &str, _: bool| {
@@ -761,8 +1381,11 @@ mod tests {
         first.translation = "有 41 個。".into();
         let cues = vec![first, cue(2)];
         let mut requests = 0;
-        let mut ask = |_: &str, _: bool| {
+        let mut ask = |prompt: &str, _: bool| {
             requests += 1;
+            assert!(prompt.contains("precheck_reasons"));
+            assert!(prompt.contains("context"));
+            assert!(prompt.contains("numbers"));
             Ok(if requests == 1 {
                 r#"[{"id":1,"risk":"low"},{"id":2,"risk":"medium"}]"#
             } else {
@@ -780,6 +1403,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(requests, 2);
+        assert!(out
+            .prechecks
+            .get(&1)
+            .unwrap()
+            .iter()
+            .any(|finding| finding.code == "numbers"));
         assert_eq!((out.counts.medium, out.counts.completed), (2, 2));
         assert_eq!((out.counts.editing_total, out.counts.editing_done), (2, 2));
         assert_eq!(out.counts.voting_total, 0);
@@ -854,6 +1483,130 @@ mod tests {
         assert!(parse::<Vec<Screening>>(r#"[{"id":1,"risk":"low"}]"#).is_some());
     }
 
+    #[test]
+    fn failed_single_retry_hides_context_ids_and_rejects_extra_rows() {
+        let cues = vec![cue(1), cue(2), cue(3)];
+        for bad in [false, true] {
+            let mut n = 0;
+            let mut ask = |prompt: &str, _: bool| {
+                n += 1;
+                if n == 1 {
+                    return Ok(r#"[{"id":2,"risk":"medium"}]"#.into());
+                }
+                assert!(prompt.contains(GUIDE_RETRY));
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_str(prompt.split_once("；字幕：").unwrap().1).unwrap();
+                assert_eq!(rows[0]["id"], 2);
+                assert!(rows[0]["context"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.get("id").is_none()));
+                Ok(if bad {
+                    r#"[{"id":2,"translation":"你好。"},{"id":1,"translation":"錯"}]"#
+                } else {
+                    r#"[{"id":2,"translation":"你好。"}]"#
+                }
+                .into())
+            };
+            let out = review_failed_one_offline(
+                &cues,
+                2,
+                &config(),
+                &AtomicBool::new(false),
+                |_| {},
+                &mut ask,
+            )
+            .unwrap();
+            assert_eq!(out.counts.failed, usize::from(bad));
+            assert_eq!(out.routes.contains_key(&2), !bad);
+        }
+    }
+    #[test]
+    fn final_retry_accepts_one_object_or_one_row_only() {
+        let cues = vec![cue(1), cue(2), cue(3)];
+        for (risk, edit, failed) in [
+            (
+                r#"{"id":2,"risk":"medium"}"#,
+                r#"{"id":2,"translation":"你好。"}"#,
+                false,
+            ),
+            (
+                r#"[{"id":2,"risk":"medium"}]"#,
+                r#"[{"id":2,"translation":"你好。"}]"#,
+                false,
+            ),
+            (r#"{"id":1,"risk":"medium"}"#, "", true),
+            (
+                r#"[{"id":2,"risk":"medium"},{"id":1,"risk":"low"}]"#,
+                "",
+                true,
+            ),
+            (
+                r#"{"id":2,"risk":"medium"}"#,
+                r#"{"id":1,"translation":"你好。"}"#,
+                true,
+            ),
+            (
+                r#"{"id":2,"risk":"medium"}"#,
+                r#"[{"id":2,"translation":"你好。"},{"id":1,"translation":"你好。"}]"#,
+                true,
+            ),
+        ] {
+            let mut n = 0;
+            let mut ask = |prompt: &str, _: bool| {
+                n += 1;
+                let header = prompt.split_once("字幕：").unwrap().0;
+                assert!(header.starts_with("唯一目標 ID：2。"));
+                if n == 1 {
+                    assert!(header.contains(GUIDE_FINAL_RISK.trim_end_matches("字幕：")));
+                    assert!(!header.contains("translation"));
+                } else {
+                    assert!(header.contains(GUIDE_FINAL_EDIT));
+                    assert!(!header.contains("risk"));
+                }
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_str(prompt.split_once("字幕：").unwrap().1).unwrap();
+                assert!(rows[0]["context"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.get("id").is_none()));
+                Ok(if n == 1 { risk } else { edit }.into())
+            };
+            let out = review_failed_one_final_offline(
+                &cues,
+                2,
+                &config(),
+                &AtomicBool::new(false),
+                |_| {},
+                &mut ask,
+            )
+            .unwrap();
+            assert_eq!(out.counts.failed, usize::from(failed), "{risk} {edit}");
+        }
+    }
+    #[test]
+    fn outcomes_serialize_stably_and_load_older_data() {
+        let mut a = Outcome::default();
+        let mut b = Outcome::default();
+        for id in [1, 2, 3, 4] {
+            a.routes.insert(id, "low".into());
+        }
+        for id in [4, 3, 2, 1] {
+            b.routes.insert(id, "low".into());
+        }
+        assert_eq!(
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap()
+        );
+        let mut old = serde_json::to_value(&a).unwrap();
+        old.as_object_mut().unwrap().remove("prechecks");
+        assert!(serde_json::from_value::<Outcome>(old)
+            .unwrap()
+            .prechecks
+            .is_empty());
+    }
     #[test]
     fn batch_sizes_include_short_tail_and_long_rows() {
         let cues: Vec<_> = (1..=23).map(cue).collect();

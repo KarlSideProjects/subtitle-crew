@@ -18,6 +18,35 @@ printf 'synthetic\n' > nested/private-notes/movie.srt.txt
 git add good.rs good.sh nested/private-notes/movie.srt.txt
 ./.githooks/pre-commit
 git commit -qm 'Synthetic baseline'
+mkdir -p src
+printf 'pub mod hybrid;\n' > src/lib.rs
+git add src/lib.rs
+if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Missing staged module accepted' >&2; exit 1; fi
+printf 'pub fn example() {}\n' > src/hybrid.rs
+git add src/hybrid.rs
+if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Missing hybrid setup accepted' >&2; exit 1; fi
+printf '#!/bin/bash\ntrue\n' > scripts/setup-subtrans.sh
+git add scripts/setup-subtrans.sh
+./.githooks/pre-commit
+git commit -qm 'Synthetic hybrid'
+git rm -q scripts/setup-subtrans.sh
+if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Deleted hybrid setup accepted' >&2; exit 1; fi
+git reset -q HEAD -- scripts/setup-subtrans.sh
+git checkout -- scripts/setup-subtrans.sh
+printf '#!/bin/bash\n./scripts/gui-hybrid-smoke.sh\n' > scripts/check.sh
+git add scripts/check.sh
+if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Missing staged smoke script accepted' >&2; exit 1; fi
+printf '#!/bin/bash\ntrue\n' > scripts/gui-hybrid-smoke.sh
+git add scripts/gui-hybrid-smoke.sh
+rm scripts/gui-hybrid-smoke.sh
+./.githooks/pre-commit
+git reset -q HEAD -- scripts/check.sh scripts/gui-hybrid-smoke.sh
+cp "$root/scripts/check.sh" scripts/check.sh
+printf 'pub mod missing;\n' > src/main.rs
+git add src/main.rs
+printf 'pub fn example() {}\n' > src/missing.rs
+if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Unstaged module accepted' >&2; exit 1; fi
+git reset -q HEAD -- src/main.rs
 printf 'fn main( {\n' > good.rs
 ./.githooks/pre-commit
 printf 'fn main( {\n' > bad.rs

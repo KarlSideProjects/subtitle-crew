@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 # Exercise check.sh's exit statuses without starting Cargo or a desktop.
 set -euo pipefail
+unset GITHUB_OUTPUT
+"$(dirname "$0")/test-gui-assertions.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/.cargo/bin" "$tmp/.agents/skills/"{cue-writeback,subtitle-crew-dev/scripts}
-cp "$(dirname "$0")/check.sh" "$tmp/scripts/"
+cp "$(dirname "$0")/"{check.sh,gui-run.sh} "$tmp/scripts/"
 cd "$tmp"
 export HOME=$PWD
 touch start.sh .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("BENCHMARK", "0")))' > scripts/test_benchmark.py
+printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("CARDS", "0")))' > scripts/test_screen_cards.py
 for test in manifest job report; do
     printf '%s\n' 'import os, sys' "sys.exit(int(os.environ.get('FILM_${test^^}', '0')))" > "scripts/test_film_${test}.py"
 done
 printf '%s\n' '#!/bin/bash' 'exit "${HOOK:-0}"' > scripts/test-hook.sh
 chmod +x scripts/test-hook.sh
+printf '%s\n' '#!/bin/bash' 'exit "${SETUP:-0}"' > scripts/test-setup-subtrans.sh
+chmod +x scripts/test-setup-subtrans.sh
+printf '%s\n' '#!/bin/bash' 'exit "${GUI_ASSERTIONS:-0}"' > scripts/test-gui-assertions.sh
+chmod +x scripts/test-gui-assertions.sh
 ln -s /bin/true .cargo/bin/cargo
 ln -s /bin/true .cargo/bin/rustfmt
 echo 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
-printf '%s\n' '#!/bin/bash' 'exit "$GUI"' > scripts/gui-smoke.sh
-chmod +x scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'exit "$GUI"' > scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
+chmod +x scripts/gui-smoke.sh scripts/gui-blind-smoke.sh scripts/gui-hybrid-smoke.sh scripts/gui-repair-smoke.sh
 
 check_status() {
     local status=0
@@ -28,7 +38,18 @@ check_status() {
 check_status 0 0 0
 check_status 7 0 7
 check_status 0 3 3
+status=0
+BLIND=4 CORE=0 GUI=0 ./scripts/check.sh || status=$?
+[[ $status == 4 ]] || { echo "Expected blind GUI failure 4, got $status" >&2; exit 1; }
+status=0
+HYBRID=5 CORE=0 GUI=0 ./scripts/check.sh || status=$?
+[[ $status == 5 ]] || { echo "Expected hybrid GUI failure 5, got $status" >&2; exit 1; }
+status=0
+REPAIR=6 CORE=0 GUI=0 ./scripts/check.sh || status=$?
+[[ $status == 6 ]] || { echo "Expected repair GUI failure 6, got $status" >&2; exit 1; }
+rm hybrid-ran repair-ran
 check_status 0 3 0 --no-gui
+[[ ! -e hybrid-ran && ! -e repair-ran ]] || { echo '--no-gui ran hybrid GUI' >&2; exit 1; }
 check_status 0 0 2 --bad
 status=0
 HOOK=9 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
@@ -36,9 +57,42 @@ HOOK=9 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 status=0
 BENCHMARK=8 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 [[ $status == 8 ]] || { echo "Expected benchmark failure 8, got $status" >&2; exit 1; }
+status=0
+CARDS=6 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
+[[ $status == 6 ]] || { echo "Expected screen cards failure 6, got $status" >&2; exit 1; }
+status=0
+SETUP=10 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
+[[ $status == 10 ]] || { echo "Expected setup failure 10, got $status" >&2; exit 1; }
+status=0
+GUI_ASSERTIONS=12 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
+[[ $status == 12 ]] || { echo "Expected GUI assertion failure 12, got $status" >&2; exit 1; }
 
 for test in MANIFEST JOB REPORT; do
     status=0
     env "FILM_${test}=11" CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
     [[ $status == 11 ]] || { echo "Expected film $test failure 11, got $status" >&2; exit 1; }
 done
+
+# Concurrent checks get separate runs, and all suites in each share that run.
+mkdir -p target/gui-runs
+before=$(find target/gui-runs -mindepth 1 -maxdepth 1 -type d | wc -l)
+CORE=0 GUI=0 ./scripts/check.sh & first=$!
+CORE=0 GUI=0 ./scripts/check.sh & second=$!
+wait "$first"
+wait "$second"
+after=$(find target/gui-runs -mindepth 1 -maxdepth 1 -type d | wc -l)
+[[ $((after - before)) == 2 ]]
+for run in target/gui-runs/run.*; do
+    for suite in gui-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
+        [[ -d $run/$suite ]] || { echo "Missing $suite in $run" >&2; exit 1; }
+    done
+done
+source scripts/gui-run.sh
+unset GUI_RUN_ID
+one=$(gui_run_dir gui-smoke)
+two=$(gui_run_dir gui-smoke)
+[[ $one != "$two" && -d $one && -d $two ]]
+GUI_RUN_ID=../../outside
+if gui_run_dir gui-smoke; then echo 'Accepted invalid run ID' >&2; exit 1; fi
+GUI_RUN_ID=${one%/*}; GUI_RUN_ID=${GUI_RUN_ID##*/}
+if gui_run_dir gui-smoke; then echo 'Overwrote existing suite' >&2; exit 1; fi

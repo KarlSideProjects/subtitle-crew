@@ -300,3 +300,96 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+pub fn fps(path: &Path) -> Option<(u32, u32)> {
+    let path = local_path(path).ok()?;
+    let output = run(
+        input_options(&mut Command::new("ffprobe"))
+            .args([
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=avg_frame_rate,r_frame_rate",
+                "-of",
+                "json",
+            ])
+            .arg(&path),
+        "ffprobe",
+    )
+    .ok()?;
+    let data: serde_json::Value = serde_json::from_slice(&output).ok()?;
+    let stream = data["streams"].as_array()?.first()?;
+    let parse = |value: &str| {
+        let (n, d) = value.split_once('/')?;
+        let n = n.parse::<u32>().ok()?;
+        let d = d.parse::<u32>().ok()?;
+        (n > 0 && d > 0).then_some((n, d))
+    };
+    let avg = parse(stream["avg_frame_rate"].as_str()?)?;
+    let rate = parse(stream["r_frame_rate"].as_str()?)?;
+    if u64::from(avg.0) * u64::from(rate.1) != u64::from(rate.0) * u64::from(avg.1) {
+        return None;
+    }
+    let frames = run(
+        input_options(&mut Command::new("ffprobe"))
+            .args([
+                "-select_streams",
+                "v:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+        "ffprobe",
+    )
+    .ok()?;
+    let text = std::str::from_utf8(&frames).ok()?;
+    if timestamps_match(text, avg) {
+        Some(avg)
+    } else {
+        None
+    }
+}
+
+fn timestamps_match(text: &str, avg: (u32, u32)) -> bool {
+    let mut timestamps = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Some(timestamp) = line.split(',').next().and_then(|s| s.parse::<f64>().ok()) else {
+            return false;
+        };
+        if !timestamp.is_finite() {
+            return false;
+        }
+        timestamps.push(timestamp);
+    }
+    timestamps.sort_by(f64::total_cmp);
+    let Some(&origin) = timestamps.first() else {
+        return false;
+    };
+    if timestamps.len() < 2 || avg.0 == 0 || avg.1 == 0 {
+        return false;
+    }
+    for (i, &timestamp) in timestamps.iter().enumerate() {
+        if i > 0 && timestamp <= timestamps[i - 1] {
+            return false;
+        }
+        let expected = origin + i as f64 * f64::from(avg.1) / f64::from(avg.0);
+        if (timestamp - expected).abs() > 0.002 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod fps_tests {
+    use super::*;
+    #[test]
+    fn packet_timestamps_detect_vfr_and_duplicates() {
+        assert!(timestamps_match("-0.500\n-0.417\n-0.458\n", (24, 1)));
+        assert!(!timestamps_match("0\n0.041667\n0.12\n", (24, 1)));
+        assert!(!timestamps_match("0\n0.041667\n0.041667\n", (24, 1)));
+    }
+}

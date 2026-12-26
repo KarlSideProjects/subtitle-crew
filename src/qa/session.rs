@@ -1,5 +1,8 @@
 //! Persisted review outcomes and human decisions.
-use super::{ai::Suggestion, decision::Decision};
+use super::{
+    ai::{ReviewAudit, Suggestion},
+    decision::Decision,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -17,7 +20,17 @@ pub struct UnitResult {
     pub prompt: String,
     pub model: String,
     pub succeeded: bool,
+    #[serde(default)]
+    pub audit: Vec<ReviewAudit>,
+    #[serde(default)]
+    pub pending: Vec<usize>,
     pub suggestions: Vec<Suggestion>,
+}
+
+impl UnitResult {
+    pub fn needs_retry(&self) -> bool {
+        !self.succeeded
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +40,30 @@ pub struct DecisionRecord {
     pub prompt: String,
     pub model: String,
     pub decision: Decision,
+}
+
+/// Classify known validation errors without persisting service responses.
+pub fn error_code(error: &str) -> &'static str {
+    match error {
+        "審校回應不是有效的結構化資料"
+        | "校訂格式錯誤"
+        | "複核編號或格式錯誤"
+        | "複核回應無效"
+        | "受約束重譯格式無效"
+        | "盲審結果格式無效"
+        | "反向核對格式無效"
+        | "語意清單格式無效" => "parse_error",
+        "審校回應過大"
+        | "審校建議數量超出範圍"
+        | "審校結果包含範圍以外的字幕"
+        | "審校建議未通過驗證"
+        | "複核結果超出範圍"
+        | "校訂編號超出範圍"
+        | "校訂編號重複"
+        | "複核編號錯誤"
+        | "複核漏掉字幕" => "invalid_response",
+        _ => "request_error",
+    }
 }
 
 /// Stable, non-secret cache key for review context.
@@ -137,12 +174,38 @@ mod tests {
     }
 
     #[test]
+    fn error_codes_do_not_store_service_text() {
+        assert_eq!(error_code("校訂格式錯誤"), "parse_error");
+        assert_eq!(error_code("校訂編號重複"), "invalid_response");
+        assert_eq!(error_code("private endpoint and response"), "request_error");
+    }
+
+    #[test]
+    fn legacy_failures_retry_but_manual_pending_does_not() {
+        let old: UnitResult = serde_json::from_str(
+            r#"{"ids":[1],"prompt":"p","model":"m","succeeded":false,"suggestions":[]}"#,
+        )
+        .unwrap();
+        assert!(old.needs_retry());
+        assert!(old.audit.is_empty() && old.pending.is_empty());
+        let mut manual = old;
+        manual.succeeded = true;
+        manual.pending = vec![1];
+        let restored: UnitResult =
+            serde_json::from_str(&serde_json::to_string(&manual).unwrap()).unwrap();
+        assert!(!restored.needs_retry());
+        assert_eq!(restored.pending, vec![1]);
+    }
+
+    #[test]
     fn failed_and_stale_results_are_retried_after_round_trip() {
         let mut session = Session::default();
         session.record(UnitResult {
             ids: vec![1],
             prompt: "A".into(),
             model: "M".into(),
+            audit: vec![],
+            pending: vec![],
             succeeded: false,
             suggestions: vec![],
         });
@@ -151,6 +214,8 @@ mod tests {
             ids: vec![1],
             prompt: "A".into(),
             model: "M".into(),
+            audit: vec![],
+            pending: vec![],
             succeeded: true,
             suggestions: vec![],
         });

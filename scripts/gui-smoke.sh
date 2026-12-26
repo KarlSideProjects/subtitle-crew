@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/gui-assertions.sh
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if [[ ${1:-} == --inside ]]; then
     export PATH="$SMOKE_TMP/bin:$PATH"
@@ -23,7 +24,10 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
     wait_event() {
         local event=$1 count=${2:-1} deadline=$((SECONDS + 30))
-        until (( $(grep -cF "$event" "$SMOKE_LOG/app.log" || true) >= count )); do
+        local found
+        while :; do
+            found=$(gui_event_count "$SMOKE_LOG/app.log" "$event") || exit 1
+            (( found >= count )) && break
             kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/app.log" >&2; exit 1; }
             if (( SECONDS >= deadline )); then
                 printf 'Timed out waiting for %s (%s)\n' "$event" "$count" >&2
@@ -34,11 +38,6 @@ if [[ ${1:-} == --inside ]]; then
     }
     sleep 2
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/home.png"
-    xdotool mousemove --window "$window" 670 457 click 1
-    wait_event 'SMOKE_HOME_VERSION 11'
-    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/home-v11.png"
-    xdotool mousemove --window "$window" 518 457 click 1
-    wait_event 'SMOKE_HOME_VERSION 10'
     xdotool mousemove --window "$window" 538 600 click 1
     wait_event SMOKE_FILE_LOADED
     xdotool mousemove --window "$window" 1128 50 click 1
@@ -52,19 +51,12 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/quality-small.png"
     xdotool windowsize "$window" 1200 760
     sleep 1
-    xdotool mousemove --window "$window" 195 200 click 1
-    wait_event 'SMOKE_QUICK_VERSION 11'
-    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/quick-v11.png"
-    xdotool mousemove --window "$window" 120 200 click 1
-    wait_event 'SMOKE_QUICK_VERSION 10'
     # Exercise the actual subtitle-only button before any lookup.
     xdotool mousemove --window "$window" 900 50 click 1
     wait_event SMOKE_SUBTITLE_ONLY
-    wait_event 'SMOKE_INLINE confirm_names'
-    sleep .4
-    xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_TRANSLATION_STARTED
-    ! grep -q SMOKE_FILM_LOOKUP "$SMOKE_LOG/app.log" || exit 1
+    gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_LOOKUP
     xdotool mousemove --window "$window" 460 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     xdotool mousemove --window "$window" 50 90 click 1
@@ -78,10 +70,8 @@ if [[ ${1:-} == --inside ]]; then
     sleep .4
     xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_NO_FILM
-    wait_event 'SMOKE_INLINE confirm_names' 2
-    sleep .4
-    xdotool windowfocus "$window" key ctrl+Return
     wait_event SMOKE_TRANSLATION_STARTED 2
+    gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-fallback.png"
     xdotool mousemove --window "$window" 458 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED 2
@@ -91,7 +81,7 @@ if [[ ${1:-} == --inside ]]; then
     sleep .75
     xdotool windowfocus "$window" key Escape
     sleep .5
-    ! grep -q SMOKE_FILM_APPLIED "$SMOKE_LOG/app.log" || exit 1
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_APPLIED
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 3
     sleep .4
@@ -132,15 +122,22 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 1200 760
     sleep 1
     xdotool windowfocus "$window" key ctrl+a ctrl+c
-    [[ $(xclip -selection clipboard -o) == '第二個測試 0' ]]
+    [[ $(xclip -selection clipboard -o) == '模擬翻譯 0' ]]
     xdotool type --clearmodifiers 'Edited translation'
     xdotool key ctrl+Return
     wait_event 'SMOKE_INLINE_SAVED edit'
     xdotool mousemove --window "$window" 588 50 click 1
-    sleep 2
+    wait_event SMOKE_FINAL_REVIEW
+    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review.png"
+    xdotool windowsize "$window" 980 660
+    sleep 1
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review-small.png"
+    xdotool mousemove --window "$window" 54 625 click 1
+    for n in {1..100}; do [[ -f "$SMOKE_TMP/export.srt" ]] && break; sleep .2; done
     test -f "$SMOKE_TMP/export.srt"
     grep -q 'Edited translation' "$SMOKE_TMP/export.srt"
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/export.srt"
+    xdotool mousemove --window "$window" 55 575 click 1
     xdotool windowsize "$window" 980 660
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"
@@ -150,8 +147,6 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 1200 760
     sleep 1
     xdotool mousemove --window "$window" 1150 293 click 1
-    xdotool mousemove --window "$window" 195 210 click 1
-    wait_event 'SMOKE_QUICK_VERSION 11' 2
     xdotool mousemove --window "$window" 70 485 click 1
     wait_event 'SMOKE_SMART_OUTCOME 1 1 0'
     wait_event SMOKE_TRANSLATION_FINISHED 5
@@ -162,18 +157,37 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/smart-complete-small.png"
     xdotool windowsize "$window" 1200 760
     sleep 1
-    xdotool mousemove --window "$window" 120 210 click 1
-    wait_event 'SMOKE_QUICK_VERSION 10' 2
+    # Switch to the retained story workflow through the advanced settings editor.
+    xdotool mousemove --window "$window" 590 98 click 1
+    wait_event 'SMOKE_INLINE advanced'
+    xdotool windowfocus "$window" key ctrl+a ctrl+c
+    xclip -selection clipboard -o > "$SMOKE_TMP/advanced.json"
+    python3 - "$SMOKE_TMP/advanced.json" <<'PYJSON'
+import json, sys
+path = sys.argv[1]
+with open(path) as source:
+    settings = json.load(source)
+settings['review_v10'] = False
+settings['review_v11'] = False
+with open(path, 'w') as output:
+    json.dump(settings, output)
+PYJSON
+    xclip -selection clipboard -i "$SMOKE_TMP/advanced.json"
+    xdotool windowfocus "$window" key ctrl+v ctrl+Return
+    wait_event 'SMOKE_INLINE_SAVED advanced'
     sleep .5
     xdotool mousemove --window "$window" 200 245 click 1
-    finished_count=$(grep -cF SMOKE_TRANSLATION_FINISHED "$SMOKE_LOG/app.log" || true)
+    finished_count=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_TRANSLATION_FINISHED)
     xdotool mousemove --window "$window" 468 50 click 1
     # Keep the original 12 + 25 second budget for both milestones.
     deadline=$((SECONDS + 37))
     wait_for_v11() {
         while true; do
-            grep -q SMOKE_JOB_ERROR "$SMOKE_LOG/app.log" && exit 1
-            grep -q "$1" "$SMOKE_LOG/app.log" && return 0
+            local errors found
+            errors=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_JOB_ERROR) || exit 1
+            (( errors == 0 )) || exit 1
+            found=$(gui_event_count "$SMOKE_LOG/app.log" "$1") || exit 1
+            (( found == 0 )) || return 0
             kill -0 "$app" 2>/dev/null || exit 1
             if (( SECONDS > deadline )); then
                 printf 'Timed out waiting for %s\n' "$1" >&2
@@ -185,7 +199,10 @@ if [[ ${1:-} == --inside ]]; then
     wait_for_v11 SMOKE_V11_STORY
     kill -STOP "$SMOKE_MOCK_PID"
     ensure_running() {
-        if grep -qF SMOKE_V11_COMPLETE "$SMOKE_LOG/app.log" || (( $(grep -cF SMOKE_TRANSLATION_FINISHED "$SMOKE_LOG/app.log" || true) > finished_count )); then
+        local completed finished
+        completed=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_V11_COMPLETE) || exit 1
+        finished=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_TRANSLATION_FINISHED) || exit 1
+        if (( completed > 0 || finished > finished_count )); then
             printf 'Work finished before the running capture\n' >&2
             exit 1
         fi
@@ -240,9 +257,9 @@ if [[ -z ${VK_DRIVER_FILES:-} || ! -r $VK_DRIVER_FILES ]]; then
     printf 'Missing Mesa lavapipe Vulkan ICD\n' >&2
     exit 1
 fi
-mkdir -p target/gui-smoke
-rm -f target/gui-smoke/loaded.png target/gui-smoke/translated.png target/gui-smoke/scrolled.png
-export SMOKE_LOG="$PWD/target/gui-smoke"
+source scripts/gui-run.sh
+SMOKE_LOG=$(gui_run_dir gui-smoke)
+export SMOKE_LOG
 SMOKE_TMP=$(mktemp -d)
 export SMOKE_TMP
 cleanup() {
@@ -309,6 +326,9 @@ export PATH="$SMOKE_TMP/bin:$PATH"
 export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$SMOKE_TMP/port")/v1/chat/completions"
 unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
+mkdir -p "$SMOKE_LOG/legacy"
+SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1
+rm -f "$SMOKE_TMP/journey-export.srt"
+SUBTRANS_LEGACY_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 300s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
 sha256sum -c "$SMOKE_TMP/hash"
 printf 'GUI smoke passed\n'

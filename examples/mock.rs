@@ -9,6 +9,22 @@ use std::{
     time::Duration,
 };
 
+fn risk_response(prompt: &str, journey_smart: bool) -> Option<String> {
+    let (_, rows) = prompt.split_once("字幕：")?;
+    if !prompt.starts_with("先依英文核對誰對誰做什麼") || !prompt.contains("每項含 id 與 risk")
+    {
+        return None;
+    }
+    let rows: Vec<Value> = serde_json::from_str(rows.lines().next().unwrap_or("")).ok()?;
+    Some(
+        json!(rows
+            .iter()
+            .map(|row| json!({"id":row["id"],"risk":if journey_smart { "medium" } else { "low" }}))
+            .collect::<Vec<_>>())
+        .to_string(),
+    )
+}
+
 fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut data = Vec::new();
@@ -53,23 +69,39 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         let mut log = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(log, "{}", request)?;
     }
+    if let Ok(path) = env::var("SUBTRANS_MOCK_REPAIR_LOG") {
+        let mut log = OpenOptions::new().create(true).append(true).open(path)?;
+        if let Some((_, subtitles)) = prompt.rsplit_once("Subtitles: ") {
+            let entries: Vec<Value> = serde_json::from_str(subtitles).unwrap_or_default();
+            let ids = entries
+                .iter()
+                .map(|entry| match entry["text"].as_str().unwrap_or("") {
+                    "This is the first synthetic line." => "first",
+                    "This is another synthetic line." => "second",
+                    "This is the final synthetic line." => "last",
+                    _ => "unknown",
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                log,
+                "draft {ids} reason={}",
+                u8::from(prompt.contains("Previous rejection reason"))
+            )?;
+        } else if prompt.starts_with("先依英文核對誰對誰做什麼")
+            && prompt.contains("每項含 id 與 risk")
+        {
+            writeln!(log, "review")?;
+        }
+    }
     let journey_smart = env::var_os("SUBTRANS_MOCK_JOURNEY_FILE")
         .is_some_and(|path| std::path::Path::new(&path).exists());
     let fail_first_review = env::var("SUBTRANS_MOCK_FAIL_REVIEW")
         .ok()
         .is_some_and(|path| std::path::Path::new(&path).exists())
         && prompt.contains("\"review_ids\":[1]");
-    let result = if let Some((_, rows)) = prompt
-        .split_once("字幕：")
-        .filter(|_| prompt.starts_with("快速審核字幕忠實度"))
-    {
-        let rows: Vec<Value> =
-            serde_json::from_str(rows.lines().next().unwrap_or("")).unwrap_or_default();
-        json!(rows
-            .iter()
-            .map(|row| json!({"id":row["id"],"risk":if journey_smart { "medium" } else { "low" }}))
-            .collect::<Vec<_>>())
-        .to_string()
+    let result = if let Some(response) = risk_response(prompt, journey_smart) {
+        response
     } else if let Some((_, rows)) = prompt
         .rsplit_once("字幕：")
         .filter(|_| prompt.starts_with("批次核對字幕"))
@@ -230,7 +262,13 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         json!({"approved": []}).to_string()
     } else if let Some((_, subtitles)) = prompt.rsplit_once("Subtitles: ") {
         let entries: Vec<Value> = serde_json::from_str(subtitles).unwrap_or_default();
-        let translated: Vec<Value> = entries.iter().map(|entry| json!({"index": entry["index"], "translation": if entry["source"].is_string() || entry["names"].as_array().is_some_and(|a| !a.is_empty()){format!("第二個測試 {}",entry["index"])}else{format!("模擬翻譯 {}", entry["index"])}})).collect();
+        let translated: Vec<Value> = entries.iter().map(|entry| {
+            let source = entry["text"].as_str().unwrap_or("");
+            let reject = env::var_os("SUBTRANS_MOCK_REPAIR_LOG").is_some()
+                && source.contains("first synthetic")
+                && !(env::var_os("SUBTRANS_MOCK_REPAIR_SUCCESS").is_some() && prompt.contains("Previous rejection reason"));
+            json!({"index": entry["index"], "translation": if reject { source.to_owned() } else if entry["source"].is_string() || entry["names"].as_array().is_some_and(|a| !a.is_empty()){format!("第二個測試 {}",entry["index"])}else{format!("模擬翻譯 {}", entry["index"])}})
+        }).collect();
         serde_json::to_string(&translated).unwrap_or_default()
     } else if let Some((_, data)) = prompt.rsplit_once("Data: ") {
         let payload: Value = serde_json::from_str(data).unwrap_or(Value::Null);
@@ -271,4 +309,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_response_uses_only_target_ids_with_nested_context() {
+        let prompt = r#"先依英文核對誰對誰做什麼，逐一回傳 JSON，每項含 id 與 risk。字幕：[{"id":1,"context":[{"id":2}],"precheck_reasons":[]}]"#;
+        assert_eq!(
+            risk_response(prompt, false).unwrap(),
+            r#"[{"id":1,"risk":"low"}]"#
+        );
+        assert!(risk_response("其他提示。字幕：[]", false).is_none());
+    }
 }

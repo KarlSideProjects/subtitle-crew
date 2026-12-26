@@ -25,10 +25,13 @@ for script in start.sh scripts/*.sh; do
 done
 python3 -B .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 python3 -B scripts/test_benchmark.py
+python3 -B scripts/test_screen_cards.py
 python3 -B scripts/test_film_manifest.py
 python3 -B scripts/test_film_job.py
 python3 -B scripts/test_film_report.py
 ./scripts/test-hook.sh
+./scripts/test-setup-subtrans.sh
+./scripts/test-gui-assertions.sh
 cargo fmt --all -- --check
 cargo build --locked --offline --no-default-features --examples
 cargo test --locked --offline --no-default-features --test acceptance
@@ -47,6 +50,14 @@ if [[ ${1:-} == --no-gui ]]; then
     exit 0
 fi
 
+# Do not accept a run directory from the caller.
+mkdir -p target/gui-runs
+run=$(mktemp -d "$PWD/target/gui-runs/run.XXXXXXXXXX")
+GUI_RUN_ID=${run##*/}
+export GUI_RUN_ID
+printf 'GUI 驗收輪次：%s/target/gui-runs/%s\n' "$PWD" "$GUI_RUN_ID" >&2
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then printf 'gui_run_id=%s\n' "$GUI_RUN_ID" >> "$GITHUB_OUTPUT"; fi
+
 # Both suites launch target/debug/examples/mock. Finish replacing it before either starts.
 cargo build --example mock --locked --offline
 set -m
@@ -64,4 +75,7 @@ trap 'stop_checks; exit 143' TERM
 status=0
 wait "$tests" || { status=$?; echo "核心驗收失敗 ($status)" >&2; }
 wait "$gui" || { status=$?; echo "GUI 驗收失敗 ($status)" >&2; }
+./scripts/gui-blind-smoke.sh || { status=$?; echo "盲審 GUI 驗收失敗 ($status)" >&2; }
+./scripts/gui-hybrid-smoke.sh || { status=$?; echo "混合初翻 GUI 驗收失敗 ($status)" >&2; }
+./scripts/gui-repair-smoke.sh --mock-built || { status=$?; echo "補譯 GUI 驗收失敗 ($status)" >&2; }
 exit "$status"

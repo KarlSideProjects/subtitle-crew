@@ -28,6 +28,38 @@ fn has_translation(project: &Project) -> bool {
         .any(|cue| !cue.translation.trim().is_empty())
 }
 
+fn finish_review_session(
+    project: &mut Project,
+    flow: &mut crate::gui_flow::Flow,
+    selected_only: bool,
+    succeeded: bool,
+    retried_ids: &BTreeSet<usize>,
+) {
+    if selected_only {
+        return;
+    }
+    if !succeeded {
+        project.review_session.needs_resume = true;
+        flow.review_restart_needed = true;
+        return;
+    }
+    let existing: BTreeSet<_> = project
+        .cues
+        .iter()
+        .filter(|cue| !cue.locked)
+        .map(|cue| cue.id)
+        .collect();
+    project.review_session.units.retain(|unit| {
+        unit.succeeded
+            || !unit
+                .ids
+                .iter()
+                .all(|id| !existing.contains(id) || retried_ids.contains(id))
+    });
+    flow.review_restart_needed = false;
+    project.review_session.needs_resume = false;
+}
+
 impl Studio {
     pub(crate) fn start_full_review(&mut self, selected_only: bool, cx: &mut Context<Self>) {
         if self.project.settings.advanced.review_v11 && !selected_only {
@@ -59,6 +91,8 @@ impl Studio {
             return;
         }
         let strategy = review_strategy(self.mode, selected_only);
+        let previous_failed = self.flow.failed;
+        let previous_smart = self.flow.smart.clone();
         self.flow.begin();
         self.flow.review("準備審校", 0, 0);
         cx.notify();
@@ -133,7 +167,7 @@ impl Studio {
                 let units = qa::review_units(&worker_snapshot.cues);
                 let findings = quality(&worker_snapshot).findings;
                 let manual: BTreeSet<usize> = selected_id.into_iter().collect();
-                let chosen = qa::ai::select_with_sampling(
+                let mut chosen = qa::ai::select_with_sampling(
                     strategy,
                     &units,
                     &findings,
@@ -141,6 +175,16 @@ impl Studio {
                     config.limits.smart_seed,
                     config.limits.smart_percent,
                 );
+                if !selected_only {
+                    for (index, ids) in units.iter().enumerate() {
+                        if worker_snapshot.review_session.units.iter().any(|unit| {
+                            unit.needs_retry() && unit.ids.iter().any(|id| ids.contains(id))
+                        }) && !chosen.contains(&index)
+                        {
+                            chosen.push(index);
+                        }
+                    }
+                }
                 let _ = tx.send(ReviewEvent::Total(chosen.len()));
                 let chars = serde_json::to_string(&config.characters).unwrap_or_default();
                 let mut meter = engine::Meter::default();
@@ -170,17 +214,18 @@ impl Studio {
                             &units[index],
                             &config.terms,
                             config.limits.review_v6,
-                        ) + if config.limits.review_v10 {
-                            "\nreview_v10"
+                        ) + &if config.limits.review_v10 {
+                            engine::review_v10_signature(&worker_snapshot.cues, &units[index])
                         } else if config.limits.review_v9 {
-                            "\nreview_v9"
+                            "\nreview_v9".to_owned()
                         } else if config.limits.review_v8 {
-                            "\nreview_v8"
+                            "\nreview_v8".to_owned()
                         } else if config.limits.review_v7 {
                             "
 review_v7"
+                                .to_owned()
                         } else {
-                            ""
+                            "".to_owned()
                         }
                     } else {
                         prompt.clone()
@@ -192,6 +237,10 @@ review_v7"
                         &config.limits.tuning,
                     );
                     if !selected_only
+                        && !worker_snapshot.review_session.units.iter().any(|unit| {
+                            unit.needs_retry()
+                                && unit.ids.iter().any(|id| units[index].contains(id))
+                        })
                         && worker_snapshot.review_session.completed(
                             &units[index],
                             &qa::session::signature(&decorated),
@@ -314,6 +363,14 @@ review_v7"
             });
             this.update(cx, |this, cx| {
                 this.cancel = Some(cancel);
+                if !selected_only {
+                    this.project.review_session.needs_resume = true;
+                    this.flow.review_restart_needed = true;
+                    if let Some(undo) = &mut this.undo {
+                        undo.review_session = this.project.review_session.clone();
+                    }
+                    this.revision += 1;
+                }
                 this.status = if strategy == qa::ai::Strategy::Smart {
                     "智慧抽查進行中"
                 } else {
@@ -326,6 +383,7 @@ review_v7"
             let mut total = 0usize;
             let mut done = 0usize;
             let mut failed = 0usize;
+            let mut retried_ids = BTreeSet::new();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
@@ -346,10 +404,10 @@ review_v7"
                         }
                         Ok(ReviewEvent::Unit(ids, prompt, result)) => {
                             done += 1;
-                            if result
-                                .as_ref()
-                                .map_or(true, |outcome| !outcome.unresolved.is_empty())
-                            {
+                            if result.as_ref().map_or(true, |outcome| {
+                                !snapshot.settings.advanced.review_v10
+                                    && !outcome.unresolved.is_empty()
+                            }) {
                                 failed += 1;
                             }
                             this.update(cx, |this, cx| {
@@ -386,7 +444,11 @@ review_v7"
                                 }
                                 match result {
                                     Ok(outcome) => {
-                                        let complete = outcome.unresolved.is_empty();
+                                        let complete = this.project.settings.advanced.review_v10
+                                            || outcome.unresolved.is_empty();
+                                        if complete {
+                                            retried_ids.extend(ids.iter().copied());
+                                        }
                                         let suggestions = outcome.verified;
                                         if this.project.settings.advanced.review_v5 {
                                             let signature = qa::session::signature(&prompt);
@@ -402,6 +464,17 @@ review_v7"
                                                 ids,
                                                 prompt: qa::session::signature(&prompt),
                                                 model: model.clone(),
+                                                audit: outcome.audit,
+                                                pending: if this
+                                                    .project
+                                                    .settings
+                                                    .advanced
+                                                    .review_v10
+                                                {
+                                                    outcome.unresolved.clone()
+                                                } else {
+                                                    vec![]
+                                                },
                                                 succeeded: complete,
                                                 suggestions: suggestions.clone(),
                                             },
@@ -411,10 +484,12 @@ review_v7"
                                                 .insert(suggestion.cue_id, prompt.clone());
                                             this.suggestions.push(suggestion);
                                         }
-                                        if !complete {
-                                            this.job_error = true;
+                                        if !outcome.unresolved.is_empty() {
+                                            if !complete {
+                                                this.job_error = true;
+                                            }
                                             this.status = format!(
-                                                "字幕 {:?} 仍需人工確認，可儲存專案後續審",
+                                                "字幕 {:?} 仍需人工確認，可在集中終審處理",
                                                 outcome.unresolved
                                             );
                                         } else if !this.job_error {
@@ -427,6 +502,12 @@ review_v7"
                                                 ids: ids.clone(),
                                                 prompt: qa::session::signature(&prompt),
                                                 model: model.clone(),
+                                                audit: vec![qa::ai::ReviewAudit {
+                                                    ids: ids.clone(),
+                                                    stage: "review".into(),
+                                                    code: qa::session::error_code(&error).into(),
+                                                }],
+                                                pending: vec![],
                                                 succeeded: false,
                                                 suggestions: vec![],
                                             },
@@ -469,6 +550,21 @@ review_v7"
                         this.cancel = None;
                         this.flow.review("審校中", done, total);
                         this.flow.finish_review(cancelled, failed);
+                        if selected_only {
+                            this.flow.failed = this.flow.failed.max(previous_failed);
+                            this.flow.smart = previous_smart;
+                        }
+                        finish_review_session(
+                            &mut this.project,
+                            &mut this.flow,
+                            selected_only,
+                            !cancelled && failed == 0 && done == total && !this.job_error,
+                            &retried_ids,
+                        );
+                        if let Some(undo) = &mut this.undo {
+                            undo.review_session = this.project.review_session.clone();
+                        }
+                        this.revision += 1;
                         if !this.job_error {
                             this.status = if cancelled {
                                 "審校已取消；請儲存專案以便續審".into()
@@ -523,19 +619,28 @@ pub(crate) fn issue_ids(
                 .iter()
                 .any(|finding| finding.cue_id == cue.id)
                 || project.review_session.units.iter().any(|unit| {
-                    !unit.succeeded
-                        && unit.ids.contains(&cue.id)
-                        && (!project.settings.advanced.review_v5
-                            || unit.ids.iter().all(|id| {
-                                project
-                                    .cues
-                                    .iter()
-                                    .find(|cue| cue.id == *id)
-                                    .is_some_and(|cue| !cue.locked)
-                            }))
-                        && unit.model == *model
-                        && review_prompt_with_terms(project, cue.id, review_model, review_terms())
-                            .is_some_and(|prompt| unit.prompt == qa::session::signature(&prompt))
+                    unit.ids.contains(&cue.id)
+                        && ((project.settings.advanced.review_v11
+                            && unit.pending.contains(&cue.id))
+                            || ((unit.needs_retry() || unit.pending.contains(&cue.id))
+                                && (!project.settings.advanced.review_v5
+                                    || unit.ids.iter().all(|id| {
+                                        project
+                                            .cues
+                                            .iter()
+                                            .find(|cue| cue.id == *id)
+                                            .is_some_and(|cue| !cue.locked)
+                                    }))
+                                && unit.model == *model
+                                && review_prompt_with_terms(
+                                    project,
+                                    cue.id,
+                                    review_model,
+                                    review_terms(),
+                                )
+                                .is_some_and(|prompt| {
+                                    unit.prompt == qa::session::signature(&prompt)
+                                })))
                 })
                 || suggestions.iter().any(|suggestion| {
                     if suggestion.cue_id != cue.id {
@@ -565,6 +670,58 @@ pub(crate) fn issue_ids(
 mod issue_tests {
     use super::*;
     use subtitle_crew::model::Cue;
+    #[test]
+    fn selected_review_keeps_full_resume_and_full_retry_clears_covered_groups() {
+        let mut project = Project {
+            cues: vec![
+                Cue {
+                    id: 1,
+                    ..Default::default()
+                },
+                Cue {
+                    id: 2,
+                    locked: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        project.review_session.needs_resume = true;
+        project.review_session.record(qa::session::UnitResult {
+            ids: vec![1, 2],
+            prompt: "old".into(),
+            model: "test".into(),
+            audit: vec![],
+            pending: vec![],
+            succeeded: false,
+            suggestions: vec![],
+        });
+        let mut flow = crate::gui_flow::Flow::default();
+        flow.review_restart_needed = true;
+        let retried = BTreeSet::from([1]);
+        finish_review_session(&mut project, &mut flow, true, true, &retried);
+        assert!(project.review_session.needs_resume && flow.review_restart_needed);
+        assert_eq!(project.review_session.units.len(), 1);
+        finish_review_session(&mut project, &mut flow, false, false, &retried);
+        assert!(project.review_session.needs_resume);
+        finish_review_session(&mut project, &mut flow, false, true, &retried);
+        assert!(!project.review_session.needs_resume && !flow.review_restart_needed);
+        assert!(project.review_session.units.is_empty());
+    }
+    #[test]
+    fn interrupted_full_review_survives_reload_and_single_review() {
+        let mut project = Project::default();
+        let mut flow = crate::gui_flow::Flow::default();
+        assert!(!project.review_session.needs_resume && !flow.review_restart_needed);
+        finish_review_session(&mut project, &mut flow, false, false, &BTreeSet::new());
+        assert!(project.review_session.needs_resume && flow.review_restart_needed);
+        let mut restored: Project =
+            serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        finish_review_session(&mut restored, &mut flow, true, true, &BTreeSet::new());
+        assert!(restored.review_session.needs_resume && flow.review_restart_needed);
+        finish_review_session(&mut restored, &mut flow, false, true, &BTreeSet::new());
+        assert!(!restored.review_session.needs_resume && !flow.review_restart_needed);
+    }
     #[test]
     fn issues_are_unique_translated_and_unlocked() {
         let mut project = Project {
@@ -669,6 +826,8 @@ mod issue_tests {
             ids: vec![1],
             prompt: qa::session::signature(&prompt),
             model: "model".into(),
+            audit: vec![],
+            pending: vec![],
             succeeded: false,
             suggestions: vec![],
         });
@@ -689,6 +848,43 @@ mod issue_tests {
             ""
         )
         .is_empty());
+    }
+    #[test]
+    fn smart_route_keeps_legacy_manual_pending_visible() {
+        let mut project = Project::default();
+        project.settings.advanced.select_review(11);
+        project.cues.push(Cue {
+            id: 1,
+            original: "Wait!".into(),
+            translation: "等等！".into(),
+            ..Default::default()
+        });
+        project.review_session.units.push(qa::session::UnitResult {
+            ids: vec![1],
+            prompt: "old".into(),
+            model: "old model".into(),
+            succeeded: true,
+            audit: vec![],
+            pending: vec![1],
+            suggestions: vec![],
+        });
+        assert!(issue_ids(
+            &project,
+            &qa::Report::default(),
+            &[],
+            &Default::default(),
+            ""
+        )
+        .contains(&1));
+        project.cues[0].locked = true;
+        assert!(!issue_ids(
+            &project,
+            &qa::Report::default(),
+            &[],
+            &Default::default(),
+            ""
+        )
+        .contains(&1));
     }
     #[test]
     fn default_review_is_smart_and_requires_translated_content() {

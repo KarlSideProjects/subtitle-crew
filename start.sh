@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+if [[ -z "${SUBTRANS_CMD+x}" && -x "$script_dir/target/hybrid-tools/subtitle-crew/llm-subtrans/subtrans" ]]; then
+    export SUBTRANS_CMD="$script_dir/target/hybrid-tools/subtitle-crew/llm-subtrans/subtrans"
+fi
 binary="$script_dir/target/release/subtitle-crew"
 if [[ ! -x "$binary" ]]; then
     binary="$script_dir/target/debug/subtitle-crew"

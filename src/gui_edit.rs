@@ -2,6 +2,27 @@ use super::*;
 
 type BatchChange = (usize, u64, String, String);
 
+fn finish_manual_translation(
+    flow: &mut crate::gui_flow::Flow,
+    job_error: &mut bool,
+    eligible: bool,
+    cues: &[subtitle_crew::model::Cue],
+) -> bool {
+    if eligible
+        && flow.error_station == Some(2)
+        && flow.error.is_some()
+        && !cues.is_empty()
+        && cues.iter().all(|cue| !cue.translation.trim().is_empty())
+    {
+        flow.error = None;
+        flow.error_station = None;
+        *job_error = false;
+        true
+    } else {
+        false
+    }
+}
+
 fn batch_preview(project: &Project, from: &str, to: &str) -> Result<Vec<BatchChange>, String> {
     if from.is_empty() {
         return Err("尋找文字不可為空".into());
@@ -46,6 +67,26 @@ pub struct Editor {
 }
 
 impl Studio {
+    fn manual_review_after_save(&self) -> bool {
+        self.journey == crate::gui_journey::Journey::Working
+            && !self.project.settings.advanced.hybrid_draft
+            && crate::gui_flow::flow_text(&self.project.settings.advanced, self.mode).smart
+            && self.flow.error_station == Some(2)
+            && self.flow.error.is_some()
+            && self
+                .project
+                .cues
+                .get(self.selected)
+                .is_some_and(|cue| cue.translation.trim().is_empty())
+            && self
+                .project
+                .cues
+                .iter()
+                .filter(|cue| cue.translation.trim().is_empty())
+                .count()
+                == 1
+    }
+
     pub fn open_editor(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let (first, second, multiline) = match kind {
             "edit" => match self.project.cues.get(self.selected) {
@@ -56,6 +97,7 @@ impl Studio {
                     return;
                 }
             },
+            "final_reason" => (String::new(), None, true),
             "film_input" => (String::new(), Some(String::new()), false),
             "glossary_details" => (gui_glossary::details(&self.project), None, true),
             "edit_names" => (gui_glossary::names_text(&self.project), None, true),
@@ -92,9 +134,24 @@ impl Studio {
             ),
             _ => return,
         };
-        let first = cx.new(|cx| gui_input::TextInput::new(first, multiline, cx));
-        let second = second
-            .map(|value| cx.new(|cx| gui_input::TextInput::new(value, kind == "film_input", cx)));
+        let first = cx.new(|cx| {
+            let input = gui_input::TextInput::new(first, multiline, cx);
+            if kind == "settings" {
+                input.with_placeholder("例如 http://127.0.0.1:8080")
+            } else {
+                input
+            }
+        });
+        let second = second.map(|value| {
+            cx.new(|cx| {
+                let input = gui_input::TextInput::new(value, kind == "film_input", cx);
+                if kind == "settings" {
+                    input.with_placeholder("例如 qwen2.5:7b")
+                } else {
+                    input
+                }
+            })
+        });
         self.status.clear();
         self.inline_editor = Some(Editor {
             kind,
@@ -132,6 +189,34 @@ impl Studio {
             cx.notify();
             return;
         }
+        if kind == "final_reason" {
+            if first.trim().is_empty() {
+                self.status = "請填寫例外理由".into();
+            } else if let Some(review) = &mut self.final_review {
+                if let Some(finding) = review.report.findings.get(review.selected) {
+                    review
+                        .decisions
+                        .retain(|d| d.id != finding.id || d.code != finding.code);
+                    review
+                        .decisions
+                        .push(subtitle_crew::final_review::Decision {
+                            id: finding.id,
+                            code: finding.code.clone(),
+                            reason: first,
+                        });
+                    self.project.final_review_progress =
+                        Some(subtitle_crew::model::FinalReviewProgress {
+                            digest: review.report.digest.clone(),
+                            decisions: review.decisions.clone(),
+                        });
+                    self.revision += 1;
+                    self.inline_editor = None;
+                    self.status = "已記錄例外理由；請儲存專案保留進度".into();
+                }
+            }
+            cx.notify();
+            return;
+        }
         if kind == "film_input" {
             self.inline_editor = None;
             self.start_film(first, second, cx);
@@ -145,11 +230,17 @@ impl Studio {
             cx.notify();
             return;
         }
+        let manual_review = kind == "edit" && self.manual_review_after_save();
         let mut updated = self.project.clone();
         let result: Result<(), String> = match kind {
             "edit" => {
                 let cue = updated.cues[self.selected].clone();
                 if engine::apply_translation(&mut updated, cue.id, cue.version, first) {
+                    if self.final_review.is_some() && !engine::toggle_lock(&mut updated, cue.id) {
+                        self.status = "版本已達上限，無法鎖定這句".into();
+                        cx.notify();
+                        return;
+                    }
                     Ok(())
                 } else {
                     Err("字幕已保留或資料過期".into())
@@ -197,7 +288,16 @@ impl Studio {
                 self.revision += 1;
                 self.restore_review();
                 self.preview_cache.invalidate();
+                let resume_review = finish_manual_translation(
+                    &mut self.flow,
+                    &mut self.job_error,
+                    manual_review,
+                    &self.project.cues,
+                );
                 self.inline_editor = None;
+                if kind == "edit" && self.final_review.is_some() {
+                    self.open_final_review(cx);
+                }
                 self.status = if kind == "batch" {
                     "已套用批次修改"
                 } else if kind == "edit" {
@@ -212,6 +312,12 @@ impl Studio {
                 }
                 if kind == "confirm_names" {
                     self.start(false, cx);
+                }
+                if resume_review {
+                    self.start_full_review(false, cx);
+                    if !self.starting && self.cancel.is_none() {
+                        self.flow.review_restart_needed = true;
+                    }
                 }
                 #[cfg(test)]
                 if smoke_endpoint().is_some() {
@@ -268,6 +374,7 @@ impl Studio {
         let editor = self.inline_editor.as_ref().unwrap();
         let title = match editor.kind {
             "edit" => "編輯這句譯文",
+            "final_reason" => "填寫這項例外的理由",
             "batch" => "批次取代",
             "settings" => "模型設定",
             "advanced" => "進階設定",
@@ -280,6 +387,8 @@ impl Studio {
         let preview = editor.preview.as_ref();
         let label = if editor.kind == "glossary_details" {
             "完成".into()
+        } else if editor.kind == "edit" && self.manual_review_after_save() {
+            "儲存並接續審校".into()
         } else if editor.kind == "confirm_names" {
             "採用並繼續翻譯".into()
         } else if editor.kind == "confirm_glossary" {
@@ -328,6 +437,7 @@ impl Studio {
                             .gap_3()
                             .child(
                                 div()
+                                    .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
                                     .text_xl()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .child(title),
@@ -391,17 +501,19 @@ impl Studio {
                                 d.child("尋找文字")
                             })
                             .when(editor.kind == "edit", |d| d.child("譯文"))
-                            .when(editor.kind == "settings", |d| d.child("服務網址"))
+                            .when(editor.kind == "settings", |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址；例如本機服務可填 http://127.0.0.1:8080。請依服務文件填寫。", cx)))
                             .when(preview.is_none(), |d| {
                                 d.child(editor.first.clone()).when_some(
                                     editor.second.clone(),
                                     |d, input| {
-                                        d.child(if editor.kind == "batch" {
-                                            "取代為"
+                                        d.child(if editor.kind == "settings" {
+                                            self.settings_help("model_name", "模型名稱", "填服務列出的模型名稱，需和服務顯示的名稱一致；例如 qwen2.5:7b。需要 API 金鑰時，開始工作會另開隱藏輸入視窗。", cx).into_any_element()
+                                        } else if editor.kind == "batch" {
+                                            div().child("取代為").into_any_element()
                                         } else if editor.kind == "film_input" {
-                                            "劇情介紹（選填，最多 1500 字）"
+                                            div().child("劇情介紹（選填，最多 1500 字）").into_any_element()
                                         } else {
-                                            "模型名稱"
+                                            div().child("模型名稱").into_any_element()
                                         })
                                         .child(input)
                                     },
@@ -486,6 +598,48 @@ impl Studio {
 mod tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn manual_completion_resumes_only_failed_smart_translation() {
+        let cues = vec![Cue {
+            translation: "完成".into(),
+            ..Default::default()
+        }];
+        let mut flow = crate::gui_flow::Flow::default();
+        flow.error = Some("初翻失敗".into());
+        flow.error_station = Some(2);
+        let mut failed = true;
+        assert!(!finish_manual_translation(
+            &mut flow,
+            &mut failed,
+            false,
+            &cues
+        ));
+        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
+        assert!(!finish_manual_translation(
+            &mut flow,
+            &mut failed,
+            true,
+            &[Cue::default()]
+        ));
+        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
+        flow.error_station = Some(3);
+        assert!(!finish_manual_translation(
+            &mut flow,
+            &mut failed,
+            true,
+            &cues
+        ));
+        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
+        flow.error_station = Some(2);
+        assert!(finish_manual_translation(
+            &mut flow,
+            &mut failed,
+            true,
+            &cues
+        ));
+        assert!(flow.error.is_none() && !failed && !flow.review_restart_needed);
+    }
 
     #[test]
     fn batch_skips_locked_and_rejects_stale_without_partial_changes() {

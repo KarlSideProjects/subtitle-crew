@@ -117,10 +117,9 @@ pub fn context_prompt(prompt: &str, cues: &[Cue], allowed: &[usize], terms: &[Te
                     .any(|cue| super::terms::contains(&cue.original, &term.source))
         })
         .collect();
-    format!(
-        "{prompt}\nRelated context: {}",
-        serde_json::json!({"cues": context, "terms": relevant_terms})
-    )
+    let mut context = serde_json::json!({"cues": context, "terms": relevant_terms});
+    context.sort_all_objects();
+    format!("{prompt}\nRelated context: {context}")
 }
 
 /// Preserve confirmed speaker labels on corresponding subtitle lines.
@@ -274,6 +273,7 @@ pub fn review(
             detected: proposals,
             verified: vec![],
             unresolved: vec![],
+            audit: vec![],
         });
     }
     let unresolved = proposals.iter().map(|s| s.cue_id).collect();
@@ -281,6 +281,7 @@ pub fn review(
         detected: proposals.clone(),
         verified: vec![],
         unresolved,
+        audit: vec![],
     };
     for item in &proposals {
         let Some(cue) = cues.iter().find(|cue| cue.id == item.cue_id) else {

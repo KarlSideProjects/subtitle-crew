@@ -1,12 +1,32 @@
+#[path = "gui_inspect.rs"]
+mod inspect;
+#[path = "gui_methods.rs"]
+mod methods;
+
 use super::*;
-use crate::gui_journey::Journey;
 use gpui::{Animation, AnimationExt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryKind {
+    Other,
+    Model,
+    Rule,
+}
+
+pub(super) struct HistoryEntry {
+    pub(super) message: String,
+    pub(super) kind: HistoryKind,
+    pub(super) at: std::time::SystemTime,
+}
 
 #[derive(Default)]
 pub(super) struct Flow {
-    history: std::collections::VecDeque<String>,
+    inspect: inspect::Inspector,
+    history: std::collections::VecDeque<HistoryEntry>,
     expanded: bool,
     selected: Option<usize>,
+    route_selected: Option<usize>,
+    method_tab: methods::Tab,
     pub(super) smart: subtitle_crew::smart::Progress,
     pub(super) translation_counts: Option<(usize, usize, usize, usize)>,
     pub(super) waiting_since: Option<std::time::Instant>,
@@ -27,10 +47,22 @@ pub(super) struct Flow {
     pub exported: Option<u64>,
     pub dialog: Option<(usize, &'static str)>,
     pub error: Option<String>,
+    pub(super) error_station: Option<usize>,
+    pub(super) last_station: Option<usize>,
 }
 
 impl Flow {
     pub fn smart_progress(&mut self, progress: &subtitle_crew::smart::Progress) {
+        if progress.total > 0 {
+            self.last_station = Some(3);
+            self.log_kind(
+                HistoryKind::Other,
+                format!(
+                    "智慧審校 · 已處理 {}/{} 句，提出 {} 項建議，失敗 {} 句",
+                    progress.completed, progress.total, progress.proposed, progress.failed
+                ),
+            );
+        }
         self.smart = progress.clone();
     }
 
@@ -45,18 +77,37 @@ impl Flow {
     }
 
     pub fn log(&mut self, msg: impl Into<String>) {
+        self.log_kind(HistoryKind::Other, msg);
+    }
+    pub(super) fn log_kind(&mut self, kind: HistoryKind, msg: impl Into<String>) {
         let msg = msg.into();
-        if self.history.front() != Some(&msg) {
-            self.history.push_front(msg);
+        if !self
+            .history
+            .front()
+            .is_some_and(|entry| entry.message == msg && entry.kind == kind)
+        {
+            self.history.push_front(HistoryEntry {
+                message: msg,
+                kind,
+                at: std::time::SystemTime::now(),
+            });
             self.history.truncate(80);
         }
     }
     pub fn review(&mut self, label: &'static str, done: usize, total: usize) {
-        if total == 0 {
-            self.log(label);
-        } else {
-            self.log(format!("{label} · 已處理 {done}/{total} 組"));
-        }
+        self.last_station = Some(3);
+        let kind = match label {
+            "審校" | "核對原意" => HistoryKind::Model,
+            _ => HistoryKind::Other,
+        };
+        self.log_kind(
+            kind,
+            if total == 0 {
+                label.to_string()
+            } else {
+                format!("{label} · 已處理 {done}/{total} 組")
+            },
+        );
         self.reviewing = true;
         self.review_label = label;
         self.done = done;
@@ -88,21 +139,403 @@ impl Flow {
         if review {
             self.review(label, self.previous + done, self.previous + total);
         } else {
-            self.log(if total == 0 {
-                label.to_string()
-            } else {
-                format!("{label} · 本批 {total} 句")
-            });
+            self.last_station = Some(2);
+            self.log_kind(
+                match label {
+                    "混合初翻"
+                    | "正在初譯"
+                    | "補譯未翻句"
+                    | "再次補譯未翻句"
+                    | "重試本批未翻句"
+                    | "補救初譯"
+                    | "校訂草稿"
+                    | "比較兩份譯文" => HistoryKind::Model,
+                    "檢查譯文" => HistoryKind::Rule,
+                    _ => HistoryKind::Other,
+                },
+                if total == 0 {
+                    label.to_string()
+                } else {
+                    format!("{label} · 本批 {total} 句")
+                },
+            );
             self.previous = self.done;
             self.reviewing = false;
             self.translating = Some(label);
             self.batch = total;
             self.progress = done;
-            if label.contains("重試") || label == "重新初譯" {
+            if label.contains("重試") || matches!(label, "補譯未翻句" | "再次補譯未翻句")
+            {
                 self.retries += 1;
             }
         }
     }
+}
+
+pub(super) struct FlowText {
+    pub translation: &'static str,
+    pub review: &'static str,
+    pub translation_detail: &'static str,
+    pub review_detail: &'static str,
+    pub smart: bool,
+    pub review_off: bool,
+}
+
+pub(super) fn flow_text(
+    settings: &subtitle_crew::model::AdvancedSettings,
+    mode: subtitle_crew::model::Mode,
+) -> FlowText {
+    use subtitle_crew::engine::FlowRoute;
+    let route = subtitle_crew::engine::flow_route(settings);
+    let (translation, translation_detail, review, review_detail) = match route {
+        FlowRoute::PerBatch => {
+            let (name, detail) = if subtitle_crew::engine::compares_draft(settings, mode) {
+                ("初譯與比對", "逐批校訂，候選比對通過才更新初稿")
+            } else {
+                ("初譯", "快速初譯，略過草稿比對")
+            };
+            (name, detail, "逐組審校", "每批翻完逐組審校，建議由你決定")
+        }
+        FlowRoute::Smart => (
+            "初譯",
+            "先完成初譯，略過草稿比對",
+            "智慧審校",
+            "初譯完成後智慧審校；存檔重開後設定及內容不變可接續未完成部分，受修改影響者須重驗",
+        ),
+        FlowRoute::Story => ("翻譯", "依舊品質流程翻譯", "故事審校", "依故事分析結果審校"),
+        FlowRoute::Legacy => ("翻譯", "依原有設定翻譯", "審校", "依原有設定審校"),
+    };
+    let (translation, translation_detail) = if settings.hybrid_draft {
+        (
+            "混合初翻",
+            "原版 llm-subtrans 初翻；失敗時停止，之後由小隊審校",
+        )
+    } else {
+        (translation, translation_detail)
+    };
+    let strategy = subtitle_crew::engine::review_strategy(mode);
+    let (review, review_detail) = match (route, strategy) {
+        (FlowRoute::Smart | FlowRoute::Story, _) => (review, review_detail),
+        (_, subtitle_crew::qa::ai::Strategy::Off) => ("略過審校", "目前未啟用逐組審校"),
+        (_, subtitle_crew::qa::ai::Strategy::Manual) => {
+            ("自選句審校", "由你選句送審，建議由人決定")
+        }
+        (_, subtitle_crew::qa::ai::Strategy::Risk) => {
+            ("風險審校", "挑選有風險的組別，建議由你決定")
+        }
+        (_, subtitle_crew::qa::ai::Strategy::Smart) => {
+            ("抽樣審校", "挑選有風險的組別並抽樣，建議由你決定")
+        }
+        (_, subtitle_crew::qa::ai::Strategy::Full) => (review, review_detail),
+    };
+    FlowText {
+        translation,
+        review,
+        translation_detail,
+        review_detail,
+        smart: route == FlowRoute::Smart,
+        review_off: !matches!(route, FlowRoute::Smart | FlowRoute::Story)
+            && strategy == subtitle_crew::qa::ai::Strategy::Off,
+    }
+}
+
+fn flow_status(
+    flow: &Flow,
+    running: bool,
+    saved: bool,
+    review_done: bool,
+    review_incomplete: bool,
+) -> &'static str {
+    if running {
+        "● 進行中"
+    } else if flow.stopped {
+        "● 已取消，進度已保留"
+    } else if flow.error.is_some() {
+        "● 錯誤"
+    } else if review_incomplete {
+        "● 審校未完成"
+    } else if saved {
+        "● 已存檔"
+    } else if review_done {
+        "● 審校完成"
+    } else {
+        "● 尚未開始"
+    }
+}
+
+fn workbench_review_value(active_review: bool, incomplete: bool, progress: String) -> String {
+    if active_review {
+        progress
+    } else if incomplete {
+        "未完成".into()
+    } else {
+        progress
+    }
+}
+
+pub(super) fn final_step_text(
+    new_case: bool,
+    saved: bool,
+) -> (&'static str, &'static str, &'static str) {
+    if new_case && !saved {
+        (
+            "終審與匯出",
+            "評讀、看片與匯出",
+            "進入集中終審，技術檢查、獨立評讀與看片",
+        )
+    } else {
+        ("儲存", "另存新檔", "儲存字幕")
+    }
+}
+
+fn branch_status(seen: bool, done: usize, count: usize) -> String {
+    if count > 0 {
+        format!("{done}/{count}")
+    } else if seen {
+        "未派工".into()
+    } else {
+        "等待".into()
+    }
+}
+
+const ROUTE_DETAILS: [[&str; 4]; 7] = [
+    [
+        "一份 SRT 字幕，或影片裡可以直接讀取的文字字幕。",
+        "開影片時，先找英文字幕。你可以改選其他語言。程式會記下每句的編號、原文和出現時間。",
+        "在左邊看字幕語言和前幾句。若只有圖片字幕，這裡無法直接讀出文字。",
+        "確認選對字幕後，按「開始全片翻譯」。譯文會沿用原本的時間，原檔保留。",
+    ],
+    [
+        "整份原文、你提供的詞表，以及你選擇使用的影片介紹。",
+        "小隊分段找人名、地名和常出現的稱呼，把同一個名字的不同譯法放在一起。",
+        "對照名字出現的原句。已有指定譯名就優先使用，還拿不準的會標出來。",
+        "新案會接著翻譯，等終審再一起決定有疑問的譯名。舊進度若停在這裡，請先核對名詞。",
+    ],
+    [
+        "還沒翻的原文、前後文、指定譯名和你的翻譯要求。",
+        "把相鄰的字幕分成小批，交給模型翻成繁中。每句都依原編號放回去，不移動出現時間。",
+        "程式核對編號、語言和指定用詞。回覆有缺漏時會重試，必要時拆成更小批。",
+        "已完成的句子會保留。逐批審校時，小隊會在初譯和審校之間來回，直到最後一批。",
+    ],
+    [
+        "原句、目前譯文、前後幾句和詞表。",
+        "檢查有沒有漏掉否定、數字或說話的語氣。例如「可能」被翻成「一定」，意思就變了。",
+        "先按風險分組，預檢命中會提高低風險；中高風險再修正或仔細核對。比較兩個版本時會交換順序再看一次。",
+        "到「逐句對照」看建議和理由。建議仍要由你決定。審校中斷可接著審，不必重翻整片。",
+    ],
+    [
+        "開檔時保存的原文和時間，還有準備匯出的繁中副本。",
+        "進入集中終審時，程式逐句比對編號、時間和格式，再檢查有沒有漏譯、用詞不一致或來不及讀的地方。",
+        "每行最多 16 字、每句最多兩行、每秒最多 9 字。超過會標記提醒，不會自動縮寫、重翻或移動時間。",
+        "在終審看問題清單。改過字幕要再檢查，原本時間太短也會另外標出。",
+    ],
+    [
+        "待定譯名、修改建議、技術檢查結果，以及這一版字幕和影片。",
+        "先決定要保留或修改哪些句子，再讓本機模型逐句評讀，或匯入這一版的評讀結果。",
+        "低風險疑點和抽樣一起盲審，先看英中與前後文再看評語。看片頭、密集對話、轉折和片尾；字卡補譯預設關閉。",
+        "審校完成後仍要核對評讀與規則警示，重播一致也不代表譯文正確。還沒看完可以先另存草稿。",
+    ],
+    [
+        "目前這一版繁中字幕，以及新案的終審決定。",
+        "把譯文依原來的順序和時間寫成新的 SRT。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
+        "新案會核對評讀、看片和終審決定是否仍適用。改過內容就得重新檢查，舊進度沿用原本的另存方式。",
+        "檔案寫成功才會顯示已存檔。想接著編輯請另存進度，草稿不代表已正式匯出。",
+    ],
+];
+
+fn names_station_skipped(
+    loaded: bool,
+    names_enabled: bool,
+    step: usize,
+    scanned: usize,
+    complete: bool,
+) -> bool {
+    loaded && (!names_enabled || step > 2) && scanned == 0 && !complete
+}
+
+fn route_live_station(step: usize, new_case: bool, saved: bool, reviewing: bool) -> usize {
+    if reviewing {
+        return 3;
+    }
+    match step {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        4 | 5 => 3,
+        _ if new_case && !saved => 5,
+        _ => 6,
+    }
+}
+
+#[test]
+fn name_skip_matches_station_status() {
+    assert!(names_station_skipped(true, false, 1, 0, false));
+    assert!(names_station_skipped(true, true, 3, 0, false));
+    assert!(!names_station_skipped(false, false, 3, 0, false));
+    assert!(!names_station_skipped(true, true, 2, 0, false));
+    assert!(!names_station_skipped(true, false, 3, 1, false));
+    assert!(!names_station_skipped(true, false, 3, 0, true));
+}
+
+#[test]
+fn route_station_follows_actual_journey_without_inventing_final_review() {
+    assert_eq!(
+        (0..=6)
+            .map(|step| route_live_station(step, false, false, false))
+            .collect::<Vec<_>>(),
+        [0, 0, 1, 2, 3, 3, 6]
+    );
+    assert_eq!(route_live_station(6, true, false, false), 5);
+    assert_eq!(route_live_station(6, true, true, false), 6);
+    assert_eq!(route_live_station(3, true, false, true), 3);
+}
+
+fn review_station_complete(
+    pending: usize,
+    review_off: bool,
+    active: bool,
+    stopped: bool,
+    failed: bool,
+    counted_complete: bool,
+) -> bool {
+    pending == 0 && !review_off && !active && !stopped && !failed && counted_complete
+}
+
+#[test]
+fn review_completion_requires_all_translation_and_enabled_review() {
+    assert!(review_station_complete(0, false, false, false, false, true));
+    assert!(!review_station_complete(
+        1, false, false, false, false, true
+    ));
+    assert!(!review_station_complete(0, true, false, false, false, true));
+    assert!(!review_station_complete(0, true, true, false, false, true));
+    assert!(!review_station_complete(0, false, false, false, true, true));
+}
+
+fn review_station_status(
+    reviewing: bool,
+    active: bool,
+    seen: bool,
+    finished: bool,
+    failed: bool,
+    stopped: bool,
+    complete: bool,
+) -> &'static str {
+    if reviewing {
+        "進行中"
+    } else if stopped {
+        "已停止"
+    } else if failed && !active {
+        "失敗"
+    } else if complete {
+        "完成"
+    } else if !seen && finished {
+        "未派工"
+    } else {
+        "待處理"
+    }
+}
+
+fn current_station_failed(
+    active: bool,
+    station: usize,
+    live: usize,
+    error_station: Option<usize>,
+    error: bool,
+) -> bool {
+    !active && error && station == error_station.unwrap_or(live)
+}
+
+#[test]
+fn review_station_failure_and_completion_are_distinct() {
+    assert_eq!(
+        review_station_status(true, true, true, true, true, false, false),
+        "進行中"
+    );
+    assert_eq!(
+        review_station_status(false, false, true, true, true, false, true),
+        "失敗"
+    );
+    assert_eq!(
+        review_station_status(false, false, true, true, true, true, true),
+        "已停止"
+    );
+    assert_eq!(
+        review_station_status(false, false, true, true, false, false, true),
+        "完成"
+    );
+    assert_eq!(
+        review_station_status(false, false, false, true, false, false, false),
+        "未派工"
+    );
+    assert_eq!(
+        review_station_status(false, false, false, false, false, false, false),
+        "待處理"
+    );
+    assert_eq!(
+        review_station_status(false, true, true, false, true, false, false),
+        "待處理"
+    );
+    assert!(!current_station_failed(true, 2, 2, Some(2), true));
+    assert!(current_station_failed(false, 2, 2, Some(2), true));
+    assert!(!current_station_failed(false, 2, 2, Some(3), true));
+    assert!(current_station_failed(false, 3, 2, Some(3), true));
+    assert!(!current_station_failed(false, 3, 3, Some(3), false));
+}
+
+fn saved_review_status(
+    active: bool,
+    incomplete: bool,
+    stopped: bool,
+    error: bool,
+    seen_event: bool,
+    units: &[qa::session::UnitResult],
+) -> Option<&'static str> {
+    if active || incomplete || stopped || error || seen_event || units.is_empty() {
+        None
+    } else if units.iter().any(|unit| !unit.pending.is_empty()) {
+        Some("有待確認")
+    } else {
+        Some("有審校紀錄")
+    }
+}
+
+#[test]
+fn saved_review_status_distinguishes_pending_and_live_work() {
+    let mut unit = qa::session::UnitResult {
+        ids: vec![1],
+        prompt: String::new(),
+        model: String::new(),
+        succeeded: true,
+        audit: vec![],
+        pending: vec![],
+        suggestions: vec![],
+    };
+    assert_eq!(
+        saved_review_status(false, false, false, false, false, &[unit.clone()]),
+        Some("有審校紀錄")
+    );
+    unit.pending.push(1);
+    assert_eq!(
+        saved_review_status(false, false, false, false, false, &[unit.clone()]),
+        Some("有待確認")
+    );
+    assert_eq!(
+        saved_review_status(true, false, false, false, false, &[unit.clone()]),
+        None
+    );
+    assert_eq!(
+        saved_review_status(false, true, false, false, false, &[unit.clone()]),
+        None
+    );
+    assert_eq!(
+        saved_review_status(false, false, false, false, true, &[unit]),
+        None
+    );
+    assert_eq!(
+        saved_review_status(false, false, false, false, false, &[]),
+        None
+    );
 }
 
 fn flow_motion(busy: bool, stopping: bool, stopped: bool) -> bool {
@@ -117,52 +550,117 @@ impl Studio {
         issues: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use inspect::Tab;
         let f = &self.flow;
+        let route = flow_text(&self.project.settings.advanced, self.mode);
+        let saved = f.exported == Some(self.revision) && self.output_path.is_some();
+        let new_case = self.project.original_baseline.is_some();
         let active = (self.starting || self.cancel.is_some())
             && !f.stopped
             && !self
                 .cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed));
-        let saved = f.exported == Some(self.revision) && self.output_path.is_some();
-        let scan_seen = self.project.glossary.scanned > 0 || self.project.glossary.complete;
+        let live = route_live_station(step, new_case, saved, active && f.reviewing);
+        let loaded = !self.project.cues.is_empty();
+        let names_enabled = self.project.settings.advanced.review_v9
+            || self.project.settings.advanced.v11.quality > 0;
+        let names_skipped = names_station_skipped(
+            loaded,
+            names_enabled,
+            step,
+            self.project.glossary.scanned,
+            self.project.glossary.complete,
+        );
         let review_seen =
             f.total > 0 || f.smart.total > 0 || !self.project.review_session.units.is_empty();
-        let review_done = if self.project.settings.advanced.review_v11 {
-            f.smart.total > 0 && f.smart.completed == f.smart.total && f.smart.failed == 0
-        } else {
-            f.total > 0 && f.done >= f.total && f.failed == 0
-        };
-        let labels = ["選檔", "準備", "整理名詞", "翻譯", "審查", "校對", "儲存"];
-        let hints = [
-            "載入字幕",
-            "核對原文",
-            "建立專名字庫",
-            "翻譯字幕",
-            "找問題",
-            "確認譯文",
-            "另存新檔",
+        let review_failed =
+            self.review_incomplete() || (f.error_station == Some(3) && f.error.is_some());
+        let saved_review = saved_review_status(
+            active,
+            review_failed,
+            f.stopped,
+            f.error.is_some(),
+            f.total > 0 || f.smart.total > 0,
+            &self.project.review_session.units,
+        );
+        let selected = f.route_selected.unwrap_or(live).min(6);
+        let titles = [
+            "讀取字幕",
+            "整理名詞",
+            if self.project.settings.advanced.hybrid_draft {
+                "混合初翻"
+            } else {
+                "分批初譯"
+            },
+            "審校複核",
+            "技術全檢",
+            "集中終審",
+            "匯出副本",
         ];
-        let detail = match self.journey {
-            Journey::Home => "選擇影片或字幕檔開始".to_string(),
-            Journey::Ready => "確認字幕後開始翻譯".to_string(),
-            Journey::Working if f.error.is_some() => f.error.clone().unwrap_or_default(),
-            Journey::Working if f.stopped => "已停止，完成的進度已保留".to_string(),
-            Journey::Working if pending > 0 && !active => format!("還有 {pending} 句尚未翻譯"),
-            Journey::Working => self.status.clone(),
-            Journey::Review => format!("還有 {issues} 句待確認"),
-            Journey::Done if saved => "字幕已存檔".to_string(),
-            Journey::Done => "儲存字幕".to_string(),
-            Journey::Workbench => String::new(),
+        let mut d = ROUTE_DETAILS[selected];
+        if selected == 2 && self.project.settings.advanced.hybrid_draft {
+            d = [
+                "原文與設定交給原版程式。",
+                "由已安裝或 SUBTRANS_CMD 指定的 llm-subtrans 初翻，使用本機 127.0.0.1:8080 與溫度 0.2。",
+                "程式核對結果，失敗時停止，不會自動切回。",
+                "初翻完成後再由小隊審校。",
+            ];
+        } else if selected == 2 && route.smart {
+            d[2] = "這輪已有成功譯句時，內容或格式不合的缺句會自動補譯，最多兩次。第二次會告訴模型退回原因。每次都要通過編號、語言和指定用詞檢查。";
+            d[3] = "已完成的句子會保留；仍有未翻句就先停在初譯，繼續時只補缺，翻完才開始智慧審校。";
+        } else if selected == 3 && route.smart {
+            d[3] = "字幕、模型與設定不變時，存檔重開也能保留成功結果並續審未完成部分；變動的內容需要重驗。建議由你決定。";
+        } else if selected == 3 && route.review_off {
+            d = [
+                "目前的翻譯設定。",
+                "目前未啟用自動審校。",
+                "這一站不會自動選句或比較譯文。",
+                "你仍可自行查看譯文；需要審校時可變更設定或手動送審。",
+            ];
+        } else if selected == 3 && !route.smart {
+            d[2] = "按設定選出要審的句子，對照上下文比較原譯和建議。新譯若改掉指定人名或破壞格式，程式會攔下。";
+        }
+        if loaded && !new_case && (selected == 4 || selected == 5) {
+            d = [
+                "這是舊工作，沒有新工作的原始基準。",
+                "此路線略過新工作的集中終審和技術全檢。",
+                "仍可在校對畫面檢查譯文。",
+                "確認後可另存字幕副本。",
+            ];
+        }
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let status = if stopping {
+            "正在取消，進度會保留"
+        } else if active {
+            "正在處理"
+        } else if f.stopped {
+            "已取消，進度已保留"
+        } else if f.error.is_some() {
+            "發生錯誤，請查看左側訊息"
+        } else if review_failed {
+            "審校未完成，請查看並重試"
+        } else if saved {
+            if new_case {
+                "已正式匯出"
+            } else {
+                "已存檔"
+            }
+        } else if new_case && step == 6 {
+            "待終審"
+        } else {
+            "等待下一步"
         };
-        div()
+        let mut panel = div()
             .id("crew_sidebar")
             .border_1()
             .border_color(rgb(0xead9c8))
             .w_full()
             .h_full()
             .min_h_0()
-            .overflow_y_scroll()
             .rounded_2xl()
             .bg(rgb(0xfffdf9))
             .p_4()
@@ -176,10 +674,51 @@ impl Studio {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("即時流程"),
+                        div().flex().children(
+                            [
+                                (Tab::Route, "全程路線"),
+                                (Tab::Cues, "逐句對照"),
+                                (Tab::Batches, "批次紀錄"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (tab, label))| {
+                                div()
+                                    .id(("inspect_tab", i))
+                                    .px(px(10.))
+                                    .border_b_1()
+                                    .border_color(rgb(if f.inspect.tab == tab {
+                                        0xad452a
+                                    } else {
+                                        0xfffdf9
+                                    }))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(if f.inspect.tab == tab {
+                                        0xad452a
+                                    } else {
+                                        0x806d62
+                                    }))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.flow.inspect.tab = tab;
+                                        this.show_flow_details = true;
+                                        #[cfg(test)]
+                                        if smoke_endpoint().is_some() {
+                                            eprintln!(
+                                                "SMOKE_INSPECT {}",
+                                                match tab {
+                                                    Tab::Route => "Route",
+                                                    Tab::Cues => "Cues",
+                                                    Tab::Batches => "Batches",
+                                                }
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                        ),
                     )
                     .child(
                         div()
@@ -209,210 +748,348 @@ impl Studio {
                             })),
                     ),
             )
-            .children(labels.into_iter().enumerate().map(|(i, label)| {
-                let skipped = i < step && ((i == 2 && !scan_seen) || (i == 4 && !review_seen));
-                let complete =
-                    (i < step && !skipped && !(i == 3 && pending > 0) && !(i == 4 && !review_done))
-                        || (i == 6 && saved);
-                let current = i == step;
-                let failed = current
-                    && self.journey == Journey::Working
-                    && (f.error.is_some() || f.failed > 0 || f.smart.failed > 0);
-                let value = if current && failed {
-                    "失敗".to_string()
-                } else if current && self.journey == Journey::Working && f.stopped {
-                    "已停止".to_string()
-                } else if current && i == 0 && f.dialog.is_some() {
-                    "選檔中".to_string()
-                } else if current && active {
-                    "進行中".to_string()
-                } else if current
-                    && (i == 1 || i == 5 || (i == 2 && !self.project.glossary.pending.is_empty()))
-                {
-                    "待確認".to_string()
-                } else if current && i == 4 {
-                    "待處理".to_string()
-                } else if current && i == 0 {
-                    "待選檔".to_string()
-                } else if current && i == 6 && !saved {
-                    "待儲存".to_string()
-                } else if skipped {
-                    "略過".to_string()
-                } else if i == 0 && complete {
-                    "已讀取".to_string()
-                } else if i == 1 && complete {
-                    format!("{} 句", self.project.cues.len())
-                } else if i == 2 && complete {
-                    "已建立".to_string()
-                } else if i == 3 && (complete || current) {
-                    format!(
-                        "{} / {}",
-                        self.project.cues.len().saturating_sub(pending),
-                        self.project.cues.len()
-                    )
-                } else if i == 6 && saved {
-                    "已存檔".to_string()
-                } else if complete {
-                    "完成".to_string()
+            .child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
+                "已翻 {}　未翻 {}　待確認 {} 句　・{}{}",
+                self.project.cues.len().saturating_sub(pending),
+                pending,
+                issues,
+                status,
+                if new_case {
+                    "　・終審另計，進入後檢查"
                 } else {
-                    "等待".to_string()
+                    ""
+                }
+            )));
+        if f.inspect.tab != Tab::Route {
+            return if self.show_flow_details {
+                panel.child(self.inspector_body(cx))
+            } else {
+                panel
+            };
+        }
+        let sidebar = div()
+            .w(px(150.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(titles.into_iter().enumerate().map(|(i, title)| {
+                let complete = match i {
+                    0 => loaded,
+                    1 => self.project.glossary.complete,
+                    2 => !self.project.cues.is_empty() && pending == 0,
+                    3 => review_station_complete(
+                        pending,
+                        route.review_off,
+                        active,
+                        f.stopped,
+                        f.error.is_some()
+                            || f.failed > 0
+                            || f.smart.failed > 0
+                            || f.review_restart_needed,
+                        if route.smart {
+                            f.smart.total > 0 && f.smart.completed == f.smart.total
+                        } else {
+                            f.total > 0 && f.done >= f.total
+                        },
+                    ),
+                    4 | 5 => new_case && saved,
+                    6 => saved,
+                    _ => false,
+                };
+                let skipped = loaded
+                    && (((i == 4 || i == 5) && !new_case)
+                        || (i == 1 && names_skipped)
+                        || (i == 3 && route.review_off && !(active && f.reviewing)));
+                let review_status = review_station_status(
+                    active && f.reviewing,
+                    active,
+                    review_seen,
+                    !active && pending == 0 && step >= 5,
+                    review_failed,
+                    review_seen && f.stopped,
+                    complete,
+                );
+                let review_override = if i == 3 && !skipped {
+                    saved_review.or(match review_status {
+                        "進行中" | "失敗" | "已停止" => Some(review_status),
+                        "未派工" if !skipped => Some(review_status),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let value = if let Some(status) = review_override {
+                    status
+                } else if skipped {
+                    "略過"
+                } else if i == live && f.stopped {
+                    "已停止"
+                } else if current_station_failed(
+                    active,
+                    i,
+                    live,
+                    f.error_station,
+                    f.error.is_some(),
+                ) {
+                    "失敗"
+                } else if complete {
+                    "完成"
+                } else if new_case && step == 6 && !saved && i == 4 {
+                    "進入終審時檢查"
+                } else if new_case && step == 6 && !saved && i == 5 {
+                    "待終審"
+                } else if i == live {
+                    "目前"
+                } else {
+                    "待處理"
                 };
                 div()
+                    .id(("route_station", i))
                     .relative()
-                    .flex()
-                    .gap_3()
-                    .items_start()
-                    .flex_shrink_0()
                     .when(i < 6, |row| {
                         row.child(
                             div()
                                 .absolute()
-                                .left(px(17.))
-                                .top(px(34.))
+                                .left(px(19.))
+                                .top(px(30.))
                                 .bottom(px(-8.))
                                 .w(px(2.))
                                 .bg(rgb(0xead9c8)),
                         )
                     })
+                    .cursor_pointer()
+                    .rounded_xl()
+                    .px_2()
+                    .py_2()
+                    .bg(rgb(if i == selected { 0xffeee3 } else { 0xfffdf9 }))
                     .child(
                         div()
-                            .relative()
-                            .size(px(36.))
-                            .flex_shrink_0()
-                            .rounded_full()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .bg(rgb(if current {
-                                0xad452a
-                            } else if complete {
-                                0xd5efe5
-                            } else {
-                                0xf0e1cf
-                            }))
-                            .text_color(rgb(if current {
-                                0xffffff
-                            } else if complete {
-                                0x13826f
-                            } else {
-                                0x806d62
-                            }))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(if failed {
-                                "!".to_string()
-                            } else if complete {
-                                "✓".to_string()
-                            } else if skipped {
-                                "–".to_string()
-                            } else {
-                                (i + 1).to_string()
-                            }),
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(24.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(if i == live {
+                                        0xad452a
+                                    } else if complete {
+                                        0xd5efe5
+                                    } else {
+                                        0xf0e1cf
+                                    }))
+                                    .text_color(rgb(if i == live { 0xffffff } else { 0x59443a }))
+                                    .text_xs()
+                                    .child(if complete {
+                                        "✓".to_string()
+                                    } else {
+                                        (i + 1).to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(current && self.show_flow_details, |card| {
-                                card.rounded_xl()
-                                    .border_1()
-                                    .border_color(rgb(0xf2c5a0))
-                                    .bg(rgb(0xfff3e6))
-                                    .p_3()
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .min_h(px(36.))
-                                    .child(div().font_weight(gpui::FontWeight::BOLD).child(label))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(rgb(0x806d62))
-                                            .child(hints[i]),
-                                    )
-                                    .child(div().text_sm().text_color(rgb(0x806d62)).child(value)),
-                            )
-                            .when(current && self.show_flow_details, |card| {
-                                card.child(
+                            .pl(px(32.))
+                            .text_xs()
+                            .text_color(rgb(0x806d62))
+                            .child(value),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.flow.route_selected = Some(i);
+                        this.show_flow_details = true;
+                        #[cfg(test)]
+                        if smoke_endpoint().is_some() {
+                            eprintln!("SMOKE_STATION {}", i + 1);
+                        }
+                        cx.notify();
+                    }))
+            }));
+        let description =
+            div()
+                .id("route_description")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .rounded_xl()
+                .bg(rgb(0xfff8ef))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(titles[selected]),
+                        )
+                        .child(
+                            div()
+                                .id("route_live")
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(0xad452a))
+                                .child("回到目前站")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flow.route_selected = None;
+                                    this.flow.method_tab = methods::Tab::Overview;
+                                    #[cfg(test)]
+                                    if smoke_endpoint().is_some() {
+                                        eprintln!("SMOKE_STATION live");
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(rgb(0x806d62)).child(format!(
+                    "實際：{}　／　查看：{}", titles[live], titles[selected]
+                )))
+                .child(div().flex().gap_2().children(
+                    [(methods::Tab::Overview, "工站說明", "overview"),
+                     (methods::Tab::Prompt, "提示詞", "prompt"),
+                     (methods::Tab::Rules, "固定檢查", "rules")]
+                        .into_iter().map(|(tab, label, event)| {
+                            div().id(event).cursor_pointer().px_2().py_1()
+                                .rounded_md().text_sm()
+                                .bg(rgb(if f.method_tab == tab { 0xad452a } else { 0xf3e4d4 }))
+                                .text_color(rgb(if f.method_tab == tab { 0xffffff } else { 0x59443a }))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flow.method_tab = tab;
+                                    #[cfg(test)]
+                                    if smoke_endpoint().is_some() { eprintln!("SMOKE_METHOD {event}"); }
+                                    cx.notify();
+                                }))
+                        })
+                ))
+                .child(div().id("method_content").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2()
+                .when(f.method_tab == methods::Tab::Overview, |v| v
+                .when(selected == 2, |v| {
+                    v.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child(route.translation_detail),
+                    )
+                })
+                .when(selected == 3, |v| {
+                    v.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child(route.review_detail),
+                    )
+                })
+                .when(
+                    selected == 2 && f.translating.is_some() && f.batch > 0,
+                    |v| {
+                        v.child(div().text_sm().text_color(rgb(0xad452a)).child(format!(
+                            "{} · 本批 {} 句",
+                            f.translating.unwrap_or_default(),
+                            f.batch
+                        )))
+                    },
+                )
+                .when(selected == 3 && f.total > 0, |v| {
+                    v.child(div().text_sm().text_color(rgb(0xad452a)).child(format!(
+                        "{} · 已處理 {}/{} 組",
+                        f.review_label, f.done, f.total
+                    )))
+                })
+                .when(selected == 3 && route.smart && f.smart.total > 0, |v| {
+                    v.children(
+                        [
+                            ("保留原譯", f.smart.low_done, f.smart.low),
+                            ("一起修正", f.smart.medium_done, f.smart.medium),
+                            ("仔細核對", f.smart.high_done, f.smart.high),
+                        ]
+                        .into_iter()
+                        .map(|(name, done, total)| {
+                            div().text_sm().child(format!(
+                                "{}：{}",
+                                name,
+                                branch_status(true, done, total)
+                            ))
+                        }),
+                    )
+                })
+                .children(
+                    ["資料", "作法", "怎麼檢查", "結果與下一步"]
+                        .into_iter()
+                        .zip(d)
+                        .map(|(title, body)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(0x806d62))
-                                        .child(detail.clone()),
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child(title),
                                 )
-                                .when(
-                                    self.journey == Journey::Working,
-                                    |card| {
-                                        card.when(f.smart.total > 0, |card| {
-                                            card.children(
-                                                [
-                                                    ("保留原譯", f.smart.low_done, f.smart.low),
-                                                    (
-                                                        "一起修正",
-                                                        f.smart.medium_done,
-                                                        f.smart.medium,
-                                                    ),
-                                                    ("仔細核對", f.smart.high_done, f.smart.high),
-                                                ]
-                                                .into_iter()
-                                                .map(|(label, done, total)| {
-                                                    div()
-                                                        .flex()
-                                                        .justify_between()
-                                                        .text_sm()
-                                                        .text_color(rgb(0xad452a))
-                                                        .child(label)
-                                                        .child(format!("{done} / {total}"))
-                                                }),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .mt_2()
-                                                .flex()
-                                                .justify_between()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb(0xad452a))
-                                                .child("交接紀錄")
-                                                .child(
-                                                    div()
-                                                        .id("crew_history_toggle")
-                                                        .cursor_pointer()
-                                                        .child(if f.expanded {
-                                                            "收起 ▴"
-                                                        } else {
-                                                            "查看全部 ›"
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.flow.expanded =
-                                                                !this.flow.expanded;
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                        .when(f.history.is_empty(), |card| {
-                                            card.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(0x806d62))
-                                                    .child("工作開始後會顯示紀錄"),
-                                            )
-                                        })
-                                        .children(
-                                            f.history
-                                                .iter()
-                                                .take(if f.expanded { 80 } else { 3 })
-                                                .map(|item| div().text_sm().child(item.clone())),
-                                        )
-                                    },
-                                )
-                            }),
-                    )
-            }))
+                                .child(div().text_sm().child(body))
+                        }),
+                ))
+                .when(f.method_tab == methods::Tab::Prompt, |v| {
+                    let skipped = loaded && !new_case && (selected == 4 || selected == 5);
+                    let templates = if skipped || (selected == 1 && names_skipped) || (selected == 3 && route.review_off) {
+                        Vec::new()
+                    } else {
+                        subtitle_crew::prompt_guide::templates(selected, &self.project.settings.advanced, self.mode)
+                    };
+                    let no_model = skipped || (selected == 1 && names_skipped) || (selected == 3 && route.review_off) || templates.is_empty();
+                    let hybrid_excerpt = (selected == 2 && self.project.settings.advanced.hybrid_draft)
+                        .then(subtitle_crew::hybrid::instruction_excerpt).flatten();
+                    #[cfg(test)]
+                    if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() && selected == 2 {
+                        eprintln!("SMOKE_HYBRID_PROMPT {} builtin={}", hybrid_excerpt.as_deref().unwrap_or("missing").replace('\n', " "), !templates.is_empty());
+                    }
+                    v.child(div().text_sm().child(methods::prompt_intro(selected, skipped, names_skipped, route.review_off, route.smart, self.project.settings.advanced.hybrid_draft)))
+                        .when(selected == 2 && self.project.settings.advanced.hybrid_draft, |v| {
+                            v.child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("目前原版程式的指示檔節錄（非完整提示詞）"))
+                                .child(div().text_sm().child(hybrid_excerpt.unwrap_or_else(|| "找不到可核對的原版指示檔，無法顯示節錄。".into())))
+                        })
+                        .when(!no_model, |v| v.child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("引擎指令節錄"))
+                            .child(div().text_xs().child("【】代表代入資料，未帶入本片內容，非本批送出紀錄；模型回答可能不同。")))
+                        .when(selected == 5 && !skipped, |v| v.child(div().text_sm().child("評讀若選擇匯入，不會發送評讀請求；字卡補譯預設關閉。"))
+                            .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("字卡補譯（預設關閉）"))
+                            .child(div().text_sm().child(methods::SCREEN_CARD_PROMPT)))
+                        .children(templates.into_iter().map(|(title, body)| div().flex().flex_col().gap_1()
+                            .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child(title))
+                            .child(div().text_sm().child(body))))
+                })
+                .when(f.method_tab == methods::Tab::Rules, |v| {
+                    v.child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("確定性檢查（deterministic）"))
+                        .child(div().text_sm().child("相同輸入、設定和程式版本會得到相同檢查結果；模型輸出並非固定。規則只標出可辨識問題，仍需人工判斷。"))
+                        .child(div().text_sm().child(methods::rules(selected, loaded && !new_case, names_skipped, route.review_off, route.smart, self.project.settings.advanced.hybrid_draft)))
+                        .when(selected == 4 && !(loaded && !new_case), |v| v.child(div().text_sm().child(subtitle_crew::final_review::reading_rules_text())))
+                })
+                );
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .gap_3()
+                .child(sidebar)
+                .when(self.show_flow_details, |row| row.child(description)),
+        );
+        panel
     }
 
     pub(super) fn flow_strip(
@@ -423,38 +1100,35 @@ impl Studio {
     ) -> impl IntoElement {
         let f = &self.flow;
         let p = &self.project;
+        let route = flow_text(&p.settings.advanced, self.mode);
         let n = p.cues.len();
         let names = p.settings.advanced.review_v9 || p.settings.advanced.v11.quality > 0;
         let scan = p.glossary.scanned.max(f.scan).min(n);
         let needs_scan = names && !p.glossary.complete && pending > 0;
         let saved = f.exported == Some(self.revision);
+        let final_step = final_step_text(p.original_baseline.is_some(), saved);
         let active = self.cancel.is_some() || self.starting;
         let stopping = self
             .cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed));
         let reviewing = f.reviewing && active;
-        let smart_running = active && p.settings.advanced.review_v11 && f.smart.total > 0;
-        let waiting = p.glossary.pending.len().max(f.confirming);
-        let current = if reviewing || smart_running {
-            3
-        } else if active && f.translating.is_some() {
-            2
-        } else if needs_scan {
+        let smart_running = active && route.smart && f.smart.total > 0 && f.last_station == Some(3);
+        let review_incomplete = self.review_incomplete();
+        let state = self.workflow_state(pending, issues);
+        let current = if let Some((station, _)) = f.dialog {
+            station
+        } else if stopping || f.stopped {
+            f.last_station.unwrap_or(0)
+        } else if !active && needs_scan && state == crate::gui_studio::WorkflowState::Ready {
             1
-        } else if pending > 0 {
-            2
-        } else if waiting > 0 {
-            1
-        } else if issues > 0 {
-            4
         } else {
-            5
+            state.station(pending)
         };
-        let (_step, mut hint) = if let Some((i, label)) = f.dialog {
+        let (step, mut hint) = if let Some((i, label)) = f.dialog {
             (i, label.to_owned())
         } else if stopping {
-            (current, "正在停止，已完成的部分會保留".into())
+            (current, "正在取消，已完成的部分會保留".into())
         } else if smart_running {
             (
                 3,
@@ -476,10 +1150,8 @@ impl Studio {
             )
         } else if self.starting {
             (current, "準備連線…".into())
-        } else if active && f.translating.is_none() && f.confirming > 0 {
-            (1, format!("請確認 {} 個名詞  →  開始翻譯", f.confirming))
         } else if active && f.translating.is_none() {
-            (1, "掃描全片  →  核對名詞".into())
+            (1, "掃描全片  →  繼續翻譯".into())
         } else if let Some(label) = f.translating.filter(|_| active) {
             let mut msg = label.to_string();
             if f.batch > 0 {
@@ -488,30 +1160,25 @@ impl Studio {
             if f.retries > 0 {
                 msg.push_str(&format!(" · 重試 {} 次", f.retries));
             }
-            if label != "檢查譯文" {
-                msg.push_str("  →  檢查譯文");
-            }
             (2, msg)
         } else if f.stopped {
             (
                 current,
                 if needs_scan {
-                    "已暫停 → 按「整理名詞再翻譯」繼續"
+                    "已取消，進度已保留 → 按「整理名詞再翻譯」繼續"
                 } else if pending > 0 {
-                    "已暫停 → 按「翻成繁中」繼續"
+                    "已取消，進度已保留 → 繼續補翻未完成的句子"
                 } else {
-                    "已停止，保留已完成的進度"
+                    "已取消，保留已完成的進度"
                 }
                 .into(),
             )
         } else if self.should_offer_film() {
             (2, "上網查片名再翻，或只用字幕翻譯".into())
-        } else if needs_scan {
+        } else if needs_scan && p.original_baseline.is_none() {
             (1, "按「整理名詞再翻譯」開始".into())
         } else if pending > 0 {
-            (2, format!("還有 {pending} 句  →  按「翻成繁中」"))
-        } else if waiting > 0 {
-            (1, "更多工具  →  核對名詞".into())
+            (2, format!("還有 {pending} 句  →  繼續補翻"))
         } else if issues > 0 {
             (
                 4,
@@ -524,7 +1191,7 @@ impl Studio {
         } else if saved {
             (5, "已匯出，字幕存好了".into())
         } else {
-            (5, "下一步  →  存成字幕".into())
+            (5, format!("下一步  →  {}", final_step.2))
         };
         if !active
             && !self.no_file
@@ -537,28 +1204,68 @@ impl Studio {
         }
         if !active && f.dialog.is_none() && f.error.as_ref() == Some(&self.status) {
             hint = if pending > 0 {
-                "有句子沒翻完，請看下方原因"
+                "已保留進度；請看下方原因，可重試或手動修改未翻句"
             } else {
                 "工作未完成，請看下方原因"
             }
             .into();
         }
+        if !active && f.dialog.is_none() && f.error.is_none() && review_incomplete && pending == 0 {
+            hint = "審校未完成，按「AI 檢查」或回到引導重新審校".into();
+        }
         if self.no_file {
             hint = "開始後，燈號會跟著進度亮起".into();
         }
-        let v11 = p.settings.advanced.review_v11;
+        let saved_review = saved_review_status(
+            active,
+            review_incomplete,
+            f.stopped,
+            f.error.is_some(),
+            f.total > 0 || f.smart.total > 0,
+            &p.review_session.units,
+        );
+        let v11 = route.smart;
         let loaded = !self.no_file && n > 0;
         let translated = loaded && pending == 0;
         let scan_done = loaded && (!names || p.glossary.complete);
         let review_done = translated
+            && !route.review_off
+            && !active
+            && !f.stopped
+            && f.error.is_none()
             && !reviewing
+            && !review_incomplete
             && (if v11 {
                 f.smart.total > 0
                     && f.smart.completed + f.smart.failed >= f.smart.total
                     && f.smart.failed == 0
             } else {
-                f.total > 0 && f.done >= f.total
+                f.total > 0 && f.done >= f.total && f.failed == 0
             });
+        let final_node = (
+            if p.original_baseline.is_some() && !saved {
+                final_step.0
+            } else {
+                "匯出"
+            },
+            if review_incomplete {
+                "等待"
+            } else if saved {
+                "已存檔"
+            } else if p.original_baseline.is_some()
+                && translated
+                && !active
+                && f.dialog.is_none()
+                && !review_incomplete
+            {
+                "待終審"
+            } else {
+                "等待"
+            }
+            .to_string(),
+            saved && !review_incomplete,
+            f.dialog.is_some_and(|d| d.0 == 5),
+        );
         let steps: Vec<(&str, String, bool, bool)> = if v11 {
             vec![
                 (
@@ -578,27 +1285,26 @@ impl Studio {
                     active && !scan_done && f.translating.is_none(),
                 ),
                 (
-                    "翻譯",
+                    route.translation,
                     format!("{}/{} 句", n.saturating_sub(pending), n),
                     translated,
                     active && f.translating.is_some() && !reviewing && f.smart.total == 0,
                 ),
                 (
-                    "找問題",
-                    if f.smart.total > 0 {
-                        format!("{}/{} 句", f.smart.completed, f.smart.total)
-                    } else {
-                        "等待".into()
-                    },
+                    route.review,
+                    workbench_review_value(
+                        reviewing || smart_running,
+                        review_incomplete,
+                        if f.smart.total > 0 {
+                            format!("{}/{} 句", f.smart.completed, f.smart.total)
+                        } else {
+                            saved_review.unwrap_or("等待").into()
+                        },
+                    ),
                     review_done,
                     active && f.smart.total > 0 && !review_done,
                 ),
-                (
-                    "匯出",
-                    if saved { "已存檔" } else { "等待" }.into(),
-                    saved,
-                    f.dialog.is_some_and(|d| d.0 == 5),
-                ),
+                final_node.clone(),
             ]
         } else {
             vec![
@@ -619,18 +1325,24 @@ impl Studio {
                     active && !scan_done && f.translating.is_none(),
                 ),
                 (
-                    "初譯與比對",
+                    route.translation,
                     format!("{}/{} 句", n.saturating_sub(pending), n),
                     translated,
                     active && f.translating.is_some() && !reviewing,
                 ),
                 (
-                    "逐組審校",
-                    if f.total > 0 {
-                        format!("{}/{} 組", f.done, f.total)
-                    } else {
-                        "等待".into()
-                    },
+                    route.review,
+                    workbench_review_value(
+                        reviewing,
+                        review_incomplete,
+                        if f.total > 0 {
+                            format!("{}/{} 組", f.done, f.total)
+                        } else if route.review_off {
+                            "略過".into()
+                        } else {
+                            saved_review.unwrap_or("等待").into()
+                        },
+                    ),
                     review_done,
                     reviewing,
                 ),
@@ -640,14 +1352,10 @@ impl Studio {
                     saved,
                     false,
                 ),
-                (
-                    "匯出",
-                    if saved { "已存檔" } else { "等待" }.into(),
-                    saved,
-                    f.dialog.is_some_and(|d| d.0 == 5),
-                ),
+                final_node.clone(),
             ]
         };
+        let step_names: Vec<&str> = steps.iter().map(|step| step.0).collect();
         let running = active || f.dialog.is_some();
         div()
             .w_full()
@@ -672,19 +1380,7 @@ impl Studio {
                             .text_color(rgb(0x432d26))
                             .child("即時流程"),
                     )
-                    .child(div().text_sm().child(if f.error.is_some() {
-                        "● 錯誤"
-                    } else if f.stopped {
-                        "● 已暫停"
-                    } else if running {
-                        "● 進行中"
-                    } else if saved {
-                        "● 已完成"
-                    } else if review_done {
-                        "● 審校完成"
-                    } else {
-                        "● 尚未開始"
-                    }))
+                    .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
                     .child(div().flex_1())
                     .when(
                         self.journey == crate::gui_journey::Journey::Workbench
@@ -742,11 +1438,10 @@ impl Studio {
                             .bg(rgb(0xead9c8)),
                     )
                     .children(steps.into_iter().enumerate().map(
-                        |(i, (title, value, complete, busy))| {
+                        |(i, (title, value, complete, _))| {
+                            let busy = running && i == step;
                             let moving = flow_motion(busy, stopping, f.stopped);
-                            let color = if (i == 1 && waiting > 0)
-                                || (v11 && i == 3 && f.smart.failed > 0)
-                            {
+                            let color = if i == 3 && review_incomplete && !busy {
                                 0xc78335
                             } else if busy {
                                 0xad452a
@@ -939,13 +1634,7 @@ impl Studio {
                                                         )
                                                         .child(format!(
                                                             "{label}　{}",
-                                                            if count > 0 {
-                                                                format!("{done}/{count}")
-                                                            } else if seen && !active {
-                                                                "未使用".into()
-                                                            } else {
-                                                                "等待".into()
-                                                            }
+                                                            branch_status(seen, done, count)
                                                         ))
                                                         .on_click(cx.listener(
                                                             move |studio, _, _, cx| {
@@ -974,29 +1663,20 @@ impl Studio {
                             format!("{label} · 等待資料 · 並行上限 {}", p.settings.advanced.smart_concurrency)
                         } else {
                             format!(
-                                "{label} · 已完成 {done}/{count} 句 · 全片沿用 {} 句、失敗 {} 句、建議 {} 項 · 並行上限 {}",
-                                f.smart.cached, f.smart.failed, f.smart.proposed, p.settings.advanced.smart_concurrency
+                                "{label} · {} · 全片沿用 {} 句、失敗 {} 句、建議 {} 項 · 並行上限 {}",
+                                branch_status(true, done, count), f.smart.cached, f.smart.failed, f.smart.proposed, p.settings.advanced.smart_concurrency
                             )
                         }
                     } else if let Some(i) = f.selected {
                         format!(
-                            "{} · {}",
-                            if v11 {
-                                ["讀取", "建字庫", "翻譯", "找問題", "匯出"].get(i)
-                            } else {
-                                [
-                                    "讀取",
-                                    "建字庫",
-                                    "初譯與比對",
-                                    "逐組審校",
-                                    "轉成繁中",
-                                    "匯出",
-                                ]
-                                .get(i)
+                            "{} · {}{}",
+                            step_names.get(i).copied().unwrap_or("流程"),
+                            hint,
+                            match i {
+                                2 => format!(" · {}", route.translation_detail),
+                                3 => format!(" · {}", route.review_detail),
+                                _ => String::new(),
                             }
-                            .copied()
-                            .unwrap_or("流程"),
-                            hint
                         )
                     } else {
                         hint
@@ -1012,7 +1692,7 @@ impl Studio {
                         .when(f.history.is_empty(), |list| {
                             list.child("工作開始後會在這裡顯示最新紀錄")
                         })
-                        .children(f.history.iter().map(|item| div().child(item.clone()))),
+                        .children(f.history.iter().map(|item| div().child(item.message.clone()))),
                 )
             })
     }
@@ -1021,6 +1701,86 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_text_tracks_settings_and_events() {
+        use subtitle_crew::model::{AdvancedSettings, Mode};
+        let mut settings = AdvancedSettings {
+            review_v10: true,
+            ..Default::default()
+        };
+        let standard = flow_text(&settings, Mode::Standard);
+        assert_eq!(standard.translation, "初譯與比對");
+        assert_eq!(standard.review, "略過審校");
+        assert_eq!(flow_text(&settings, Mode::Quick).translation, "初譯");
+        assert!(standard.review_off);
+        assert!(flow_text(&settings, Mode::Risk)
+            .review_detail
+            .contains("有風險"));
+        assert!(flow_text(&settings, Mode::Smart)
+            .review_detail
+            .contains("並抽樣"));
+        assert!(!flow_text(&settings, Mode::Full).review_off);
+        settings.review_v11 = true;
+        assert_eq!(flow_text(&settings, Mode::Standard).review, "智慧審校");
+        let smart = flow_text(&settings, Mode::Smart);
+        assert_eq!(smart.translation, "初譯");
+        assert_eq!(smart.review, "智慧審校");
+        settings.hybrid_draft = true;
+        assert_eq!(flow_text(&settings, Mode::Smart).translation, "混合初翻");
+        assert_eq!(flow_text(&settings, Mode::Smart).review, "智慧審校");
+        settings.hybrid_draft = false;
+        settings.review_v10 = false;
+        settings.review_v11 = false;
+        assert_eq!(flow_text(&settings, Mode::Full).translation, "翻譯");
+        let mut flow = Flow::default();
+        flow.update("校訂草稿", 0, 3, false);
+        assert!(flow.history.front().unwrap().message.contains("校訂草稿"));
+        flow.update("比較兩份譯文", 0, 3, false);
+        assert!(flow
+            .history
+            .front()
+            .unwrap()
+            .message
+            .contains("比較兩份譯文"));
+        flow.update("重試", 0, 3, false);
+        assert_eq!(flow.retries, 1);
+    }
+
+    #[test]
+    fn final_review_and_unassigned_branches_are_explicit() {
+        assert_eq!(final_step_text(true, false).0, "終審與匯出");
+        assert!(final_step_text(true, false).2.contains("獨立評讀"));
+        assert_eq!(final_step_text(true, true).0, "儲存");
+        assert_eq!(final_step_text(false, false).2, "儲存字幕");
+        assert_eq!(branch_status(true, 0, 0), "未派工");
+        assert_eq!(branch_status(false, 0, 0), "等待");
+        assert_eq!(branch_status(true, 1, 2), "1/2");
+    }
+
+    #[test]
+    fn flow_status_does_not_hide_review_failure() {
+        let mut flow = Flow {
+            failed: 1,
+            ..Default::default()
+        };
+        assert_eq!(flow_status(&flow, false, true, false, true), "● 審校未完成");
+        assert_eq!(flow_status(&flow, true, true, false, true), "● 進行中");
+        assert_eq!(workbench_review_value(false, true, "等待".into()), "未完成");
+        assert_eq!(
+            workbench_review_value(true, true, "1/2 組".into()),
+            "1/2 組"
+        );
+        assert_eq!(workbench_review_value(false, false, "等待".into()), "等待");
+        flow.failed = 0;
+        assert_eq!(flow_status(&flow, false, true, false, false), "● 已存檔");
+        assert_eq!(flow_status(&flow, false, false, false, false), "● 尚未開始");
+        flow.smart.failed = 1;
+        assert_eq!(
+            flow_status(&flow, false, false, false, true),
+            "● 審校未完成"
+        );
+    }
+
     #[test]
     fn motion_only_runs_for_active_work() {
         assert!(flow_motion(true, false, false));
@@ -1043,7 +1803,14 @@ mod tests {
             cached: 1,
             ..Default::default()
         };
+        f.smart_progress(&subtitle_crew::smart::Progress::default());
+        assert!(f.history.is_empty());
         f.smart_progress(&progress);
+        assert_eq!(
+            f.history[0].message,
+            "智慧審校 · 已處理 3/5 句，提出 1 項建議，失敗 1 句"
+        );
+        assert_eq!(f.history[0].kind, HistoryKind::Other);
         assert_eq!(
             (
                 f.smart.total,
@@ -1054,9 +1821,12 @@ mod tests {
             (5, 3, 1, 1)
         );
         f.review("準備審校", 0, 0);
-        assert_eq!(f.history[0], "準備審校");
+        assert_eq!(f.history[0].message, "準備審校");
         f.update("初譯", 0, 10, false);
         f.update("審校", 0, 3, true);
+        assert_eq!(f.history[0].kind, HistoryKind::Model);
+        f.update("核對原意", 0, 3, true);
+        assert_eq!(f.history[0].kind, HistoryKind::Model);
         f.update("核對", 0, 3, true);
         f.update("審校", 3, 3, true);
         f.update("拆批重試", 0, 0, false);
@@ -1069,11 +1839,18 @@ mod tests {
             f.log(i.to_string());
         }
         f.log("99");
+        assert_eq!(f.history.len(), 80);
+        f.update("正在初譯", 0, 3, false);
+        assert_eq!(f.history[0].kind, HistoryKind::Model);
+        f.update("檢查譯文", 0, 3, false);
+        assert_eq!(f.history[0].kind, HistoryKind::Rule);
+        f.update("未知動作", 0, 3, false);
+        assert_eq!(f.history[0].kind, HistoryKind::Other);
         f.review_restart_needed = true;
         f.begin();
         assert!(f.review_restart_needed);
         assert_eq!(f.history.len(), 80);
-        assert_eq!(f.history[1], "98");
+        assert_eq!(f.history[3].message, "99");
         assert!(!f.stopped && f.total == 0);
     }
 }

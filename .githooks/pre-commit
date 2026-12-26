@@ -21,6 +21,54 @@ fi
 git diff --cached --name-only --diff-filter=ACMR -z | check_paths
 
 git diff --cached --check
+python3 - <<'PY'
+import re
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], stderr=subprocess.DEVNULL)
+
+
+def missing(revision):
+    if revision == ':':
+        paths = set(git('ls-files', '-z').decode().split('\0'))
+    else:
+        paths = set(git('ls-tree', '-r', '--name-only', '-z', revision[:-1]).decode().split('\0'))
+
+    def content(path):
+        if path not in paths:
+            return ''
+        return git('show', f'{revision}{path}').decode('utf-8', errors='replace')
+
+    result = set()
+    for source in ('src/lib.rs', 'src/main.rs'):
+        for name in re.findall(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', content(source), re.M):
+            if f'src/{name}.rs' not in paths and f'src/{name}/mod.rs' not in paths:
+                result.add(f'{source}：缺少模組 src/{name}.rs 或 src/{name}/mod.rs')
+    check = content('scripts/check.sh')
+    for path in re.findall(r'\b(scripts/[\w.-]+\.(?:sh|py))\b', check):
+        if path not in paths:
+            result.add(f'scripts/check.sh：缺少 {path}')
+    if re.search(r'^\s*(?:pub\s+)?mod\s+hybrid\s*;', content('src/lib.rs'), re.M):
+        if 'scripts/setup-subtrans.sh' not in paths:
+            result.add('混合初翻：缺少 scripts/setup-subtrans.sh')
+    return result
+
+
+try:
+    git('rev-parse', '--verify', 'HEAD')
+except subprocess.CalledProcessError:
+    baseline = set()
+else:
+    baseline = missing('HEAD:')
+new_missing = missing(':') - baseline
+if new_missing:
+    for item in sorted(new_missing):
+        print(f'暫存內容不完整：{item}', file=sys.stderr)
+    raise SystemExit(1)
+PY
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 while IFS= read -r -d '' path; do

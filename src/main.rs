@@ -4,6 +4,7 @@ mod gui_cat;
 mod gui_edit;
 mod gui_files;
 mod gui_film;
+mod gui_final_review;
 mod gui_flow;
 mod gui_input;
 mod gui_studio;
@@ -42,13 +43,89 @@ fn apply_advanced_preset(
     mut preset: subtitle_crew::model::AdvancedSettings,
 ) {
     preset.source_language = project.settings.advanced.source_language.clone();
+    let was_smart =
+        project.settings.advanced.review_v11 && project.settings.advanced.v11.quality == 0;
     project.settings.advanced = preset;
+    migrate_v10_project(project);
+    if !was_smart
+        && project.settings.advanced.review_v11
+        && project.settings.advanced.v11.quality == 0
+        && project
+            .cues
+            .iter()
+            .any(|cue| !cue.translation.trim().is_empty())
+    {
+        project.review_session.needs_resume = true;
+    }
+}
+
+fn select_gui_review(project: &mut Project, version: u8) {
+    let changed_to_smart = version == 11
+        && (!project.settings.advanced.review_v11 || project.settings.advanced.v11.quality > 0);
+    project.settings.advanced.select_review(version);
+    if changed_to_smart
+        && project
+            .cues
+            .iter()
+            .any(|cue| !cue.translation.trim().is_empty())
+    {
+        project.review_session.needs_resume = true;
+    }
+}
+
+fn select_story_quality(project: &mut Project, quality: u8) {
+    if quality == 0 && project.settings.advanced.review_v10 && !project.settings.advanced.review_v11
+    {
+        select_gui_review(project, 11);
+    } else {
+        project.settings.advanced.v11.quality = quality;
+    }
+}
+
+fn record_smart_suggestion(session: &mut qa::session::Session, result: qa::session::UnitResult) {
+    session.units.retain(|unit| {
+        unit.ids != result.ids || unit.prompt != result.prompt || unit.model != result.model
+    });
+    session.units.push(result);
+}
+
+fn migrate_v10_project(project: &mut Project) {
+    let settings = &mut project.settings.advanced;
+    if settings.review_v10 && !settings.review_v11 && settings.v11.quality == 0 {
+        settings.select_review(11);
+        project.review_session.needs_resume = true;
+    }
+}
+
+fn recover_video_source(project: &Project) -> Option<(String, Vec<video::Track>, usize)> {
+    let path = project.video_path.as_ref()?;
+    if !Path::new(path).is_file() {
+        return None;
+    }
+    match project.video_track {
+        Some(index) => {
+            let tracks = video::tracks(Path::new(path)).ok()?;
+            tracks
+                .iter()
+                .any(|track| track.index == index)
+                .then(|| (path.clone(), tracks, index))
+        }
+        None => Some((path.clone(), Vec::new(), usize::MAX)),
+    }
+}
+
+fn new_baseline(cues: &[subtitle_crew::model::Cue]) -> Option<Vec<subtitle_crew::model::Cue>> {
+    #[cfg(test)]
+    if std::env::var_os("SUBTRANS_JOURNEY_LEGACY").is_some() {
+        return None;
+    }
+    Some(cues.to_vec())
 }
 
 fn new_gui_project() -> Project {
     let mut project = Project::default();
     let settings = &mut project.settings.advanced;
-    settings.select_review(10);
+    settings.select_review(11);
     settings.enable_memory = true;
     settings.tuning.temperature = Some(0.2);
     settings.mode = Mode::Full;
@@ -66,6 +143,8 @@ struct Studio {
     original_path: Option<String>,
     saved_project: Option<String>,
     draft_prompt: bool,
+    final_review: Option<gui_final_review::FinalReview>,
+    critic_cache: Arc<Mutex<std::collections::HashMap<String, String>>>,
     track_menu: bool,
     output_path: Option<String>,
     preview_frame: Option<Arc<gpui::Image>>,
@@ -84,6 +163,7 @@ struct Studio {
     show_tools: bool,
     show_modes: bool,
     show_tuning: bool,
+    settings_tip: Option<&'static str>,
     show_v11_changes: bool,
     no_file: bool,
     file_title: String,
@@ -105,6 +185,23 @@ struct Studio {
     review_model: String,
     inline_editor: Option<gui_edit::Editor>,
     inline_undo: Option<u64>,
+}
+
+fn resume_smart_only(local: bool, has_resume: bool, cues: &[subtitle_crew::model::Cue]) -> bool {
+    !local
+        && has_resume
+        && !cues.is_empty()
+        && cues.iter().all(|cue| !cue.translation.trim().is_empty())
+}
+
+fn workbench_start_label(count: usize, pending: usize, has_resume: bool) -> &'static str {
+    if has_resume && count > 0 && pending == 0 {
+        "2 接續審校"
+    } else if pending > 0 && pending < count {
+        "2 只補未翻句"
+    } else {
+        "2 翻成繁中  →"
+    }
 }
 
 fn v11_tuning(options: &subtitle_crew::v11::Options, role: usize) -> &ModelTuning {
@@ -129,7 +226,11 @@ fn apply_job_result(
     id: usize,
     translation: String,
     source_version: Option<u64>,
+    cancelled: bool,
 ) -> bool {
+    if cancelled {
+        return false;
+    }
     let Some(version) = versions.get(&id).copied() else {
         return false;
     };
@@ -249,7 +350,11 @@ fn select_v11_depth(
     true
 }
 
-const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const LOCAL_ENDPOINT: &str = subtitle_crew::hybrid::LOCAL_ENDPOINT;
+
+fn hybrid_endpoint_allowed(hybrid: bool, review_only: bool, endpoint: &str) -> bool {
+    !hybrid || review_only || endpoint == LOCAL_ENDPOINT
+}
 const LOCAL_MODEL: &str = "qwen4-35b-a3b-gsq-rco-q4_k_s";
 const LEGACY_LOCAL_MODEL: &str = "qwen4-35b-a3b-ud-q6_k_xl";
 
@@ -281,7 +386,7 @@ fn project_changed(project: &Project, saved: Option<&str>) -> bool {
 }
 
 fn save_progress(path: &str, original: Option<&str>, project: &Project) -> Result<(), String> {
-    if original.is_some_and(|source| {
+    if original.into_iter().chain(project.original_path.as_deref()).chain(project.video_path.as_deref()).any(|source| {
         path == source || matches!((fs::canonicalize(path), fs::canonicalize(source)), (Ok(a), Ok(b)) if a == b)
     }) {
         return Err("不能覆寫原始字幕或影片，請選擇其他位置".into());
@@ -341,19 +446,20 @@ fn review_prompt_with_terms(
                     &units[index],
                     terms,
                     project.settings.advanced.review_v6,
-                ) + if project.settings.advanced.review_v11 {
-                    "\nreview_v11"
+                ) + &if project.settings.advanced.review_v11 {
+                    "\nreview_v11".to_owned()
                 } else if project.settings.advanced.review_v10 {
-                    "\nreview_v10"
+                    engine::review_v10_signature(&project.cues, &units[index])
                 } else if project.settings.advanced.review_v9 {
-                    "\nreview_v9"
+                    "\nreview_v9".to_owned()
                 } else if project.settings.advanced.review_v8 {
-                    "\nreview_v8"
+                    "\nreview_v8".to_owned()
                 } else if project.settings.advanced.review_v7 {
                     "
 review_v7"
+                        .to_owned()
                 } else {
-                    ""
+                    "".to_owned()
                 }
             } else {
                 prompt
@@ -368,7 +474,7 @@ review_v7"
 }
 
 fn preserve_unresolved(project: &mut Project, unit: &qa::session::UnitResult, model: &str) {
-    if !project.settings.advanced.review_v6 || unit.succeeded {
+    if !project.settings.advanced.review_v6 || (unit.succeeded && unit.pending.is_empty()) {
         return;
     }
     let prompt = unit
@@ -781,9 +887,24 @@ impl Studio {
         }
     }
     fn start(&mut self, local: bool, cx: &mut Context<Self>) {
-        self.start_job(local, false, cx);
+        let review_only = resume_smart_only(
+            local,
+            self.project.smart_checkpoint.is_some(),
+            &self.project.cues,
+        );
+        self.start_job(local, review_only, cx);
     }
     fn start_job(&mut self, local: bool, review_only: bool, cx: &mut Context<Self>) {
+        self.start_job_excluding(local, review_only, vec![], cx);
+    }
+
+    fn start_job_excluding(
+        &mut self,
+        local: bool,
+        review_only: bool,
+        excluded_units: Vec<Vec<usize>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.model_checks > 0
             && may_update_local_model(
                 &self.project.settings.endpoint,
@@ -800,6 +921,7 @@ impl Studio {
             return;
         }
         if !review_only
+            && self.project.original_baseline.is_none()
             && self.project.glossary.complete
             && !self.project.glossary.pending.is_empty()
             && (self.project.settings.advanced.review_v9
@@ -827,6 +949,15 @@ impl Studio {
             cx.notify();
             return;
         }
+        if !hybrid_endpoint_allowed(
+            self.project.settings.advanced.hybrid_draft,
+            review_only,
+            &self.project.settings.endpoint,
+        ) {
+            self.status = "混合初翻僅支援無憑證的本機服務，請先更改服務網址".into();
+            cx.notify();
+            return;
+        }
         if self.project.settings.endpoint.is_empty() || self.project.settings.model.is_empty() {
             self.status = "請先設定服務網址與模型".into();
             cx.notify();
@@ -834,6 +965,8 @@ impl Studio {
         }
         self.flow.begin();
         self.starting = true;
+        let preparation_cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(preparation_cancel.clone());
         if self.journey != gui_journey::Journey::Workbench {
             self.journey = gui_journey::Journey::Working;
         }
@@ -843,7 +976,11 @@ impl Studio {
         #[cfg(test)]
         let snapshot = if let Some(endpoint) = smoke_endpoint() {
             let mut snapshot = snapshot;
-            snapshot.settings.endpoint = endpoint;
+            snapshot.settings.endpoint = if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
+                LOCAL_ENDPOINT.into()
+            } else {
+                endpoint
+            };
             snapshot
         } else {
             snapshot
@@ -853,6 +990,7 @@ impl Studio {
                 Some(cue) if !cue.locked => Some(cue.id),
                 _ => {
                     self.starting = false;
+                    self.cancel = None;
                     self.status = "請選取未保留的字幕".into();
                     cx.notify();
                     return;
@@ -885,6 +1023,8 @@ impl Studio {
             let Some(key) = password.await else {
                 this.update(cx, |this, cx| {
                     this.starting = false;
+                    this.cancel = None;
+                    this.status = "已取消，已完成的進度保留，可繼續".into();
                     cx.notify();
                 })
                 .ok();
@@ -893,12 +1033,17 @@ impl Studio {
             let allowed = this
                 .update(cx, |this, _| {
                     this.starting = false;
-                    this.revision == revision
+                    this.revision == revision && !preparation_cancel.load(Ordering::Relaxed)
                 })
                 .unwrap_or(false);
             if !allowed {
                 this.update(cx, |this, cx| {
-                    this.status = "資料已變更，請重新開始翻譯".into();
+                    this.cancel = None;
+                    this.status = if preparation_cancel.load(Ordering::Relaxed) {
+                        "已取消，已完成的進度保留，可繼續"
+                    } else {
+                        "資料已變更，請重新開始翻譯"
+                    }.into();
                     cx.notify();
                 })
                 .ok();
@@ -941,15 +1086,17 @@ impl Studio {
             {
                 if local_id.is_some() {
                     this.update(cx, |this, cx| {
+                        this.cancel = None;
                         this.status = "請先按上方翻譯，整理全片名詞".into();
                         cx.notify();
                     })
                     .ok();
                     return;
                 }
-                let stop = Arc::new(AtomicBool::new(false));
+                let stop = preparation_cancel.clone();
                 this.update(cx, |this, cx| {
                     this.cancel = Some(stop.clone());
+                    this.flow.last_station = Some(1);
                     this.flow.log("開始掃描全片名詞");
                     this.status = "正在整理全片名詞，完成後只要確認不確定的詞".into();
                     cx.notify();
@@ -1013,6 +1160,21 @@ impl Studio {
                                 &p.cues,
                                 &cfg.terms,
                             )?;
+                            if p.original_baseline.is_some() {
+                                for item in p.settings.advanced.terms.iter().filter(|item| {
+                                    !cfg.terms.iter().any(|term| term.source == item.source)
+                                }) {
+                                    if !p
+                                        .glossary
+                                        .pending
+                                        .iter()
+                                        .any(|term| term.source == item.source)
+                                    {
+                                        p.glossary.pending.push(item.clone());
+                                    }
+                                }
+                                p.settings.advanced.terms = cfg.terms.clone();
+                            }
                             for item in conflicts {
                                 if !p.glossary.pending.iter().any(|x| x.source == item.source) {
                                     p.glossary.pending.push(item)
@@ -1060,11 +1222,14 @@ impl Studio {
                                 eprintln!("SMOKE_GLOSSARY_ERROR {e}");
                             }
                             this.flow.log("字庫尚未完成");
+                            this.flow.error_station = Some(1);
                             this.flow.error = Some(e.clone());
                             this.status = e;
                             return false;
                         }
-                        if !prepared.glossary.pending.is_empty() {
+                        if !prepared.glossary.pending.is_empty()
+                            && this.project.original_baseline.is_none()
+                        {
                             this.project.settings.advanced.terms =
                                 prepared.settings.advanced.terms.clone();
                             this.status = "確認名詞後繼續翻譯；取消會保留掃描進度".into();
@@ -1090,20 +1255,34 @@ impl Studio {
                 config.terms = working.settings.advanced.terms.clone();
                 config.limits = working.settings.advanced.clone();
             }
+            config.terms = qa::terms::retained_terms(&working.cues, &config.terms);
+            if config.limits.review_v9 { config.limits.enable_memory = true; }
+            let checkpoint_config = config.clone();
+            let previous = this.update(cx, |this, _| {
+                if review_only && local_id.is_none() && config.limits.review_v11 && config.limits.v11.quality == 0 {
+                    this.project.smart_checkpoint.as_ref()
+                        .and_then(|value| serde_json::from_value::<subtitle_crew::smart_checkpoint::Checkpoint>(value.clone()).ok())
+                        .and_then(|saved| saved.resume(&working.cues, &config, mode))
+                } else { None }
+            }).ok().flatten();
             let mut job_versions = snapshot
                 .cues
                 .iter()
                 .map(|cue| (cue.id, cue.version))
                 .collect();
             let mut skipped_v11 = std::collections::HashSet::new();
+            let mut reviewed_semantic_units = excluded_units.clone();
             let mut counts_need_reconcile = false;
             let shared = Arc::new(Mutex::new(working));
-            let job = if review_only {
-                engine::start_review(shared.clone(), config, mode)
+            let job = if let Some(previous) = previous {
+                engine::start_smart_resume(shared.clone(), config, mode, previous)
+            } else if review_only {
+                engine::start_review_excluding(shared.clone(), config, mode, excluded_units)
             } else {
                 engine::start_translation(shared.clone(), config, mode)
             };
             this.update(cx, |this, cx| {
+                this.flow.last_station = Some(if review_only { 3 } else { 2 });
                 this.flow.log("準備翻譯");
                 this.flow.translating = Some("準備翻譯");
                 this.cancel = Some(job.cancel.clone());
@@ -1134,6 +1313,16 @@ impl Studio {
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() && label == "故事分析" {
                                     eprintln!("SMOKE_V11_STORY {done}/{total}");
+                                }
+                                #[cfg(test)]
+                                if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some()
+                                    && label == "混合初翻"
+                                {
+                                    eprintln!("SMOKE_HYBRID_EVENT {done}/{total}");
+                                }
+                                #[cfg(test)]
+                                if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() && review {
+                                    eprintln!("SMOKE_HYBRID_REVIEW {label}");
                                 }
                                 this.flow.update(label, done, total, review);
                             }
@@ -1191,9 +1380,28 @@ impl Studio {
                                 }
                             }
                             engine::TranslationEvent::SmartProgress(progress) => {
+                                this.flow.last_station = Some(3);
+                                #[cfg(test)]
+                                if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
+                                    let left = this.project.cues.iter().filter(|cue| cue.translation.trim().is_empty()).count();
+                                    eprintln!("SMOKE_HYBRID_REVIEW smart left={left}");
+                                }
                                 this.flow.smart_progress(&progress);
                             }
+                            engine::TranslationEvent::SmartCheckpoint(cues, checkpoint) => {
+                                if cues.len() == this.project.cues.len() && cues.iter().zip(&this.project.cues).all(|(a, b)| a.id == b.id && a.start_ms == b.start_ms && a.end_ms == b.end_ms && a.original == b.original && a.translation == b.translation && a.locked == b.locked && a.version == b.version)
+                                    && serde_json::to_vec(&snapshot.settings).ok() == serde_json::to_vec(&this.project.settings).ok()
+                                    && snapshot.settings.endpoint == this.project.settings.endpoint
+                                    && job.mode.lock().is_ok_and(|current| *current == mode)
+                                {
+                                    this.project.smart_checkpoint = Some(checkpoint);
+                                    this.revision += 1;
+                                }
+                            }
                             engine::TranslationEvent::SmartOutcome(cues, outcome) => {
+                                if job.cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!(
@@ -1205,6 +1413,7 @@ impl Studio {
                                 }
                                 if outcome.counts.failed > 0 {
                                     this.job_error = true;
+                                    this.flow.error_station = Some(3);
                                     this.flow.error = Some("部分字幕審校失敗，請重新審校".into());
                                 }
                                 if !job.cancel.load(Ordering::Relaxed)
@@ -1214,6 +1423,27 @@ impl Studio {
                                         == serde_json::to_vec(&this.project.settings).ok()
                                     && snapshot.settings.endpoint == this.project.settings.endpoint
                                 {
+                                    this.project.smart_checkpoint = if outcome.counts.failed > 0 && outcome.counts.completed > 0 && job.mode.lock().is_ok_and(|current| *current == mode) {
+                                        subtitle_crew::smart_checkpoint::Checkpoint::new(&cues, &checkpoint_config, mode, outcome.clone()).and_then(|saved| serde_json::to_value(saved).ok())
+                                    } else { None };
+                                    this.revision += 1;
+                                    if outcome.counts.failed == 0
+                                        && outcome.counts.completed == outcome.counts.total
+                                        && outcome.routes.len()
+                                            == cues.iter().filter(|cue| !cue.locked).count()
+                                    {
+                                        this.project.smart_audit_snapshot =
+                                            Some(subtitle_crew::blind_audit::Snapshot {
+                                                settings_digest:
+                                                    subtitle_crew::final_review::fingerprint(
+                                                        &serde_json::to_vec(&this.project.settings)
+                                                            .unwrap_or_default(),
+                                                    ),
+                                                cues: cues.clone(),
+                                                outcome: outcome.clone(),
+                                            });
+                                        this.revision += 1;
+                                    }
                                     for proposal in outcome.proposals {
                                         let valid = cues.iter().any(|cue| {
                                             cue.id == proposal.id
@@ -1254,11 +1484,14 @@ impl Studio {
                                             } else {
                                                 this.review_model.clone()
                                             };
-                                            this.project.review_session.record(
+                                            record_smart_suggestion(
+                                                &mut this.project.review_session,
                                                 qa::session::UnitResult {
                                                     ids: vec![proposal.id],
                                                     prompt: qa::session::signature(&prompt),
                                                     model,
+                                                    audit: vec![],
+                                                    pending: vec![],
                                                     succeeded: true,
                                                     suggestions: vec![suggestion.clone()],
                                                 },
@@ -1273,6 +1506,7 @@ impl Studio {
                                 } else {
                                     this.status = "字幕已變更，智慧審校結果未套用".into();
                                     this.job_error = true;
+                                    this.flow.error_station = Some(3);
                                     this.flow.error = Some(this.status.clone());
                                 }
                             }
@@ -1288,6 +1522,7 @@ impl Studio {
                                         id,
                                         updated.translation,
                                         None,
+                                        job.cancel.load(Ordering::Relaxed),
                                     ) {
                                         this.undo = None;
                                         let terms = qa::terms::retained_terms(
@@ -1330,6 +1565,7 @@ impl Studio {
                                     cue.id,
                                     cue.translation,
                                     Some(cue.version),
+                                    job.cancel.load(Ordering::Relaxed),
                                 ) {
                                     this.undo = None;
                                     this.revision += 1;
@@ -1348,6 +1584,7 @@ impl Studio {
                                     cue.id,
                                     cue.translation,
                                     Some(cue.version),
+                                    job.cancel.load(Ordering::Relaxed),
                                 ) {
                                     this.revision += 1;
                                     this.status = format!("已改善字幕 #{}", cue.id);
@@ -1356,13 +1593,21 @@ impl Studio {
                                     this.status = format!("字幕 #{} 已變更，略過過期結果", cue.id);
                                 }
                             }
+                            engine::TranslationEvent::FailureDiagnostic(diagnostic) => {
+                                this.project.failure_diagnostics.push(diagnostic);
+                                this.revision += 1;
+                            }
                             engine::TranslationEvent::Failed(ids, error) => {
+                                if job.cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_JOB_ERROR {error}");
                                 }
                                 this.flow.log(format!("翻譯未完成 · 字幕 {ids:?}"));
                                 this.job_error = true;
+                                this.flow.error_station = Some(if this.flow.reviewing || review_only { 3 } else { 2 });
                                 this.flow.error = Some(if error == "Language validation failed" {
                                     "部分譯文未通過語言檢查，請查看「還沒翻」".into()
                                 } else {
@@ -1378,7 +1623,9 @@ impl Studio {
                                     this.project.batches.extend(
                                         result.batches.iter().skip(snapshot.batches.len()).cloned(),
                                     );
-                                    this.project.memory = result.memory.clone();
+                                    if !job.cancel.load(Ordering::Relaxed) {
+                                        this.project.memory = result.memory.clone();
+                                    }
                                     this.project.v11 = result.v11.clone();
                                     if snapshot.settings.advanced.v11.quality > 0 {
                                         this.revision += 1;
@@ -1397,15 +1644,20 @@ impl Studio {
                                         .iter()
                                         .filter(|record| record.outcome == "採用")
                                         .count();
+                                    if !skipped_v11.is_empty() || job.cancel.load(Ordering::Relaxed) {
+                                        this.project.v11.complete = false;
+                                    }
                                     for id in &skipped_v11 {
                                         if !this.project.v11.pending.contains(id) {
                                             this.project.v11.pending.push(*id);
                                         }
                                     }
 
-                                    if snapshot.settings.advanced.v11.quality > 0
+                                    if !job.cancel.load(Ordering::Relaxed)
+                                        && snapshot.settings.advanced.v11.quality > 0
                                         && !result.v11.error.is_empty()
                                     {
+                                        this.flow.error_station = Some(if this.flow.reviewing || review_only { 3 } else { 2 });
                                         this.flow.error = Some(result.v11.error.clone());
                                         this.job_error = true;
                                     }
@@ -1414,7 +1666,7 @@ impl Studio {
                                         eprintln!("SMOKE_V11_COMPLETE");
                                     }
                                     if snapshot.settings.advanced.v11.quality > 0
-                                        && result.v11.complete
+                                        && this.project.v11.complete
                                     {
                                         this.flow.log(format!(
                                             "改善完成 · 修改 {} 句，{} 句待確認",
@@ -1444,6 +1696,10 @@ impl Studio {
                                     .iter()
                                     .filter(|c| c.translation.trim().is_empty())
                                     .count();
+                                #[cfg(test)]
+                                if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
+                                    eprintln!("SMOKE_HYBRID_FINISHED stopped={stopped} error={} left={left}", this.job_error);
+                                }
                                 this.flow.log(format!(
                                     "{} · 已翻 {} 句，未翻 {left} 句",
                                     if stopped { "已停止" } else { "工作結束" },
@@ -1467,11 +1723,13 @@ impl Studio {
                                 this.flow.reviewing = false;
                                 this.job_mode = None;
                                 if stopped {
-                                    this.status = "工作已停止，完成的部分已保留".into();
+                                    this.status = "已取消，已完成的進度保留，可繼續".into();
                                 } else if let Some(error) = &this.flow.error {
                                     this.status = error.clone();
                                 } else if !this.job_error {
-                                    this.status = if this
+                                    this.status = if this.review_incomplete() && left == 0 {
+                                        "審校尚未完成，請重試未完成的組別"
+                                    } else if this
                                         .project
                                         .cues
                                         .iter()
@@ -1480,7 +1738,11 @@ impl Studio {
                                         if this.project.settings.advanced.review_v9
                                             && !this.project.glossary.pending.is_empty()
                                         {
-                                            "翻完了！按「核對名詞」看新發現的詞"
+                                            if this.project.original_baseline.is_some() {
+                                                "翻譯結束；待定詞留到集中終審確認"
+                                            } else {
+                                                "翻完了！按「核對名詞」看新發現的詞"
+                                            }
                                         } else {
                                             "翻譯結束，請看上方的確認進度"
                                         }
@@ -1497,7 +1759,12 @@ impl Studio {
                                     && (this.flow.review_restart_needed
                                         || this.project.review_session.needs_resume);
                                 if restart_review {
-                                    this.start_job(false, true, cx);
+                                    this.start_job_excluding(
+                                        false,
+                                        true,
+                                        reviewed_semantic_units.clone(),
+                                        cx,
+                                    );
                                 }
                                 if this.journey == gui_journey::Journey::Working
                                     && !restart_review
@@ -1506,6 +1773,7 @@ impl Studio {
                                     && !stopped
                                     && this.flow.error.is_none()
                                     && !this.job_error
+                                    && !this.review_incomplete()
                                     && left == 0
                                 {
                                     let issues = gui_review::issue_ids(
@@ -1517,14 +1785,20 @@ impl Studio {
                                     );
                                     this.journey = gui_journey::completed_journey(
                                         left,
-                                        issues.len(),
+                                        if this.project.original_baseline.is_some() {
+                                            0
+                                        } else {
+                                            issues.len()
+                                        },
                                         this.project.cues.is_empty()
-                                            || !this.project.glossary.pending.is_empty(),
+                                            || (this.project.original_baseline.is_none()
+                                                && !this.project.glossary.pending.is_empty()),
                                     );
                                 }
                                 finished = true;
                             }
                             engine::TranslationEvent::Review {
+                                audit,
                                 suggestions,
                                 unresolved,
                                 ids,
@@ -1568,6 +1842,15 @@ impl Studio {
                                         .as_deref()
                                         == Some(decorated.as_str())
                                 {
+                                    if snapshot.settings.advanced.review_v10
+                                        && engine::semantic_review_unresolved(
+                                            &this.project.cues,
+                                            &ids,
+                                        )
+                                        && !reviewed_semantic_units.contains(&ids)
+                                    {
+                                        reviewed_semantic_units.push(ids.clone());
+                                    }
                                     if this.project.settings.advanced.review_v5 {
                                         let signature = qa::session::signature(&decorated);
                                         this.project
@@ -1578,7 +1861,14 @@ impl Studio {
                                         ids,
                                         prompt: qa::session::signature(&decorated),
                                         model,
-                                        succeeded: unresolved.is_empty(),
+                                        audit,
+                                        pending: if snapshot.settings.advanced.review_v10 {
+                                            unresolved.clone()
+                                        } else {
+                                            vec![]
+                                        },
+                                        succeeded: snapshot.settings.advanced.review_v10
+                                            || unresolved.is_empty(),
                                         suggestions: suggestions.clone(),
                                     });
                                     for suggestion in suggestions {
@@ -1588,7 +1878,10 @@ impl Studio {
                                             .retain(|old| old.cue_id != suggestion.cue_id);
                                         this.suggestions.push(suggestion);
                                     }
-                                    this.flow.failed += usize::from(!unresolved.is_empty());
+                                    this.flow.failed += usize::from(
+                                        !snapshot.settings.advanced.review_v10
+                                            && !unresolved.is_empty(),
+                                    );
                                     this.status = if unresolved.is_empty() {
                                         "審校結果已記錄"
                                     } else {
@@ -1599,6 +1892,7 @@ impl Studio {
                                 } else {
                                     this.status = "審校結果已過期，未套用".into();
                                     this.job_error = true;
+                                    this.flow.error_station = Some(3);
                                     this.flow.error = Some(this.status.clone());
                                 }
                             }
@@ -1637,9 +1931,15 @@ impl Studio {
                                         == Some(decorated.as_str())
                                 {
                                     this.project.review_session.record(qa::session::UnitResult {
-                                        ids,
+                                        ids: ids.clone(),
                                         prompt: qa::session::signature(&decorated),
                                         model,
+                                        audit: vec![qa::ai::ReviewAudit {
+                                            ids: ids.clone(),
+                                            stage: "review".into(),
+                                            code: qa::session::error_code(&error).into(),
+                                        }],
+                                        pending: vec![],
                                         succeeded: false,
                                         suggestions: vec![],
                                     });
@@ -1649,6 +1949,7 @@ impl Studio {
                                 this.flow.log("這組審校失敗");
                                 this.flow.failed += 1;
                                 this.status = format!("審校失敗：{}", error);
+                                this.flow.error_station = Some(3);
                                 this.flow.error = Some(this.status.clone());
                             }
                             engine::TranslationEvent::Skipped(_)
@@ -1756,15 +2057,8 @@ impl Studio {
             self.open_editor(action, cx);
             return;
         }
-        if action == "export"
-            && self
-                .project
-                .cues
-                .iter()
-                .any(|cue| cue.translation.trim().is_empty())
-        {
-            self.draft_prompt = true;
-            cx.notify();
+        if action == "export" {
+            self.open_final_review(cx);
             return;
         }
         let video_source = self.video_source.clone();
@@ -1790,9 +2084,10 @@ impl Studio {
             "series_in" | "series_out" | "edit_names" | "glossary" => (1, "整理字庫"),
             "edit" | "batch" => (4, "修改譯文"),
             "report" => (4, "整理品質報告"),
+            "independent_import" => (4, "匯入獨立評讀"),
             "original" => (0, "另存原文字幕"),
             "save" => (5, "儲存工作進度"),
-            "export" => (5, "選擇字幕存放位置"),
+            "export" | "final_export" => (5, "選擇字幕存放位置"),
             _ => (2, "調整設定"),
         };
         self.flow.log(task);
@@ -1863,7 +2158,14 @@ impl Studio {
                     Some(gui_glossary::action(project, action))
                 }
                 "open" => dialog(&["--file-selection", "--title=開啟專案"]).map(|p| {
-                    engine::load(Path::new(&p)).map(|v| {
+                    engine::load(Path::new(&p)).map(|mut v| {
+                        migrate_v10_project(&mut v);
+                        if let Some(path) = &v.original_path {
+                            let _ = original_sender.send(path.clone());
+                        }
+                        if let Some(source) = recover_video_source(&v) {
+                            let _ = video_sender.send(source);
+                        }
                         (
                             Some(v),
                             format!(
@@ -1891,6 +2193,8 @@ impl Studio {
                             .map(|cues| {
                                 (
                                     Some(Project {
+                                        original_baseline: new_baseline(&cues),
+                                        original_path: Some(p.clone()),
                                         cues,
                                         settings: gui_glossary::fresh(
                                             project.settings,
@@ -1967,6 +2271,11 @@ impl Studio {
                         let _ = original_sender.send(p.clone());
                         Ok(Some((
                             Some(Project {
+                                original_baseline: new_baseline(&cues),
+                                original_path: Some(p.clone()),
+                                video_fps: video::fps(path),
+                                video_path: Some(p.clone()),
+                                video_track: Some(track.index),
                                 cues,
                                 settings,
                                 ..Default::default()
@@ -1980,6 +2289,30 @@ impl Studio {
                         Err(error) => Some(Err(error)),
                     }
                 }),
+                "independent_import" => dialog(&["--file-selection", "--title=匯入獨立評讀 JSON"])
+                    .map(|p| {
+                        let data = fs::read(&p).map_err(|e| e.to_string())?;
+                        let value: serde_json::Value =
+                            serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                        let rows: Vec<subtitle_crew::final_review::IndependentRow> =
+                            serde_json::from_value(
+                                value.get("rows").cloned().ok_or("缺少評讀資料")?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let mut updated = project;
+                        let base = updated.original_baseline.as_ref().ok_or("缺少原始時間軸")?;
+                        subtitle_crew::final_review::assess_independent(
+                            base,
+                            &updated,
+                            updated.video_fps,
+                            &rows,
+                        )?;
+                        if updated.prior_independent_review.is_none() {
+                            updated.prior_independent_review = updated.independent_review.clone();
+                        }
+                        updated.independent_review = Some(rows);
+                        Ok((Some(updated), "已匯入完整獨立評讀".to_string()))
+                    }),
                 "original" => {
                     dialog(&["--file-selection", "--save", "--title=另存原文字幕"]).map(|p| {
                         write_new(&p, srt::export(&project.cues, false))
@@ -1994,6 +2327,16 @@ impl Studio {
                             srt::pair_translation(&mut updated.cues, &data)?;
                             Ok((Some(updated), "已匯入譯文字幕".to_string()))
                         })
+                }),
+                "final_export" => dialog(&[
+                    "--file-selection",
+                    "--save",
+                    "--title=確認並匯出",
+                    &suggested,
+                ])
+                .map(|p| {
+                    let _ = output_sender.send(p);
+                    Ok((None, String::new()))
                 }),
                 "export" | "export_draft" => dialog(&[
                     "--file-selection",
@@ -2184,7 +2527,8 @@ impl Studio {
                             this.preview_cache.invalidate();
                             if matches!(action, "open" | "import" | "video" | "track") {
                                 this.original_path = original_receiver.try_recv().ok();
-                                this.video_source = if matches!(action, "video" | "track") {
+                                this.video_source = if matches!(action, "video" | "track" | "open")
+                                {
                                     video_receiver.try_recv().ok()
                                 } else {
                                     None
@@ -2246,6 +2590,7 @@ impl Studio {
                                 this.show_preview = matches!(action, "video" | "track");
                                 this.track_menu = false;
                                 this.draft_prompt = false;
+                                this.final_review = None;
                             }
                             this.mode = this.project.settings.advanced.mode;
                             if this.filter {
@@ -2276,12 +2621,21 @@ impl Studio {
                             this.flow.error = None;
                             this.flow.stopped = false;
                             this.status = message;
+                            if action == "independent_import" {
+                                this.open_final_review(cx);
+                            }
                             if action == "glossary" && !this.project.glossary.pending.is_empty() {
                                 this.open_editor("glossary_details", cx);
                             }
                         }
                         Ok((Some(_), _)) => this.status = "資料已變更，操作結果未套用".into(),
                         Ok((None, message)) => {
+                            if action == "final_export" {
+                                if let Ok(path) = output_receiver.try_recv() {
+                                    this.commit_final_review(&path, cx);
+                                }
+                                return;
+                            }
                             if action == "save" && this.revision == revision {
                                 this.saved_project = serde_json::to_string(&this.project).ok();
                             }
@@ -2332,6 +2686,9 @@ impl Render for Studio {
         }
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
+        }
+        if self.final_review.is_some() {
+            return self.final_review_page(cx);
         }
         if self.show_settings {
             return self.settings_page(cx);
@@ -2390,7 +2747,7 @@ impl Render for Studio {
                         .child(self.flow_strip(0, 0, cx))
                         .child(
                             div().flex().gap_2().children(
-                                [(10, "第十版 完整流程"), (11, "第十一版 智慧審校")]
+                                [(11, "第十一版 智慧審校")]
                                     .into_iter()
                                     .map(|(version, label)| {
                                         div()
@@ -2411,10 +2768,7 @@ impl Render for Studio {
                                             .child(label)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.cancel.is_none() && !this.starting {
-                                                    this.project
-                                                        .settings
-                                                        .advanced
-                                                        .select_review(version);
+                                                    select_gui_review(&mut this.project, version);
                                                     #[cfg(test)]
                                                     if smoke_endpoint().is_some() {
                                                         eprintln!("SMOKE_HOME_VERSION {version}");
@@ -2739,6 +3093,7 @@ impl Render for Studio {
                     .child(
                         div()
                             .w(px(276.))
+                            .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window)
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2770,10 +3125,10 @@ impl Render for Studio {
                                 .rounded_md()
                                 .bg(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xad452a } else { 0xffe7cd }))
                                 .text_color(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xfffdf9 } else { 0x432d26 }))
-                                .child(if id=="start_main" && self.flow.reviewing && self.cancel.is_some() { "停止審校" } else if id == "start_main" && self.cancel.is_some() { "停止翻譯" } else if id == "start_main" && self.starting { "準備中…" } else if id == "start_main" && self.should_offer_film() { "2 上網查片名再翻" } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯"} else { label })
+                                .child(if id == "start_main" && self.workflow_state(pending, issues) == gui_studio::WorkflowState::Cancelling { "正在取消".to_string() } else if id == "start_main" && self.cancel.is_some() { "取消任務".to_string() } else if id == "start_main" && self.starting { "準備中…".to_string() } else if id == "start_main" && pending > 0 && pending < count && (self.project.original_baseline.is_some() || !self.project.settings.advanced.review_v9 || self.project.glossary.complete) { self.workflow_state(pending, issues).action(pending) } else if id == "start_main" && self.should_offer_film() { "2 上網查片名再翻".to_string() } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯".to_string()} else if id == "start_main" { workbench_start_label(count, pending, self.project.smart_checkpoint.is_some()).to_string() } else { label.to_string() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if id == "start_main" {
-                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在停止，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { if this.should_offer_film() { this.find_film(cx); } else { this.start(false, cx); } }
+                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { if this.should_offer_film() { this.find_film(cx); } else { this.start(false, cx); } }
                                     } else {
                                         this.action(id, cx);
                                     }
@@ -2875,13 +3230,13 @@ impl Render for Studio {
                                     }))
                             }))
                             .child(div().flex().flex_wrap().gap_1().child("審校方式").children(
-                                [("第四版 快速", 4), ("第五版 仔細核對", 5), ("第六版 逐句核對", 6), ("第七版 連著看", 7), ("第八版 嚴格核對", 8), ("第九版 先對名字", 9), ("第十版 看懂再翻", 10), ("第十一版 智慧審校", 11)].into_iter().enumerate().map(|(i, (label, value))| {
+                                [("第四版 快速", 4), ("第五版 仔細核對", 5), ("第六版 逐句核對", 6), ("第七版 連著看", 7), ("第八版 嚴格核對", 8), ("第九版 先對名字", 9), ("第十一版 智慧審校", 11)].into_iter().enumerate().map(|(i, (label, value))| {
                                     div().id(("review_version", i)).px_2().rounded_md().cursor_pointer()
                                         .bg(rgb(if self.project.settings.advanced.review_version() == value { 0xffe7cd } else { 0xfffdf9 }))
                                         .child(label).on_click(cx.listener(move |this, _, _, cx| {
                                             if this.cancel.is_none() && !this.starting && this.project.settings.advanced.review_version() != value {
                                                 this.undo = Some(this.project.clone());
-                                                this.project.settings.advanced.select_review(value);
+                                                select_gui_review(&mut this.project, value);
                                                 this.revision += 1;
                                                 cx.notify();
                                             }
@@ -2894,7 +3249,7 @@ impl Render for Studio {
                                         if this.cancel.is_none() && !this.starting { this.project.settings.advanced.smart_concurrency = n; this.revision += 1; cx.notify(); }
                                     }))
                             }))))
-                            .child(div().text_sm().child(if self.project.settings.advanced.review_v10 { "先看前後句，再對照誰做了什麼。快速模式會跳過第二次核對。" } else if self.project.settings.advanced.review_v9 { "開始翻譯會先找出名詞。只要確認有疑問的詞，翻完再核對一次。" } else if self.project.settings.advanced.review_v8 { "先對照詞表，再看修改前後。兩次都認同才推薦，沒把握的留給你看。" } else if self.project.settings.advanced.review_v7 { "連著前後句看誰做了什麼，漏掉的修改再看一次。存字幕時轉成臺灣繁體。" } else if self.project.settings.advanced.review_v6 { "分開看每句，有關連的句子一起改。難句再多想一步。簡繁都能審，存字幕時由 OpenCC 轉成臺灣繁體。" } else { "自動思考會依難度調整；手動設定優先。切換方式會作廢舊建議。" }))
+                            .child(div().text_sm().child(if self.project.settings.advanced.review_v11 { "先分辨風險，再依需要核對譯文；無法確認的留給你看。" } else if self.project.settings.advanced.review_v10 { "先看前後句，再對照誰做了什麼。快速模式會跳過第二次核對。" } else if self.project.settings.advanced.review_v9 { "開始翻譯會先找出名詞。只要確認有疑問的詞，翻完再核對一次。" } else if self.project.settings.advanced.review_v8 { "先對照詞表，再看修改前後。兩次都認同才推薦，沒把握的留給你看。" } else if self.project.settings.advanced.review_v7 { "連著前後句看誰做了什麼，漏掉的修改再看一次。存字幕時轉成臺灣繁體。" } else if self.project.settings.advanced.review_v6 { "分開看每句，有關連的句子一起改。難句再多想一步。簡繁都能審，存字幕時由 OpenCC 轉成臺灣繁體。" } else { "自動思考會依難度調整；手動設定優先。切換方式會作廢舊建議。" }))
                             .child(div().flex().flex_wrap().gap_1().child("溫度").children(
                                 [("預設", None), ("0", Some(0.0)), ("0.2", Some(0.2)), ("0.6", Some(0.6)), ("1.0", Some(1.0))].into_iter().enumerate().map(|(i, (label, value))| {
                                     div().id(("temperature", i)).px_2().rounded_md().cursor_pointer()
@@ -2928,13 +3283,13 @@ impl Render for Studio {
             ))
             .when(self.show_tools && self.show_tuning, |view| view.child(div().mx_4().text_sm().child("模型參數區可向下捲動，查看更多設定。")))
             .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("審校流程").children(
-                [(10u8, "第十版"), (11, "智慧審校")].into_iter().map(|(version, label)| {
+                [(11u8, "智慧審校")].into_iter().map(|(version, label)| {
                     div().id(("quick_review_version", version as usize)).cursor_pointer().px_2().py_1().rounded_md()
                         .bg(rgb(if self.project.settings.advanced.review_version() == version { 0xffe7cd } else { 0xf4e6d5 }))
                         .child(label).on_click(cx.listener(move |this, _, _, cx| {
                             if this.cancel.is_none() && !this.starting && (this.project.settings.advanced.review_version() != version || this.project.settings.advanced.v11.quality > 0) {
                                 this.undo = Some(this.project.clone());
-                                this.project.settings.advanced.select_review(version);
+                                select_gui_review(&mut this.project, version);
                                 this.project.settings.advanced.v11.quality = 0;
                                 this.flow.begin();
                                 this.revision += 1;
@@ -2951,7 +3306,7 @@ impl Render for Studio {
                         .bg(rgb(if self.project.settings.advanced.v11.quality == quality { 0xffe7cd } else { 0xf4e6d5 }))
                         .child(label).on_click(cx.listener(move |this, _, _, cx| {
                             if this.cancel.is_none() && !this.starting && !this.project.settings.advanced.review_v11 {
-                                this.project.settings.advanced.v11.quality = quality;
+                                select_story_quality(&mut this.project, quality);
                                 this.revision += 1;
                                 cx.notify();
                             }
@@ -2966,7 +3321,7 @@ impl Render for Studio {
                             this.revision += 1; cx.notify();
                         }
                     }))
-            }))).child(div().text_sm().child(if self.project.settings.advanced.v11.quality == 0 && self.project.settings.advanced.review_v10 { "先核對名詞，再看前後文。" } else if self.project.settings.advanced.v11.semantic { "先比較多版，再讀前後文找錯誤、改口語；平手保留原稿。" } else if self.project.settings.advanced.v11.ranked { "再翻兩版，換順序比兩次。意見不同就留原句。" } else if self.project.settings.advanced.v11.independent { "不看初稿再譯，比較新舊，不全覆寫。" } else if self.project.settings.advanced.v11.deep { "逐句核對前後譯文。" } else { "整段查看並找出問題。" })))
+            }))).child(div().text_sm().child(if self.project.settings.advanced.review_v11 { "先分辨風險，再依需要核對譯文。" } else if self.project.settings.advanced.v11.quality == 0 && self.project.settings.advanced.review_v10 { "先核對名詞，再看前後文。" } else if self.project.settings.advanced.v11.semantic { "先比較多版，再讀前後文找錯誤、改口語；平手保留原稿。" } else if self.project.settings.advanced.v11.ranked { "再翻兩版，換順序比兩次。意見不同就留原句。" } else if self.project.settings.advanced.v11.independent { "不看初稿再譯，比較新舊，不全覆寫。" } else if self.project.settings.advanced.v11.deep { "逐句核對前後譯文。" } else { "整段查看並找出問題。" })))
             .when(!self.project.v11.pending.is_empty() || !self.project.v11.conflicts.is_empty(), |view| view.child(div().mx_4().id("v11_pending").cursor_pointer().child(format!("{} 項待確認，點此查看", self.project.v11.pending.len() + self.project.v11.conflicts.len())).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(index) = this.project.v11.pending.first().copied().or_else(|| this.project.v11.conflicts.first().map(|item| item.id)).and_then(|id| this.project.cues.iter().position(|cue| cue.id == id)) { this.selected = index; this.filter = false; this.issue_filter = false; this.show_v11_changes = true; cx.notify(); }
             }))))
@@ -3045,7 +3400,7 @@ impl Render for Studio {
                                 sidebar.child(
                                     div()
                                         .text_sm()
-                                        .child("快速：先翻再看；標準：兼顧速度與品質；風險：優先檢查可疑句；智慧：依內容挑選；完整：每句都檢查；手動：自己決定。切換後下一批生效。"),
+                                        .child(if self.project.settings.advanced.hybrid_draft { "混合初翻使用原版程式，固定本機 127.0.0.1:8080、溫度 0.2；下方選項影響審校，不改變原版初翻。" } else { "快速：先翻再看；標準：兼顧速度與品質；風險：優先檢查可疑句；智慧：依內容挑選；完整：每句都檢查；手動：自己決定。切換後下一批生效。" }),
                                 )
                             })
                             .when(self.show_modes, |sidebar| {
@@ -3720,6 +4075,8 @@ fn main() {
                                 .map_err(|e| e.to_string())
                                 .and_then(|text| srt::parse(&text))
                                 .map(|cues| Project {
+                                    original_baseline: new_baseline(&cues),
+                                    original_path: Some(path.to_string_lossy().into_owned()),
                                     cues,
                                     ..new_gui_project()
                                 })
@@ -3727,7 +4084,8 @@ fn main() {
                             engine::load(path)
                         };
                         match loaded {
-                            Ok(project) => {
+                            Ok(mut project) => {
+                                migrate_v10_project(&mut project);
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let chars: Vec<char> = name.chars().collect();
                                 let name = if chars.len() > 32 {
@@ -3746,6 +4104,7 @@ fn main() {
                     }
                     None => (None, "準備好了".into()),
                 };
+                let initial_video = initial.as_ref().and_then(recover_video_source);
                 let no_file = initial.is_none();
                 let file_title = if no_file {
                     "尚未開啟字幕".to_string()
@@ -3770,12 +4129,14 @@ fn main() {
                         } else {
                             gui_journey::Journey::Ready
                         },
-                        video_source: None,
+                        video_source: initial_video,
                         original_path: if no_file { None } else { original_path },
                         saved_project: initial
                             .as_ref()
                             .and_then(|project| serde_json::to_string(project).ok()),
                         draft_prompt: false,
+                        final_review: None,
+                        critic_cache: Default::default(),
                         track_menu: false,
                         output_path: None,
                         preview_frame: None,
@@ -3793,6 +4154,7 @@ fn main() {
                         show_tools: false,
                         show_modes: false,
                         show_tuning: false,
+                        settings_tip: None,
                         show_v11_changes: false,
                         no_file,
                         file_title,
@@ -3820,6 +4182,50 @@ fn main() {
                         studio.project.settings.endpoint = endpoint;
                         studio.project.settings.model = "mock".into();
                     }
+                    #[cfg(test)]
+                    if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
+                        let cues = vec![subtitle_crew::model::Cue {
+                            id: 1, start_ms: 1000, end_ms: 3000,
+                            original: "A synthetic subtitle for testing the hybrid route.".into(),
+                            ..Default::default()
+                        }];
+                        studio.project.cues = cues.clone();
+                        studio.project.original_baseline = Some(cues);
+                        studio.project.settings.endpoint = LOCAL_ENDPOINT.into();
+                        studio.project.glossary.scanned = 1;
+                        studio.project.glossary.complete = true;
+                        studio.no_file = false;
+                        studio.show_settings = true;
+                        studio.show_tuning = true;
+                        eprintln!("SMOKE_HYBRID_SETTINGS");
+                    }
+                    #[cfg(test)]
+                    if std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some() {
+                        let cues: Vec<subtitle_crew::model::Cue> = (0..3).map(|i| subtitle_crew::model::Cue {
+                            id: i + 1, start_ms: 1000 + i as u64 * 3000, end_ms: 3000 + i as u64 * 3000,
+                            original: "Who brought the package back? I need to know what happened before we decide.".into(),
+                            translation: "是誰把包裹帶回來？我們決定之前，需要先弄清楚發生了什麼事。".into(),
+                            ..Default::default()
+                        }).collect();
+                        studio.project.cues = cues.clone();
+                        studio.project.original_baseline = Some(cues.clone());
+                        studio.project.video_fps = Some((24, 1));
+                        studio.project.glossary.complete = true;
+                        let rendered = subtitle_crew::final_review::render(&studio.project).unwrap();
+                        studio.project.independent_review = Some(rendered.iter().map(|cue| subtitle_crew::final_review::IndependentRow {
+                            id: cue.id, time: srt::export(std::slice::from_ref(cue), false).lines().nth(1).unwrap().into(),
+                            grade: if cue.id == 1 { "存疑" } else { "可用" }.into(), original: cue.original.clone(), translation: cue.translation.clone(),
+                            note: if cue.id == 1 { "模擬模型理由不應在盲表出現" } else { "" }.into(), status: "無候選".into(), candidate: String::new(), hint: String::new(),
+                        }).collect());
+                        let mut outcome = subtitle_crew::smart::Outcome::default();
+                        outcome.counts.total = cues.len(); outcome.counts.completed = cues.len();
+                        outcome.routes = cues.iter().map(|c| (c.id, "low".into())).collect();
+                        studio.project.smart_audit_snapshot = Some(subtitle_crew::blind_audit::Snapshot {
+                            settings_digest: subtitle_crew::final_review::fingerprint(&serde_json::to_vec(&studio.project.settings).unwrap()), cues, outcome,
+                        });
+                        studio.no_file = false;
+                        studio.open_final_review(cx);
+                    }
                     studio.restore_review();
                     #[cfg(not(test))]
                     if fresh {
@@ -3839,6 +4245,46 @@ fn main() {
 mod gui_tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn reload_video_without_track_does_not_choose_subtitles() {
+        let path =
+            std::env::temp_dir().join(format!("subtitle-video-source-{}", std::process::id()));
+        fs::write(&path, b"synthetic").unwrap();
+        let project = Project {
+            video_path: Some(path.to_string_lossy().into_owned()),
+            video_track: None,
+            ..Default::default()
+        };
+        let restored: Project =
+            serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        let source = recover_video_source(&restored).unwrap();
+        assert!(source.1.is_empty());
+        assert_eq!(source.2, usize::MAX);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saved_project_never_overwrites_its_video_even_without_original_argument() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("subtitle-protected-video-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mkv");
+        let alias = dir.join("alias.mkv");
+        fs::write(&video, b"synthetic video").unwrap();
+        symlink(&video, &alias).unwrap();
+        let project = Project {
+            video_path: Some(video.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let restored: Project =
+            serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        assert!(save_progress(video.to_str().unwrap(), None, &restored).is_err());
+        assert!(save_progress(alias.to_str().unwrap(), None, &restored).is_err());
+        assert_eq!(fs::read(&video).unwrap(), b"synthetic video");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn saved_snapshot_tracks_persistent_changes_and_protects_original() {
@@ -3881,7 +4327,12 @@ mod gui_tests {
     fn new_gui_defaults_do_not_change_legacy_settings() {
         let project = new_gui_project();
         let settings = &project.settings.advanced;
-        assert!(settings.review_v10 && settings.review_v9 && settings.enable_memory);
+        assert!(
+            settings.review_v11
+                && settings.review_v10
+                && settings.review_v9
+                && settings.enable_memory
+        );
         assert_eq!(settings.mode, Mode::Full);
         assert_eq!(settings.translation_mode, Some(Mode::Standard));
         assert_eq!(settings.tuning.temperature, Some(0.2));
@@ -3902,6 +4353,78 @@ mod gui_tests {
             .unwrap()
             .get("translation_mode")
             .is_none());
+    }
+
+    #[test]
+    fn legacy_v10_migration_preserves_work_and_requires_smart_review() {
+        let mut project = new_gui_project();
+        project.settings.advanced.select_review(10);
+        project.cues.push(Cue {
+            id: 1,
+            original: "hello".into(),
+            translation: "你好".into(),
+            locked: true,
+            version: 3,
+            ..Default::default()
+        });
+        project.review_session.needs_resume = false;
+        let before = serde_json::to_value(&project.cues).unwrap();
+        migrate_v10_project(&mut project);
+        assert_eq!(project.settings.advanced.review_version(), 11);
+        assert_eq!(project.settings.advanced.v11.quality, 0);
+        assert!(project.review_session.needs_resume);
+        assert_eq!(serde_json::to_value(&project.cues).unwrap(), before);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut loaded: Project = serde_json::from_str(&saved).unwrap();
+        migrate_v10_project(&mut loaded);
+        assert!(loaded.review_session.needs_resume);
+        assert_eq!(serde_json::to_value(&loaded.cues).unwrap(), before);
+        let mut story = new_gui_project();
+        story.settings.advanced.select_review(10);
+        story.settings.advanced.v11.quality = 1;
+        migrate_v10_project(&mut story);
+        assert_eq!(story.settings.advanced.v11.quality, 1);
+        assert!(!story.review_session.needs_resume);
+    }
+
+    #[test]
+    fn smart_switch_preserves_legacy_pending_and_never_returns_to_v10() {
+        let mut project = new_gui_project();
+        project.settings.advanced.select_review(10);
+        project.settings.advanced.v11.quality = 1;
+        project.cues.push(Cue {
+            id: 1,
+            translation: "譯文".into(),
+            ..Default::default()
+        });
+        let unit = qa::session::UnitResult {
+            ids: vec![1],
+            prompt: "old".into(),
+            model: "model".into(),
+            succeeded: true,
+            audit: vec![],
+            pending: vec![1],
+            suggestions: vec![],
+        };
+        project.review_session.units.push(unit.clone());
+        select_story_quality(&mut project, 0);
+        assert_eq!(
+            engine::flow_route(&project.settings.advanced),
+            engine::FlowRoute::Smart
+        );
+        assert!(project.review_session.needs_resume);
+        let mut next = unit;
+        next.prompt = "new".into();
+        next.pending.clear();
+        record_smart_suggestion(&mut project.review_session, next.clone());
+        record_smart_suggestion(&mut project.review_session, next);
+        assert_eq!(project.review_session.units.len(), 2);
+        assert_eq!(project.review_session.units[0].pending, vec![1]);
+        let mut older = new_gui_project();
+        older.settings.advanced.select_review(9);
+        older.settings.advanced.v11.quality = 1;
+        select_story_quality(&mut older, 0);
+        assert_eq!(older.settings.advanced.review_version(), 9);
     }
 
     #[test]
@@ -3946,6 +4469,27 @@ mod gui_tests {
     }
 
     #[test]
+    fn workbench_resumes_smart_review_only_when_translation_is_complete() {
+        let mut cues = vec![Cue {
+            id: 1,
+            translation: "譯文".into(),
+            ..Default::default()
+        }];
+        assert!(resume_smart_only(false, true, &cues));
+        assert!(!resume_smart_only(true, true, &cues));
+        assert!(!resume_smart_only(false, false, &cues));
+        cues.push(Cue {
+            id: 2,
+            translation: " ".into(),
+            ..Default::default()
+        });
+        assert!(!resume_smart_only(false, true, &cues));
+        assert_eq!(workbench_start_label(2, 1, true), "2 只補未翻句");
+        assert_eq!(workbench_start_label(2, 0, true), "2 接續審校");
+        assert_eq!(workbench_start_label(2, 2, false), "2 翻成繁中  →");
+    }
+
+    #[test]
     fn job_updates_follow_versions_without_overwriting_edits() {
         let mut project = Project::default();
         project.cues.push(Cue {
@@ -3958,15 +4502,26 @@ mod gui_tests {
             &mut versions,
             1,
             "first".into(),
-            None
+            None,
+            false
         ));
         assert!(apply_job_result(
             &mut project,
             &mut versions,
             1,
             "better".into(),
-            Some(2)
+            Some(2),
+            false
         ));
+        assert!(!apply_job_result(
+            &mut project,
+            &mut versions,
+            1,
+            "cancelled".into(),
+            Some(3),
+            true
+        ));
+        assert_eq!(project.cues[0].translation, "better");
         assert!(engine::apply_translation(
             &mut project,
             1,
@@ -3978,14 +4533,16 @@ mod gui_tests {
             &mut versions,
             1,
             "late".into(),
-            Some(3)
+            Some(3),
+            false
         ));
         assert!(!apply_job_result(
             &mut project,
             &mut versions,
             1,
             "later".into(),
-            None
+            None,
+            false
         ));
         assert_eq!(project.cues[0].translation, "human");
     }
@@ -4150,6 +4707,8 @@ mod gui_tests {
             ids: vec![1],
             prompt: "old".into(),
             model: "model".into(),
+            audit: vec![],
+            pending: vec![],
             succeeded: false,
             suggestions: vec![qa::ai::Suggestion {
                 cue_id: 1,
@@ -4259,6 +4818,31 @@ mod gui_tests {
         project.cues[1].version = u64::MAX;
         assert!(stage_v5(&project, &suggestions).is_none());
         assert_eq!(project.cues[0].translation, "你好");
+    }
+
+    #[test]
+    fn hybrid_endpoint_is_checked_before_initial_scan() {
+        assert!(hybrid_endpoint_allowed(true, false, LOCAL_ENDPOINT));
+        assert!(!hybrid_endpoint_allowed(
+            true,
+            false,
+            "https://cloud.example/v1/chat/completions"
+        ));
+        assert!(!hybrid_endpoint_allowed(
+            true,
+            false,
+            "http://127.0.0.1:34567/v1/chat/completions"
+        ));
+        assert!(hybrid_endpoint_allowed(
+            false,
+            false,
+            "https://cloud.example/v1/chat/completions"
+        ));
+        assert!(hybrid_endpoint_allowed(
+            true,
+            true,
+            "https://cloud.example/v1/chat/completions"
+        ));
     }
 
     #[test]

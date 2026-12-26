@@ -2,6 +2,11 @@ use super::*;
 use crate::gui_journey::Journey;
 use gpui::{FontWeight, SharedString, Stateful};
 
+fn first_editable_untranslated(cues: &[subtitle_crew::model::Cue]) -> Option<usize> {
+    cues.iter()
+        .position(|cue| !cue.locked && cue.translation.trim().is_empty())
+}
+
 fn primary(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
@@ -14,6 +19,40 @@ fn primary(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
         .text_center()
         .font_weight(FontWeight::BOLD)
         .child(label.into())
+}
+
+#[cfg(test)]
+fn working_status(
+    active: bool,
+    stopping: bool,
+    stopped: bool,
+    error: bool,
+    retry_review: bool,
+) -> &'static str {
+    if active {
+        if stopping {
+            "●  正在取消"
+        } else {
+            "●  正在處理"
+        }
+    } else if stopped {
+        "●  已取消，進度已保留"
+    } else if error {
+        "●  工作需要處理"
+    } else if retry_review {
+        "●  審校未完成"
+    } else {
+        "●  等待下一步"
+    }
+}
+
+fn working_message(active: bool, pending: usize, failed: bool, status: &str) -> String {
+    if !active && pending > 0 && failed {
+        let reason = status.replace("請重新審校", "補翻後再續審");
+        format!("{reason} 已保留進度，可重試或手動修改剩餘 {pending} 句。")
+    } else {
+        status.into()
+    }
 }
 
 impl Studio {
@@ -211,14 +250,22 @@ impl Studio {
         self.journey_quality();
         let issues = self.issue_cache.as_ref().map_or(0, |(_, ids)| ids.len());
         let display = self.studio_display(pending, issues);
+        let state = self.workflow_state(pending, issues);
         let active = self.starting || self.cancel.is_some();
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
+        let retry_review = state == crate::gui_studio::WorkflowState::Blocked
+            && pending == 0
+            && self.review_incomplete();
         let percent = display
             .fraction
             .map(|value| format!("{}%", (value * 100.).floor() as usize));
         let wait = self
             .flow
             .waiting_since
-            .filter(|_| active)
+            .filter(|_| active && !stopping)
             .map(|at| format!("等待模型回覆 {} 秒，無需操作", at.elapsed().as_secs()));
         div()
             .w_full()
@@ -234,29 +281,36 @@ impl Studio {
                         div()
                             .text_2xl()
                             .font_weight(FontWeight::BOLD)
-                            .child(display.title),
+                            .child(if retry_review {
+                                "審校尚未完成"
+                            } else {
+                                display.title
+                            }),
                     )
-                    .child(div().text_sm().text_color(rgb(0xad452a)).child(
-                        if self.flow.error.is_some() {
-                            "●  工作需要處理"
-                        } else if self.flow.stopped {
-                            "●  已暫停"
-                        } else {
-                            "●  正在處理"
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child(format!("●  {}", state.status())),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x6b584e))
-                            .child(display.count),
-                    )
+                    .child(div().text_sm().text_color(rgb(0x6b584e)).child(
+                        if retry_review
+                            && super::gui_journey::failed_review_groups(&self.project) > 0
+                        {
+                            format!(
+                                "{} 組審校未完成",
+                                super::gui_journey::failed_review_groups(&self.project)
+                            )
+                        } else {
+                            display.count
+                        },
+                    ))
                     .when_some(percent, |row, value| {
                         row.child(
                             div()
@@ -271,7 +325,26 @@ impl Studio {
                 div()
                     .text_sm()
                     .text_color(rgb(0x6b584e))
-                    .child(wait.unwrap_or_else(|| self.status.clone())),
+                    .child(wait.unwrap_or_else(|| {
+                        if stopping {
+                            "正在取消，已完成的進度會保留".into()
+                        } else if !active && self.flow.stopped {
+                            "已取消，已完成的進度已保留，可以繼續".into()
+                        } else if retry_review && self.flow.error.is_none() && !self.job_error {
+                            "審校尚未完成，請重試未完成的組別".into()
+                        } else {
+                            working_message(
+                                active,
+                                pending,
+                                self.flow.error.is_some() || self.job_error,
+                                if !active && pending > 0 {
+                                    self.flow.error.as_deref().unwrap_or(&self.status)
+                                } else {
+                                    &self.status
+                                },
+                            )
+                        }
+                    })),
             )
             .when_some(display.fraction, |panel, value| {
                 panel.child(
@@ -299,7 +372,17 @@ impl Studio {
                         .border_color(rgb(0xead9c8))
                         .px_4()
                         .py_2()
-                        .child("暫停工作")
+                        .child(
+                            if self
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                "正在取消，進度會保留"
+                            } else {
+                                "取消任務"
+                            },
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(cancel) = &this.cancel {
                                 cancel.store(true, Ordering::Relaxed);
@@ -309,44 +392,65 @@ impl Studio {
                 )
             })
             .when(
-                !active && !self.project.glossary.pending.is_empty(),
-                |panel| {
-                    panel.child(
-                        primary("journey_names", "核對名詞 →")
-                            .on_click(cx.listener(|this, _, _, cx| this.action("glossary", cx))),
-                    )
-                },
-            )
-            .when(
                 !active
-                    && self.project.glossary.pending.is_empty()
                     && (pending > 0
                         || self.flow.error.is_some()
                         || self.flow.stopped
                         || self.job_error
+                        || self.review_incomplete()
                         || self.flow.review_restart_needed
                         || self.project.review_session.needs_resume),
                 |panel| {
-                    panel.child(
-                        primary(
-                            "journey_resume",
-                            if pending > 0 {
-                                format!("繼續翻譯剩餘 {pending} 句")
-                            } else {
-                                "重新審校".to_string()
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    panel.child(primary("journey_resume", state.action(pending)).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if pending > 0 {
                                 this.start(false, cx);
                             } else {
-                                this.start_job(false, true, cx);
+                                this.start_full_review(false, cx);
                             }
                             cx.notify();
-                        })),
+                        }),
+                    ))
+                },
+            )
+            .when(
+                !active
+                    && pending > 0
+                    && (self.flow.error.is_some() || self.job_error)
+                    && first_editable_untranslated(&self.project.cues).is_some(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .id("journey_manual_edit")
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child("手動修改 ›")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(index) = first_editable_untranslated(&this.project.cues)
+                                {
+                                    this.selected = index;
+                                    this.open_editor("edit", cx);
+                                }
+                                cx.notify();
+                            })),
                     )
                 },
             )
+            .when(retry_review, |panel| {
+                panel.child(
+                    div()
+                        .id("journey_review_edit")
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(0xad452a))
+                        .child("開啟專業編輯")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.journey = Journey::Workbench;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("toggle_preview")
@@ -567,7 +671,7 @@ impl Studio {
             )
     }
 
-    fn journey_decide(&mut self, accept: bool) {
+    pub(super) fn journey_decide(&mut self, accept: bool) {
         if self.project.settings.advanced.review_v5 {
             self.decide_v5(accept);
             if std::env::var_os("SUBTRANS_JOURNEY_SMOKE").is_some() {
@@ -654,6 +758,61 @@ impl Studio {
 mod tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn manual_edit_selects_first_unlocked_missing_translation() {
+        let cues = vec![
+            Cue {
+                locked: true,
+                ..Default::default()
+            },
+            Cue {
+                translation: "已有譯文".into(),
+                ..Default::default()
+            },
+            Cue::default(),
+        ];
+        assert_eq!(first_editable_untranslated(&cues), Some(2));
+        assert_eq!(first_editable_untranslated(&cues[..2]), None);
+    }
+
+    #[test]
+    fn working_status_prioritizes_running_and_cancellation() {
+        assert_eq!(working_status(true, true, true, true, true), "●  正在取消");
+        assert_eq!(working_status(true, false, true, true, true), "●  正在處理");
+        assert_eq!(
+            working_status(false, false, true, true, true),
+            "●  已取消，進度已保留"
+        );
+        assert_eq!(
+            working_status(false, false, false, true, true),
+            "●  工作需要處理"
+        );
+        assert_eq!(
+            working_status(false, false, false, false, true),
+            "●  審校未完成"
+        );
+        assert_eq!(
+            working_status(false, false, false, false, false),
+            "●  等待下一步"
+        );
+    }
+
+    #[test]
+    fn missing_translation_takes_priority_over_review_retry_message() {
+        let message = working_message(false, 7, true, "部分字幕審校失敗，請重新審校");
+        assert!(message.contains("重試或手動修改剩餘 7 句"));
+        assert!(message.contains("已保留進度"));
+        assert!(message.contains("部分字幕審校失敗"));
+        assert!(message.contains("補翻後再續審"));
+        assert!(!message.contains("請重新審校"));
+        for error in ["API 認證失敗", "額度不足", "混合初翻失敗"] {
+            assert!(working_message(false, 7, true, error).contains(error));
+        }
+        assert_eq!(working_message(false, 0, true, "重新審校"), "重新審校");
+        assert_eq!(working_message(true, 7, true, "處理中"), "處理中");
+        assert_eq!(working_message(false, 7, false, "連線失敗"), "連線失敗");
+    }
 
     #[test]
     fn manual_edits_clear_only_the_changed_suggestion() {

@@ -6,6 +6,24 @@ use std::{
 };
 
 #[test]
+fn removed_v10_option_fails_before_accessing_input() {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let example = target.join("debug/examples/acceptance");
+    if !example.exists() {
+        eprintln!("SKIP: build examples before the acceptance test");
+        return;
+    }
+    let output = Command::new(example)
+        .env("SUBTRANS_REVIEW_V10", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("smart_film"));
+}
+
+#[test]
 fn synthetic_run_resumes_and_rejects_changed_input() {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
@@ -213,5 +231,84 @@ fn retries_only_failed_review_and_missing_translation() {
     assert!(!run().success());
     server.kill().unwrap();
     server.wait().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn semantic_check_cli_is_deterministic_and_offline() {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let executable = target.join("debug/examples/semantic_check");
+    assert!(
+        executable.exists(),
+        "build the semantic_check example first"
+    );
+    let root = std::env::temp_dir().join(format!(
+        "subtrans-semantic-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("source.srt");
+    let translated = root.join("translated.srt");
+    let cases = [
+        (
+            "The doctor is here.\n\n2\n00:00:03,000 --> 00:00:04,000\nYes, sir.",
+            "醫生來了。\n\n2\n00:00:03,000 --> 00:00:04,000\n是，長官。",
+            2,
+            Some("semantic_address"),
+        ),
+        (
+            "I understand.",
+            "我明白，別再提了。",
+            2,
+            Some("semantic_addition"),
+        ),
+        (
+            "If you wish to continue, take some food.",
+            "如果你想吃三份，就繼續。",
+            2,
+            Some("semantic_intent"),
+        ),
+        ("Hello.", "你好。", 0, None),
+        ("Hello.", "", 1, None),
+    ];
+    for (original, translation, expected_exit, expected_code) in cases {
+        fs::write(
+            &source,
+            format!("1\n00:00:01,000 --> 00:00:02,000\n{original}\n"),
+        )
+        .unwrap();
+        fs::write(
+            &translated,
+            format!("1\n00:00:01,000 --> 00:00:02,000\n{translation}\n"),
+        )
+        .unwrap();
+        let run = || {
+            Command::new(&executable)
+                .arg(&source)
+                .arg(&translated)
+                .output()
+                .unwrap()
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first.status.code(), Some(expected_exit));
+        assert_eq!(second.status.code(), Some(expected_exit));
+        assert_eq!(first.stdout, second.stdout);
+        if expected_exit == 1 {
+            assert!(first.stdout.is_empty());
+        } else {
+            let findings: Vec<serde_json::Value> = serde_json::from_slice(&first.stdout).unwrap();
+            match expected_code {
+                Some(code) => assert!(findings.iter().any(|finding| finding["code"] == code)),
+                None => assert!(findings.is_empty()),
+            }
+        }
+    }
     fs::remove_dir_all(root).unwrap();
 }

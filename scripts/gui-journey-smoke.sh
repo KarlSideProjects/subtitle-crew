@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source scripts/gui-assertions.sh
 export SUBTRANS_JOURNEY_SMOKE=1
 cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/journey.log" 2>&1 &
 app=$!
 trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
 wait_event() {
     local event=$1 count=${2:-1} deadline=$((SECONDS + 40))
-    until (( $(grep -cF "$event" "$SMOKE_LOG/journey.log" || true) >= count )); do
+    local found
+    while :; do
+        found=$(gui_event_count "$SMOKE_LOG/journey.log" "$event") || exit 1
+        (( found >= count )) && break
         kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/journey.log" >&2; exit 1; }
         if (( SECONDS >= deadline )); then printf 'Timed out waiting for %s\n' "$event" >&2; exit 1; fi
         sleep .2
@@ -54,54 +58,60 @@ operation_recording=$!
 xdotool mousemove --window "$window" 1130 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS open'
 capture home-settings
+xdotool mousemove --window "$window" 299 296 click 1
+wait_event 'SMOKE_SETTINGS_HELP model true'
+capture settings-help
+xdotool mousemove --window "$window" 299 296 click 1
+wait_event 'SMOKE_SETTINGS_HELP model false'
+xdotool mousemove --window "$window" 280 342 click 1
+wait_event 'SMOKE_INLINE settings'
+# Clear only the form fields; cancel leaves the original settings untouched.
+xdotool mousemove --window "$window" 300 180 click 1 key ctrl+a BackSpace
+xdotool mousemove --window "$window" 300 225 click 1
+wait_event 'SMOKE_SETTINGS_HELP model_name true'
+xdotool mousemove --window "$window" 300 295 click 1 key ctrl+a BackSpace
+capture settings-input
+xdotool key Escape
 home_count=$(grep -cF 'SMOKE_JOURNEY home' "$SMOKE_LOG/journey.log")
 xdotool mousemove --window "$window" 1120 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS close'
 wait_event 'SMOKE_JOURNEY home' "$((home_count + 1))"
-xdotool mousemove --window "$window" 200 505 click 1
-wait_event 'SMOKE_JOURNEY_VERSION 11'
 capture home-v11
-xdotool mousemove --window "$window" 200 555 click 1
+xdotool mousemove --window "$window" 200 538 click 1
 wait_event 'SMOKE_JOURNEY ready'
 wait_event 'SMOKE_JOURNEY_READY_VERSION 11'
+sleep 3
 capture ready
 wait "$operation_recording"
 operation_recording=
-xdotool mousemove --window "$window" 200 523 click 1
-wait_event 'SMOKE_JOURNEY_VERSION 10'
-wait_event 'SMOKE_JOURNEY_READY_VERSION 10'
-capture ready-v10
 xdotool mousemove --window "$window" 1130 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS open' 2
 capture settings
 ready_count=$(grep -cF 'SMOKE_JOURNEY ready' "$SMOKE_LOG/journey.log")
-version_count=$(grep -cF 'SMOKE_JOURNEY_READY_VERSION 10' "$SMOKE_LOG/journey.log")
+version_count=$(grep -cF 'SMOKE_JOURNEY_READY_VERSION 11' "$SMOKE_LOG/journey.log")
 xdotool mousemove --window "$window" 1120 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS close' 2
 wait_event 'SMOKE_JOURNEY ready' "$((ready_count + 1))"
-wait_event 'SMOKE_JOURNEY_READY_VERSION 10' "$((version_count + 1))"
+wait_event 'SMOKE_JOURNEY_READY_VERSION 11' "$((version_count + 1))"
 capture ready-returned
-# Switch back to the smart workflow only after verifying both earlier selections.
-ready_v11_count=$(grep -cF 'SMOKE_JOURNEY_READY_VERSION 11' "$SMOKE_LOG/journey.log" || true)
-xdotool mousemove --window "$window" 200 558 click 1
-wait_event 'SMOKE_JOURNEY_VERSION 11' 2
-wait_event 'SMOKE_JOURNEY_READY_VERSION 11' "$((ready_v11_count + 1))"
 touch "$SUBTRANS_MOCK_JOURNEY_FILE"
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 12 -i "$DISPLAY+172,110" -t 15 -c:v mpeg4 "$SMOKE_LOG/journey-translation-operation.mp4" &
 translation_recording=$!
 kill -STOP "$SMOKE_MOCK_PID"
-xdotool mousemove --window "$window" 200 643 click 1
+xdotool mousemove --window "$window" 200 623 click 1
 wait_event 'SMOKE_JOURNEY working'
 wait_event 'SMOKE_JOURNEY_STAGE glossary'
 capture glossary
 kill -CONT "$SMOKE_MOCK_PID"
-wait_event 'SMOKE_INLINE confirm_names'
-sleep .4
-xdotool windowfocus "$window" key ctrl+Return
+if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
+    wait_event 'SMOKE_INLINE confirm_names'
+    xdotool windowfocus "$window" key ctrl+Return
+fi
 wait_event 'SMOKE_JOURNEY_STAGE translating'
-xdotool mousemove --window "$window" 1140 96 click 1
+if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_INLINE confirm_names'; fi
+xdotool mousemove --window "$window" 1140 112 click 1
 wait_event 'SMOKE_FLOW_DETAILS closed'
-xdotool mousemove --window "$window" 1140 96 click 1
+xdotool mousemove --window "$window" 1140 112 click 1
 wait_event 'SMOKE_FLOW_DETAILS open'
 kill -STOP "$SMOKE_MOCK_PID"
 capture working
@@ -127,18 +137,49 @@ for stage in reviewing editing verifying; do
     kill -CONT "$SMOKE_MOCK_PID"
 done
 wait_event 'SMOKE_TRANSLATION_FINISHED'
+if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
 wait_event 'SMOKE_JOURNEY review'
 wait_event 'SMOKE_JOURNEY_ISSUES 1'
 capture review
-issues_count=$(grep -cF 'SMOKE_JOURNEY_ISSUES 1' "$SMOKE_LOG/journey.log" || true)
-xdotool mousemove --window "$window" 310 635 click 1
+issues_count=$(gui_event_count "$SMOKE_LOG/journey.log" 'SMOKE_JOURNEY_ISSUES 1')
+xdotool mousemove --window "$window" 310 651 click 1
 wait_event 'SMOKE_JOURNEY_DECIDE reject'
 wait_event 'SMOKE_JOURNEY_ISSUES 1' "$((issues_count + 1))"
 capture review-followup
-xdotool mousemove --window "$window" 200 586 click 1
+xdotool mousemove --window "$window" 200 602 click 1
+fi
 wait_event 'SMOKE_JOURNEY done'
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 15 -i "$DISPLAY+172,110" -t 3 -c:v mpeg4 "$SMOKE_LOG/journey-done.mp4"
 capture done
+if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
+    xdotool mousemove --window "$window" 510 385 click 1
+    wait_event 'SMOKE_STATION 4'
+    capture station
+    xdotool mousemove --window "$window" 744 255 click 1
+    wait_event 'SMOKE_METHOD prompt'
+    capture prompt
+    xdotool mousemove --window "$window" 812 255 click 1
+    wait_event 'SMOKE_METHOD rules'
+    capture rules
+    xdotool mousemove --window "$window" 666 255 click 1
+    wait_event 'SMOKE_METHOD overview'
+    xdotool mousemove --window "$window" 1103 190 click 1
+    wait_event 'SMOKE_STATION live'
+    xdotool mousemove --window "$window" 564 110 click 1
+    wait_event 'SMOKE_INSPECT Cues'
+    sleep .3
+    xdotool mousemove --window "$window" 520 223 click 1
+    wait_event 'SMOKE_INSPECT_CUE 1'
+    capture cues
+    xdotool mousemove --window "$window" 644 110 click 1
+    wait_event 'SMOKE_INSPECT Batches'
+    capture batches
+    xdotool mousemove --window "$window" 1078 174 click 1
+    wait_event 'SMOKE_INSPECT_FILTER model'
+    sleep .3
+    xdotool mousemove --window "$window" 480 110 click 1
+    wait_event 'SMOKE_INSPECT Route'
+fi
 python3 assets/cat/check_capture.py \
     "$SMOKE_LOG/journey-home.png" "$SMOKE_LOG/journey-home-small.png" \
     "$SMOKE_LOG/journey-ready.png" "$SMOKE_LOG/journey-ready-small.png" \
@@ -147,17 +188,33 @@ python3 assets/cat/check_capture.py \
     "$SMOKE_LOG/journey-reviewing.png" "$SMOKE_LOG/journey-reviewing-small.png" \
     "$SMOKE_LOG/journey-editing.png" "$SMOKE_LOG/journey-editing-small.png" \
     "$SMOKE_LOG/journey-verifying.png" "$SMOKE_LOG/journey-verifying-small.png" \
-    "$SMOKE_LOG/journey-review.png" "$SMOKE_LOG/journey-review-small.png" \
+    "${SUBTRANS_LEGACY_LOG:-$SMOKE_LOG}/journey-review.png" "${SUBTRANS_LEGACY_LOG:-$SMOKE_LOG}/journey-review-small.png" \
     "$SMOKE_LOG/journey-done.png" "$SMOKE_LOG/journey-done-small.png" \
     "$SMOKE_LOG/journey-working.mp4" "$SMOKE_LOG/journey-working-small.mp4" \
     "$SMOKE_LOG/journey-reviewing.mp4" "$SMOKE_LOG/journey-reviewing-small.mp4" \
     "$SMOKE_LOG/journey-editing.mp4" "$SMOKE_LOG/journey-editing-small.mp4" \
     "$SMOKE_LOG/journey-verifying.mp4" "$SMOKE_LOG/journey-verifying-small.mp4"
-xdotool mousemove --window "$window" 200 564 click 1
+xdotool mousemove --window "$window" 200 580 click 1
+if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
+    sleep 1
+    xdotool mousemove --window "$window" 270 18 click 1
+else
+    wait_event SMOKE_FINAL_REVIEW
+    capture final-review
+    xdotool mousemove --window "$window" 300 245 click 1
+    wait_event SMOKE_FINAL_SUGGESTION
+    xdotool mousemove --window "$window" 165 622 click 1
+    wait_event 'SMOKE_JOURNEY_DECIDE reject'
+    xdotool mousemove --window "$window" 55 724 click 1
+fi
 for n in {1..150}; do [[ -f "$SMOKE_TMP/journey-export.srt" ]] && break; sleep .2; done
 test -f "$SMOKE_TMP/journey-export.srt"
-wait_event 'SMOKE_JOURNEY exported'
+gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_JOURNEY exported'
 grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/journey-export.srt"
-grep -q '第二個測試 0' "$SMOKE_TMP/journey-export.srt"
-if grep -q 'SMOKE_FILM_LOOKUP' "$SMOKE_LOG/journey.log"; then exit 1; fi
+if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
+    grep -q '第二個測試 0' "$SMOKE_TMP/journey-export.srt"
+else
+    grep -q '模擬翻譯 0' "$SMOKE_TMP/journey-export.srt"
+fi
+gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILM_LOOKUP
 capture saved

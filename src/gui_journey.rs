@@ -1,6 +1,10 @@
 use super::*;
 use gpui::{ExternalPaths, FontWeight};
 
+pub(super) fn drag_window(_: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
+    window.start_window_move();
+}
+
 pub(super) const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
 pub(super) fn crew_logo() -> Div {
@@ -42,7 +46,7 @@ fn working_step(stage: crate::gui_cat::CatStage, pending: usize) -> usize {
     use crate::gui_cat::CatStage;
     match stage {
         CatStage::Glossary => 2,
-        CatStage::Reviewing if pending == 0 => 4,
+        CatStage::Reviewing => 4,
         CatStage::Editing | CatStage::Verifying if pending == 0 => 5,
         _ => 3,
     }
@@ -56,6 +60,33 @@ pub(super) fn completed_journey(pending: usize, issues: usize, failed: bool) -> 
     } else {
         Journey::Done
     }
+}
+
+fn review_incomplete(flow: &crate::gui_flow::Flow, project: &Project) -> bool {
+    flow.failed > 0
+        || flow.smart.failed > 0
+        || flow.review_restart_needed
+        || project.review_session.needs_resume
+        || project.smart_checkpoint.is_some()
+        || failed_review_groups(project) > 0
+}
+
+pub(super) fn failed_review_groups(project: &Project) -> usize {
+    if project.settings.advanced.review_v11 {
+        return 0;
+    }
+    project
+        .review_session
+        .units
+        .iter()
+        .filter(|unit| {
+            unit.needs_retry()
+                && unit
+                    .ids
+                    .iter()
+                    .any(|id| project.cues.iter().any(|cue| cue.id == *id && !cue.locked))
+        })
+        .count()
 }
 
 pub(super) fn suggested_filename(title: &str) -> String {
@@ -79,6 +110,10 @@ fn is_saved(exported: Option<u64>, revision: u64, has_path: bool) -> bool {
 }
 
 impl Studio {
+    pub(super) fn review_incomplete(&self) -> bool {
+        review_incomplete(&self.flow, &self.project)
+    }
+
     pub(super) fn current_journey(&mut self) -> Journey {
         if self.no_file {
             return Journey::Home;
@@ -87,7 +122,6 @@ impl Studio {
             || self.cancel.is_some()
             || self.flow.review_restart_needed
             || self.project.review_session.needs_resume
-            || !self.project.glossary.pending.is_empty()
         {
             return Journey::Working;
         }
@@ -99,8 +133,15 @@ impl Studio {
         let issues = self.issue_cache.as_ref().map_or(0, |(_, ids)| ids.len());
         completed_journey(
             pending,
-            issues,
-            self.flow.stopped || self.flow.error.is_some() || self.job_error,
+            if self.project.original_baseline.is_some() {
+                0
+            } else {
+                issues
+            },
+            self.flow.stopped
+                || self.flow.error.is_some()
+                || self.job_error
+                || self.review_incomplete(),
         )
     }
 
@@ -113,8 +154,11 @@ impl Studio {
             scene_width * 2. / 3.
         };
         let image_width = if compact_video { 135. } else { scene_width };
-        if self.journey == Journey::Review && self.current_journey() == Journey::Done {
-            self.journey = Journey::Done;
+        if matches!(
+            self.journey,
+            Journey::Review | Journey::Done | Journey::Working
+        ) {
+            self.journey = self.current_journey();
         }
         #[cfg(test)]
         if smoke_endpoint().is_some() {
@@ -129,6 +173,9 @@ impl Studio {
             eprintln!("SMOKE_JOURNEY {name}");
         }
         let (pending, _) = self.preview_cache.get(self.revision, &self.project.cues);
+        if !self.no_file {
+            self.journey_quality();
+        }
         let issues = self.issue_cache.as_ref().map_or(0, |(_, ids)| ids.len());
         let active = (self.starting || self.cancel.is_some())
             && !self.flow.stopped
@@ -142,15 +189,19 @@ impl Studio {
             Journey::Ready => (1, "ready"),
             Journey::Working => {
                 use crate::gui_cat::CatStage;
-                let step = working_step(display.stage, pending);
-                let name = match display.stage {
-                    CatStage::Glossary => "glossary",
-                    CatStage::Reviewing => "reviewing",
-                    CatStage::Editing => "editing",
-                    CatStage::Verifying => "verifying",
-                    _ => "translating",
-                };
-                (step, name)
+                if !active && pending == 0 && self.review_incomplete() {
+                    (4, "reviewing")
+                } else {
+                    let step = working_step(display.stage, pending);
+                    let name = match display.stage {
+                        CatStage::Glossary => "glossary",
+                        CatStage::Reviewing => "reviewing",
+                        CatStage::Editing => "editing",
+                        CatStage::Verifying => "verifying",
+                        _ => "translating",
+                    };
+                    (step, name)
+                }
             }
             Journey::Review => (5, "review"),
             Journey::Done => (6, "done"),
@@ -181,12 +232,16 @@ impl Studio {
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
+            Journey::Done if self.project.original_baseline.is_some() => "下一步：進入集中終審",
             Journey::Done => "下一步：儲存字幕",
-            Journey::Working if !self.project.glossary.pending.is_empty() && !active => {
-                "下一步：核對名詞"
+            Journey::Working if (self.flow.error.is_some() || self.job_error) && pending > 0 => {
+                "進度已保留，可重試或手動修改未翻句"
             }
             Journey::Working if self.flow.error.is_some() || self.flow.stopped => {
-                "下一步：接續工作"
+                "進度已保留，下一步：繼續未完成的部分"
+            }
+            Journey::Working if !active && pending == 0 && self.review_incomplete() => {
+                "下一步：重試未完成的審校"
             }
             Journey::Working => display.next,
             Journey::Workbench => "",
@@ -226,6 +281,12 @@ impl Studio {
                                     .font_weight(FontWeight::BOLD)
                                     .child("字幕小隊"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .on_mouse_down(gpui::MouseButton::Left, drag_window),
                     )
                     .child(
                         div()
@@ -285,6 +346,7 @@ impl Studio {
                     .flex_1()
                     .min_h_0()
                     .px_6()
+                    .pt_4()
                     .pb_4()
                     .flex()
                     .gap_4()
@@ -431,17 +493,23 @@ impl Studio {
                     .font_weight(FontWeight::BOLD)
                     .child(if saved {
                         "字幕已存檔！"
+                    } else if self.project.original_baseline.is_some() {
+                        "翻譯完成，準備終審"
                     } else if stale {
                         "翻譯已完成"
                     } else {
                         "太好了，全部確認好了！"
                     }),
             )
-            .child(div().text_sm().text_color(rgb(0x6b584e)).child(if stale {
-                "部分建議已過期，原譯保留；可重新審校。"
-            } else {
-                "字幕已準備好，可以另存新檔。"
-            }))
+            .child(div().text_sm().text_color(rgb(0x6b584e)).child(
+                if self.project.original_baseline.is_some() {
+                    "進入集中終審，核對技術檢查、獨立評讀、低風險盲審與看片後再匯出。"
+                } else if stale {
+                    "部分建議已過期，原譯保留；可重新審校。"
+                } else {
+                    "字幕已準備好，可以另存新檔。"
+                },
+            ))
             .child(
                 div()
                     .rounded_xl()
@@ -467,7 +535,11 @@ impl Studio {
                     .text_center()
                     .font_weight(FontWeight::BOLD)
                     .py_3()
-                    .child("儲存繁中字幕  ↓")
+                    .child(if self.project.original_baseline.is_some() {
+                        "進入集中終審"
+                    } else {
+                        "儲存繁中字幕  ↓"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.action("export", cx))),
             )
             .when(saved, |panel| {
@@ -530,7 +602,7 @@ mod tests {
         use crate::gui_cat::CatStage;
         assert_eq!(working_step(CatStage::Glossary, 4), 2);
         assert_eq!(working_step(CatStage::Translating, 4), 3);
-        assert_eq!(working_step(CatStage::Reviewing, 1), 3);
+        assert_eq!(working_step(CatStage::Reviewing, 1), 4);
         assert_eq!(working_step(CatStage::Reviewing, 0), 4);
         assert_eq!(working_step(CatStage::Editing, 0), 5);
         assert_eq!(working_step(CatStage::Verifying, 0), 5);
@@ -550,5 +622,59 @@ mod tests {
             "example.zh-TW.srt"
         );
         assert_eq!(suggested_filename(""), "字幕.zh-TW.srt");
+    }
+
+    #[test]
+    fn saved_review_failure_requires_retry_until_replaced_by_success() {
+        let mut flow = crate::gui_flow::Flow::default();
+        let mut project = Project::default();
+        project.cues.push(subtitle_crew::model::Cue {
+            id: 1,
+            ..Default::default()
+        });
+        assert!(!review_incomplete(&flow, &project));
+        flow.failed = 1;
+        assert!(review_incomplete(&flow, &project));
+        flow.failed = 0;
+        project
+            .review_session
+            .record(subtitle_crew::qa::session::UnitResult {
+                ids: vec![1],
+                prompt: "old".into(),
+                model: "test".into(),
+                succeeded: false,
+                suggestions: vec![],
+                audit: vec![],
+                pending: vec![],
+            });
+        let mut project: Project =
+            serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert!(review_incomplete(&flow, &project));
+        assert_eq!(failed_review_groups(&project), 1);
+        project.cues[0].locked = true;
+        assert!(!review_incomplete(&flow, &project));
+        project.cues[0].locked = false;
+        assert!(review_incomplete(&flow, &project));
+        project.settings.advanced.select_review(11);
+        project.review_session.needs_resume = true;
+        assert!(review_incomplete(&flow, &project));
+        project.review_session.needs_resume = false;
+        assert!(!review_incomplete(&flow, &project));
+        assert_eq!(project.review_session.units.len(), 1);
+        project.settings.advanced.select_review(10);
+        project
+            .review_session
+            .record(subtitle_crew::qa::session::UnitResult {
+                ids: vec![1],
+                prompt: "new".into(),
+                model: "test".into(),
+                succeeded: true,
+                suggestions: vec![],
+                audit: vec![],
+                pending: vec![],
+            });
+        assert!(!review_incomplete(&flow, &project));
+        project.review_session.needs_resume = true;
+        assert!(review_incomplete(&flow, &project));
     }
 }

@@ -37,6 +37,7 @@ pub struct TextInput {
     scroll_handle: ScrollHandle,
     reveal_cursor: bool,
     content: SharedString,
+    placeholder: Option<&'static str>,
     multiline: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -55,6 +56,7 @@ impl TextInput {
             scroll_handle: ScrollHandle::new(),
             reveal_cursor: true,
             content: value.into(),
+            placeholder: None,
             multiline,
             selected_range: end..end,
             selection_reversed: false,
@@ -64,6 +66,11 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    pub fn with_placeholder(mut self, placeholder: &'static str) -> Self {
+        self.placeholder = Some(placeholder);
+        self
     }
 
     pub fn value(&self) -> String {
@@ -763,6 +770,19 @@ impl Render for TextInput {
                     .p(px(6.))
                     .overflow_y_scroll()
                     .bg(white())
+                    .relative()
+                    .when(self.content.is_empty(), |view| {
+                        view.when_some(self.placeholder, |view, placeholder| {
+                            view.child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top(px(6.))
+                                    .text_color(rgb(0x88786d))
+                                    .child(placeholder),
+                            )
+                        })
+                    })
                     .child(TextElement { input: cx.entity() }),
             )
     }

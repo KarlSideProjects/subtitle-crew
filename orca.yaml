@@ -2,6 +2,9 @@ scripts:
   setup: &quick_check "python3 -B scripts/test_film_manifest.py && python3 -B scripts/test_film_report.py"
 setupAgentStartupPolicy: wait-for-setup
 commands:
+  - name: 續跑與取消快速檢查
+    command: ./scripts/test-resume.sh
+    description: 離線檢查續跑、取消及介面事件斷言，不啟動介面。
   - name: 快速檢查
     command: *quick_check
     description: 離線檢查影片任務清單與報告。

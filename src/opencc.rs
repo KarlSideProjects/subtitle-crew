@@ -5,6 +5,12 @@ use std::sync::OnceLock;
 static CONVERTER: OnceLock<Result<OpenCC, String>> = OnceLock::new();
 
 fn split_ambiguous_phrase(ch: char, tail: &str) -> bool {
+    if tail.starts_with("出獄") || tail.starts_with("出狱") {
+        return true;
+    }
+    if matches!(ch, '違' | '违') && tail.starts_with('背') {
+        return true;
+    }
     if ch == '家' {
         return tail.starts_with("俱樂部") || tail.starts_with("俱乐部");
     }
@@ -58,6 +64,10 @@ pub fn to_tw(text: &str) -> Result<String, String> {
             let end = start + ch.len_utf8();
             output.push_str(&converter.convert(&remaining[..end]));
             remaining = &remaining[end..];
+            if matches!(ch, '違' | '违') && remaining.starts_with('背') {
+                output.push('背');
+                remaining = &remaining['背'.len_utf8()..];
+            }
         }
         output.push_str(&converter.convert(remaining));
     };
@@ -199,6 +209,30 @@ mod tests {
         assert_eq!(result.cues[1].translation, "简体");
         assert_eq!(project.cues[0].version, 0);
         assert_eq!(result.cues[0].version, 1);
+    }
+    #[test]
+    fn test_opencc_context_sensitive_conversion() {
+        let input = "违反规定、違背承諾、违背原则；揹包、背包、背負、背叛；<font title=\"违背\">违背</font>";
+        let expected = "違反規定、違背承諾、違背原則；揹包、背包、背負、背叛；<font title=\"违背\">違背</font>";
+        let converted = to_tw(input).unwrap();
+        assert_eq!(converted, expected);
+        assert_eq!(to_tw(&converted).unwrap(), expected);
+        let raw = OpenCC::from_config(BuiltinConfig::S2tw).unwrap();
+        assert_eq!(raw.convert("違背我的意願"), "違揹我的意願");
+        assert_eq!(to_tw("違背我的意願").unwrap(), "違背我的意願");
+        assert_eq!(
+            raw.convert("揹包、背包、背負、背叛"),
+            to_tw("揹包、背包、背負、背叛").unwrap()
+        );
+        assert_eq!(to_tw("違背").unwrap(), "違背");
+        assert_eq!(to_tw("違<i>背</i>").unwrap(), "違<i>背</i>");
+    }
+    #[test]
+    fn prison_release_is_not_converted_to_performance_classifier() {
+        let input = "一出獄、才出狱；一出戲、三齣戲；<i>一出獄</i>";
+        let expected = "一出獄、才出獄；一齣戲、三齣戲；<i>一出獄</i>";
+        assert_eq!(to_tw(input).unwrap(), expected);
+        assert_eq!(to_tw(expected).unwrap(), expected);
     }
     #[test]
     fn preserves_classifier_before_club_without_altering_furniture() {
