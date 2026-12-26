@@ -1,0 +1,13 @@
+scripts:
+  setup: &quick_check "python3 -B scripts/test_film_manifest.py && python3 -B scripts/test_film_report.py"
+setupAgentStartupPolicy: wait-for-setup
+commands:
+  - name: 快速檢查
+    command: *quick_check
+    description: 離線檢查影片任務清單與報告。
+  - name: 核心檢查
+    command: '(export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_OFFLINE=true PYTHONHASHSEED=0 TZ=UTC LC_ALL=C.UTF-8; ./scripts/test-check.sh && ./scripts/check.sh --no-gui)'
+    description: 檢查驗收腳本與核心功能，不啟動介面。
+  - name: 完整檢查
+    command: '(export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_OFFLINE=true PYTHONHASHSEED=0 TZ=UTC LC_ALL=C.UTF-8; ./scripts/test-check.sh && ./scripts/check.sh && cargo check --locked --offline --no-default-features --examples)'
+    description: 執行完整驗收，包含介面與範例編譯檢查。

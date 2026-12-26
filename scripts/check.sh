@@ -25,6 +25,9 @@ for script in start.sh scripts/*.sh; do
 done
 python3 -B .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 python3 -B scripts/test_benchmark.py
+python3 -B scripts/test_film_manifest.py
+python3 -B scripts/test_film_job.py
+python3 -B scripts/test_film_report.py
 ./scripts/test-hook.sh
 cargo fmt --all -- --check
 cargo build --locked --offline --no-default-features --examples

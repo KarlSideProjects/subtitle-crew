@@ -9,6 +9,9 @@ cd "$tmp"
 export HOME=$PWD
 touch start.sh .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("BENCHMARK", "0")))' > scripts/test_benchmark.py
+for test in manifest job report; do
+    printf '%s\n' 'import os, sys' "sys.exit(int(os.environ.get('FILM_${test^^}', '0')))" > "scripts/test_film_${test}.py"
+done
 printf '%s\n' '#!/bin/bash' 'exit "${HOOK:-0}"' > scripts/test-hook.sh
 chmod +x scripts/test-hook.sh
 ln -s /bin/true .cargo/bin/cargo
@@ -33,3 +36,9 @@ HOOK=9 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 status=0
 BENCHMARK=8 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 [[ $status == 8 ]] || { echo "Expected benchmark failure 8, got $status" >&2; exit 1; }
+
+for test in MANIFEST JOB REPORT; do
+    status=0
+    env "FILM_${test}=11" CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
+    [[ $status == 11 ]] || { echo "Expected film $test failure 11, got $status" >&2; exit 1; }
+done
