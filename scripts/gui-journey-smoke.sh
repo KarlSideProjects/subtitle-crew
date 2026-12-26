@@ -20,13 +20,29 @@ for n in {1..150}; do
 done
 [[ -n ${window:-} ]]
 xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
+capture_frame() {
+    local name=$1 size=$2 suffix=$3 deadline=$((SECONDS + 30)) path="$SMOKE_LOG/journey-$1$3.png"
+    case "$name" in
+        home|ready|glossary|working|reviewing|editing|verifying|review|done)
+            while :; do
+                ffmpeg -y -loglevel error -f x11grab -video_size "$size" -i "$DISPLAY+172,110" -frames:v 1 "$path"
+                if python3 assets/cat/check_capture.py --ready "$path"; then break; fi
+                kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/journey.log" >&2; exit 1; }
+                if (( SECONDS >= deadline )); then printf 'Timed out waiting for crew image: %s\n' "$path" >&2; exit 1; fi
+                sleep .2
+            done
+            ;;
+        *)
+            sleep 1
+            ffmpeg -y -loglevel error -f x11grab -video_size "$size" -i "$DISPLAY+172,110" -frames:v 1 "$path"
+            ;;
+    esac
+}
 capture() {
     local name=$1
-    sleep 1
-    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/journey-$name.png"
+    capture_frame "$name" 1200x760 ""
     xdotool windowsize "$window" 980 660
-    sleep 1
-    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/journey-$name-small.png"
+    capture_frame "$name" 980x660 -small
     xdotool windowsize "$window" 1200 760
     sleep 1
 }

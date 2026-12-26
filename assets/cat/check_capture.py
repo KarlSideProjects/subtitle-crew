@@ -50,6 +50,12 @@ def match_scene(path, expected, atlases):
 
 stages = {"home": 1, "ready": 2, "glossary": 3, "working": 4,
           "reviewing": 5, "editing": 6, "verifying": 6, "review": 6, "done": 7}
+if len(sys.argv) == 3 and sys.argv[1] == "--ready":
+    data, width, left, top = scene(sys.argv[2])
+    colored = sum(max(pixel) - min(pixel) > 45 and min(pixel) < 210
+                  for y in range(top, top + 101) for x in range(left, left + 151)
+                  if (pixel := data[(y * width + x) * 3:(y * width + x) * 3 + 3]))
+    raise SystemExit(0 if colored >= 1000 else 1)
 images = [path for path in sys.argv[1:] if path.endswith(".png")]
 videos = [path for path in sys.argv[1:] if path.endswith(".mp4")]
 if not images or not videos or len(images) + len(videos) != len(sys.argv[1:]):
