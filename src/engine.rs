@@ -38,15 +38,35 @@ fn validate(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn save_preserves_interrupted_temporary_file() {
+    let dir = std::env::temp_dir().join(format!("subtitle-save-residue-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("project.json");
+    let residue = path.with_extension("subtrans-tmp");
+    fs::write(&residue, b"interrupted save").unwrap();
+    save(&path, &Project::default()).unwrap();
+    assert_eq!(fs::read(&residue).unwrap(), b"interrupted save");
+    assert!(load(&path).is_ok());
+    fs::remove_file(path).unwrap();
+    fs::remove_file(residue).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 pub fn save(path: &Path, project: &Project) -> Result<(), String> {
     validate(project)?;
     let data = serde_json::to_vec_pretty(project).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("subtrans-tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|error| error.to_string())?;
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = path.with_extension(format!("subtrans-tmp-{}-{id}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     let result = (|| {
         file.write_all(&data)?;
         file.sync_all()?;
