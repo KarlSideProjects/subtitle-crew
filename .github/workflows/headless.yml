@@ -14,5 +14,15 @@ jobs:
           sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-xkb-dev libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libudev-dev libssl-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth xdotool xclip x11-utils dbus-x11 ffmpeg fonts-noto-cjk
       - run: cargo fetch --locked
       - run: ./scripts/test-check.sh
-      - run: ./scripts/check.sh
+      - id: check
+        run: ./scripts/check.sh
+      - name: Show GUI diagnostics
+        if: failure() && steps.check.outcome == 'failure'
+        run: |
+          for log in target/gui-smoke/{,legacy/}{session.log,journey-session.log,build.log,app.log,journey.log}; do
+            if [[ -f "$log" ]]; then
+              printf '\n--- %s ---\n' "$log"
+              tail -n 100 "$log" || true
+            fi
+          done
       - run: cargo check --locked --offline --no-default-features --examples
