@@ -32,7 +32,8 @@ if $system_tools; then
 
     missing=()
     for package in "${packages[@]}"; do
-        if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true) != installed ]]; then
+        if ! dpkg-query -W -f='${Architecture} ${db:Status-Status}\n' "$package" 2>/dev/null |
+            grep -Ex '(amd64|all) installed' >/dev/null; then
             missing+=("$package")
         fi
     done

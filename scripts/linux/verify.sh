@@ -127,7 +127,7 @@ MOCK
 #!/bin/bash
 touch "$UPDATE_TEST/restarted"
 MOCK
-    printf '#!/bin/bash\nprintf "installed\\n"\n' >"$UPDATE_TEST/bin/dpkg-query"
+    printf '#!/bin/bash\nprintf "i386 installed\\namd64 installed\\n"\n' >"$UPDATE_TEST/bin/dpkg-query"
     chmod +x "$UPDATE_TEST/bin/"* "$UPDATE_TEST/restart"
     old_exe="$UPDATE_TEST/usr/lib/subtitle-crew/subtitle-crew"
     install -Dm755 -- /bin/false "$old_exe"
