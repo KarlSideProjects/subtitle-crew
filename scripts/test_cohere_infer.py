@@ -1,6 +1,7 @@
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext
 import hashlib
 import io
+import json
 import tempfile
 import unittest
 import wave
@@ -8,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
-from cohere_asr import download
+from cohere_asr import download, live_reporter, prepare
 from cohere_infer import (
     RATE, model_language, select_cuda, subtitle_cues, timestamp, transcribe, transcribe_on_device,
 )
@@ -34,17 +35,66 @@ class CohereInferenceTests(unittest.TestCase):
             response.status = 206
             response.headers = {"Content-Range": "bytes 3-8/9"}
             args = ("https://example.test/test", path, len(data), digest)
-            download(*args)
+            progress = Mock()
+            download(*args, progress)
             self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=3-")
             self.assertEqual(path.read_bytes(), data)
-            download(*args)
+            self.assertEqual(progress.call_args_list, [call(3), call(9)])
+            progress.reset_mock()
+            download(*args, progress)
             fetch.assert_called_once()
+            progress.assert_not_called()
             path.unlink()
             response = fetch.return_value = io.BytesIO(b"corrupted")
             response.status = 200
             with self.assertRaises(ValueError):
                 download(*args)
             self.assertFalse(path.exists() or part.exists())
+
+    def test_prepare_counts_cached_and_resumed_bytes_without_reporting_cache_hits(self):
+        data = b"12345"
+        digest = hashlib.sha256(data).hexdigest()
+        manifest = {
+            "revision": "fake",
+            "files": [
+                {"path": name, "size": len(data), "sha256": digest} for name in ("first", "second", "last")
+            ],
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("cohere_asr.importlib.util.find_spec", return_value=object()),
+            patch("cohere_asr.json.loads", return_value=manifest),
+            patch("cohere_asr.urlopen") as fetch,
+        ):
+            root = Path(directory)
+            (root / "first").write_bytes(data)
+            (root / "second.part").write_bytes(data[:2])
+            (root / "last").write_bytes(data)
+            response = fetch.return_value = io.BytesIO(data[2:])
+            response.status = 206
+            response.headers = {"Content-Range": "bytes 2-4/5"}
+            progress = Mock()
+            prepare(root, progress)
+            self.assertEqual(progress.call_args_list, [
+                call({"stage": "download", "done": done, "total": 15}) for done in (7, 10, 15)
+            ])
+            progress.reset_mock()
+            prepare(root, progress)
+            progress.assert_not_called()
+
+    def test_live_snapshot_remains_valid_on_reader_conflict(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            report = live_reporter()
+            state = {"stage": "speech", "done": 0, "total": 500, "cues": 0, "latest": ""}
+            report(state)
+            target = Path("asr-live.json")
+            self.assertEqual(json.loads(target.read_text("utf-8")), state)
+            completed = dict(state, done=500, cues=1, latest="字幕。")
+            with patch("pathlib.Path.replace", side_effect=PermissionError):
+                report(completed)
+            self.assertEqual(json.loads(target.read_text("utf-8")), state)
+            report(completed)
+            self.assertEqual(json.loads(target.read_text("utf-8")), completed)
 
     def test_language_uses_selected_track_or_auto_detection(self):
         self.assertEqual(model_language("JPN"), "ja")
@@ -98,7 +148,7 @@ class CohereInferenceTests(unittest.TestCase):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 wav, srt = root / "audio.wav", root / "sub.srt"
-                audio_data = b"\x01\x00\x02\x00"
+                audio_data = b"\x01\x00" * 32
                 with wave.open(str(wav), "wb") as stream:
                     stream.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
                     stream.writeframes(audio_data)
@@ -110,18 +160,21 @@ class CohereInferenceTests(unittest.TestCase):
                     cuda.empty_cache.side_effect = RuntimeError("CUDA driver unavailable")
                 actual_devices = []
                 actual_events = []
+                live_events = []
 
-                def infer(_model_dir, audio, output, language, device, progress):
+                def infer(_model_dir, audio, output, language, device, progress, live):
                     actual_devices.append(device)
                     self.assertEqual(language, "en")
-                    self.assertEqual(audio.readframes(2), audio_data)
+                    self.assertEqual(audio.readframes(32), audio_data)
                     self.assertFalse(output.exists())
                     if device == "cuda":
                         progress(device)
                         if scenario == "GPU fails mid-audio":
                             output.write_text("incomplete", encoding="utf-8")
+                            live(1, 1, "partial")
                             raise RuntimeError("CUDA out of memory")
                     output.write_text(device, encoding="utf-8")
+                    live(2, 1, "complete")
                     return 1
 
                 with (
@@ -129,12 +182,22 @@ class CohereInferenceTests(unittest.TestCase):
                     patch("cohere_infer.transcribe_on_device", side_effect=infer),
                 ):
                     self.assertEqual(
-                        transcribe(root, wav, srt, "eng", progress=actual_events.append), 1,
+                        transcribe(root, wav, srt, "eng", progress=actual_events.append, live=live_events.append), 1,
                     )
                 self.assertEqual(actual_devices, devices)
                 self.assertEqual(actual_events, events)
                 self.assertEqual(srt.read_text("utf-8"), devices[-1])
                 self.assertEqual(cuda.empty_cache.call_count, int("cpu-fallback" in events))
+                snapshots = [(0, 0, "")]
+                if scenario == "GPU fails mid-audio":
+                    snapshots.append((1, 1, "partial"))
+                if "cpu-fallback" in events:
+                    snapshots.append((0, 0, ""))
+                snapshots.append((2, 1, "complete"))
+                self.assertEqual(live_events, [
+                    {"stage": "speech", "done": done, "total": 2, "cues": cues, "latest": latest}
+                    for done, cues, latest in snapshots
+                ])
 
     def test_selects_first_gpu_that_passes_cuda_math(self):
         torch = Mock()
@@ -166,12 +229,43 @@ class CohereInferenceTests(unittest.TestCase):
             audio.tell.return_value = audio.getnframes.return_value = 0
             events = []
             self.assertEqual(
-                transcribe_on_device(root, audio, root / "sub.srt", None, "cpu", events.append), 0,
+                transcribe_on_device(root, audio, root / "sub.srt", None, "cpu", events.append, Mock()), 0,
             )
             model_loader = transformers.AutoModelForSpeechSeq2Seq.from_pretrained
             self.assertIs(model_loader.call_args.kwargs["dtype"], torch.float32)
             model_loader.return_value.to.assert_called_once_with("cpu")
             self.assertEqual(events, [])
+
+    def test_speech_progress_includes_empty_results_and_silence(self):
+        torch = Mock(float32=object(), inference_mode=nullcontext)
+        transformers = Mock()
+        processor = transformers.AutoProcessor.from_pretrained.return_value
+        processor.apply_transcription_request.return_value.to.return_value = {
+            "attention_mask": None, "audio_chunk_index": None,
+        }
+        processor.decode.side_effect = [["first"], [" "]]
+        processor.align_word_timestamps.return_value = [aligned("First.", ("First", 0.1, 0.4))]
+        audio = Mock()
+        audio.tell.side_effect = [RATE, 2 * RATE, 3 * RATE]
+        sounding = MagicMock()
+        sounding.any.return_value = True
+        sounding.__len__.return_value = RATE
+        silent = Mock()
+        silent.any.return_value = False
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("sys.modules", {"numpy": Mock(), "torch": torch, "transformers": transformers}),
+            patch("cohere_infer.pcm_chunks", return_value=[(0, sounding), (1, sounding), (2, silent)]),
+        ):
+            root = Path(directory)
+            output = root / "sub.srt"
+            progress = Mock()
+            self.assertEqual(transcribe_on_device(root, audio, output, None, "cpu", Mock(), progress), 1)
+            self.assertEqual(progress.call_args_list, [
+                call(1000, 1, "First."), call(2000, 1, "First."), call(3000, 1, "First."),
+            ])
+            self.assertEqual(processor.decode.call_count, 2)
+            self.assertEqual(output.read_text("utf-8"), "1\n00:00:00,100 --> 00:00:00,400\nFirst.\n\n")
 
 
 if __name__ == "__main__":

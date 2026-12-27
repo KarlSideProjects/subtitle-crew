@@ -37,8 +37,7 @@ def pcm_chunks(wav, np):
             cut = count - 5 * RATE + (int(smooth_energy.argmin()) + 2) * frame_size
             wav.setpos(start + cut)
             samples = samples[:cut]
-        if samples.size and samples.any():
-            yield start / RATE, samples
+        yield start / RATE, samples
 
 
 def subtitle_cues(alignment, offset, duration):
@@ -111,7 +110,7 @@ def select_cuda(torch):
     return count == 1
 
 
-def transcribe_on_device(model_dir, audio, srt, language, device, progress):
+def transcribe_on_device(model_dir, audio, srt, language, device, progress, live):
     import numpy as np
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -129,38 +128,47 @@ def transcribe_on_device(model_dir, audio, srt, language, device, progress):
     if device == "cuda":
         progress("cuda")
     cue_count = 0
+    latest = ""
     with torch.inference_mode(), srt.open("w", encoding="utf-8", newline="\n") as output:
         for offset, samples in pcm_chunks(audio, np):
-            inputs = processor.apply_transcription_request(samples, language=language).to(device, dtype=dtype)
-            generated = model.generate(**inputs, return_alignment_logits=True)
-            text = processor.decode(generated.sequences, skip_special_tokens=True)
-            if not any(item.strip() for item in text):
-                continue
-            alignment = processor.align_word_timestamps(
-                text, generated.alignment_logits, inputs["attention_mask"], language=language,
-                audio_chunk_index=inputs["audio_chunk_index"],
-            )[0]
-            for start, end, cue in subtitle_cues(alignment, offset, len(samples) / RATE):
-                cue_count += 1
-                output.write(f"{cue_count}\n{timestamp(start)} --> {timestamp(end)}\n{cue}\n\n")
+            if samples.any():
+                inputs = processor.apply_transcription_request(samples, language=language).to(device, dtype=dtype)
+                generated = model.generate(**inputs, return_alignment_logits=True)
+                text = processor.decode(generated.sequences, skip_special_tokens=True)
+                if any(item.strip() for item in text):
+                    alignment = processor.align_word_timestamps(
+                        text, generated.alignment_logits, inputs["attention_mask"], language=language,
+                        audio_chunk_index=inputs["audio_chunk_index"],
+                    )[0]
+                    for start, end, latest in subtitle_cues(alignment, offset, len(samples) / RATE):
+                        cue_count += 1
+                        output.write(f"{cue_count}\n{timestamp(start)} --> {timestamp(end)}\n{latest}\n\n")
+            live(round(audio.tell() * 1000 / RATE), cue_count, latest)
     return cue_count
 
 
-def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None):
+def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None, live=lambda _: None):
     import torch
 
     language = model_language(language)
     with wave.open(str(wav), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (RATE, 1, 2):
             raise ValueError("語音辨識需要 16 kHz 單聲道 PCM WAV")
+        total = round(audio.getnframes() * 1000 / RATE)
+
+        def update(done, cues, latest):
+            if total:
+                live({"stage": "speech", "done": done, "total": total, "cues": cues, "latest": latest})
+
+        update(0, 0, "")
         retry_cpu = False
         try:
             if select_cuda(torch):
-                return transcribe_on_device(model_dir, audio, srt, language, "cuda", progress)
+                return transcribe_on_device(model_dir, audio, srt, language, "cuda", progress, update)
         except (RuntimeError, AssertionError):
             retry_cpu = True
-        progress("cpu-fallback" if retry_cpu else "cpu")
         if retry_cpu:
+            update(0, 0, "")
             # The CUDA traceback must be released before reclaiming the model's memory.
             gc.collect()
             try:
@@ -169,4 +177,5 @@ def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None):
                 pass
             srt.unlink(missing_ok=True)
             audio.rewind()
-        return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress)
+        progress("cpu-fallback" if retry_cpu else "cpu")
+        return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress, update)

@@ -2303,6 +2303,15 @@ impl Studio {
         let filename = gui_journey::suggested_filename(&self.file_title);
         let filename = if action == "export_draft" {
             filename.replace(".srt", ".草稿.srt")
+        } else if action == "original" {
+            let stem = original_path
+                .as_deref()
+                .and_then(|path| Path::new(path).file_stem())
+                .filter(|name| !name.is_empty());
+            stem.map_or_else(
+                || "原文.srt".to_string(),
+                |name| format!("{}.原文.srt", name.to_string_lossy()),
+            )
         } else {
             filename
         };
@@ -2326,6 +2335,7 @@ impl Studio {
         self.flow.dialog = Some((station, task));
         cx.notify();
         let (progress, updates) = std::sync::mpsc::channel();
+        let (asr_live, asr_updates) = std::sync::mpsc::channel();
         let (audio_sender, audio_receiver) = std::sync::mpsc::channel();
         let audio_cancel = Arc::new(AtomicBool::new(false));
         let transcribe_cancel = audio_cancel.clone();
@@ -2466,8 +2476,13 @@ impl Studio {
                                 .into_iter()
                                 .find(|track| track.index == index)
                                 .ok_or("這條音軌已無法使用，請重新選擇影片")?;
-                            let result =
-                                asr::transcribe(path, &track, &transcribe_cancel, &progress);
+                            let result = asr::transcribe(
+                                path,
+                                &track,
+                                &transcribe_cancel,
+                                &progress,
+                                &asr_live,
+                            );
                             if transcribe_cancel.load(Ordering::Relaxed) {
                                 return Ok(None);
                             }
@@ -2570,12 +2585,16 @@ impl Studio {
                         updated.independent_review = Some(rows);
                         Ok((Some(updated), "已匯入完整獨立評讀".to_string()))
                     }),
-                "original" => {
-                    dialog(&["--file-selection", "--save", "--title=另存原文字幕"]).map(|p| {
-                        write_new(&p, srt::export(&project.cues, false))
-                            .map(|()| (None, "已儲存原文字幕".to_string()))
-                    })
-                }
+                "original" => dialog(&[
+                    "--file-selection",
+                    "--save",
+                    "--title=另存原文字幕",
+                    &suggested,
+                ])
+                .map(|p| {
+                    write_new(&p, srt::export(&project.cues, false))
+                        .map(|()| (None, "已儲存原文字幕".to_string()))
+                }),
                 "translation" => dialog(&["--file-selection", "--title=匯入譯文 SRT"]).map(|p| {
                     fs::read_to_string(p)
                         .map_err(|e| e.to_string())
@@ -2769,29 +2788,55 @@ impl Studio {
                     })
                     .ok();
                 }
-                match updates.try_recv() {
-                    Ok(label) => {
-                        this.update(cx, |this, cx| {
-                            if this
+                // Read live values first so their corresponding step labels are already queued.
+                let live = asr_updates.try_iter().last();
+                let next = updates.try_recv();
+                if next.is_ok() || live.is_some() {
+                    this.update(cx, |this, cx| {
+                        if this.revision != revision
+                            || audio_cancel.load(Ordering::Relaxed)
+                            || this
                                 .audio_import
                                 .as_ref()
-                                .is_none_or(|audio| audio.belongs_to(&audio_cancel))
-                                && !audio_cancel.load(Ordering::Relaxed)
-                            {
-                                this.flow.log(label);
-                                this.flow.dialog = Some((station, label));
-                                cx.notify();
+                                .is_some_and(|audio| !audio.belongs_to(&audio_cancel))
+                        {
+                            return;
+                        }
+                        let mut changed = false;
+                        for label in next.into_iter().chain(updates.try_iter()) {
+                            if let Some(audio) = &mut this.audio_import {
+                                audio.advance(label);
                             }
-                        })
-                        .ok();
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(80))
-                            .await
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            this.flow.log(label);
+                            this.flow.dialog = Some((station, label));
+                            changed = true;
+                        }
+                        if let (Some(audio), Some(event)) = (&mut this.audio_import, live) {
+                            #[cfg(test)]
+                            let marker = match &event {
+                                asr::Live::Download { .. } => "SMOKE_ASR_LIVE_DOWNLOAD",
+                                asr::Live::Speech { .. } => "SMOKE_ASR_LIVE_SPEECH",
+                            };
+                            if audio.update_live(event) {
+                                changed = true;
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("{marker}");
+                                }
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
                 }
+                if next == Err(std::sync::mpsc::TryRecvError::Disconnected) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
             }
             let result = work.await;
             let action = kind_receiver.try_recv().unwrap_or(action);
@@ -3503,6 +3548,9 @@ impl Render for Studio {
                                 }))
                         }),
                     )
+                    .when(self.project.asr_track.is_some(), |header| {
+                        header.child(self.original_srt_button("workbench_original_srt", cx))
+                    })
                     .when(self.all_translations_passed(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
                     .when(self.should_offer_film() && self.cancel.is_none() && !self.starting, |header| header.child(div().id("subtitle_only").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("只用字幕翻譯").on_click(cx.listener(|this, _, _, cx| { this.skip_film(); this.start(false, cx); }))))
                     .when(pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
@@ -3540,6 +3588,7 @@ impl Render for Studio {
                                     ("advanced", "進階"),
                                 ]
                                 .into_iter()
+                                .filter(|(id, _)| *id != "original" || self.project.asr_track.is_none())
                                 .map(|(id, label)| {
                                     div()
                                         .id(id)

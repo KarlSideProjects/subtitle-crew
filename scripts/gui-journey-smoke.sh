@@ -65,12 +65,20 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     sleep .6
     xdotool mousemove --window "$window" 500 335 click 1
     wait_event 'SMOKE_ASR_SELECTED 2'
-    timeout 15 bash -c 'until test -f "$SMOKE_LOG/cuda-ready"; do sleep .1; done'
+    wait_event SMOKE_ASR_LIVE_DOWNLOAD
+    capture audio-download
+    touch "$SMOKE_LOG/download-captured"
+    wait_event SMOKE_ASR_LIVE_SPEECH
     capture audio-cuda
-    touch "$SMOKE_LOG/cuda-captured"
+    touch "$SMOKE_LOG/speech-captured"
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
     capture audio-ready
+    xdotool mousemove --window "$window" 320 324 click 1
+    timeout 10 bash -c 'until grep -qs "Second audio track" "$SMOKE_ASR_OUTPUT"; do sleep .1; done'
+    grep -Fq '00:00:00,300 --> 00:00:01,500' "$SMOKE_ASR_OUTPUT"
+    grep -Fq -- "--filename=雙音軌.原文.srt" "$SMOKE_LOG/dialogs.log"
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_TRANSLATION_STARTED
     exit 0
 fi
 capture home

@@ -325,7 +325,7 @@ case "$*" in
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
   *'選擇影片或字幕檔'*) echo "${SMOKE_ASR_VIDEO:-$SMOKE_TMP/second.srt}";;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
-  *'另存原文字幕'*) echo "$SMOKE_TMP/original.srt";;
+  *'另存原文字幕'*) echo "${SMOKE_ASR_OUTPUT:-$SMOKE_TMP/original.srt}";;
   *'儲存專案'*) echo "$SMOKE_TMP/review.json";;
   *'尚未儲存的變更'*) echo '捨棄變更';;
   *'正式匯出 SRT'*) [[ "$*" != *草稿* && "$*" == *".srt"* ]] || exit 1; echo "$SMOKE_TMP/final.srt";;
@@ -376,8 +376,19 @@ ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f la
     -c:v mpeg4 -c:a pcm_s16le "$SMOKE_TMP/雙音軌.mkv"
 cat > "$SMOKE_TMP/bin/cohere-test-cli" <<'COHERE'
 #!/usr/bin/env python3
-import os, pathlib, struct, sys, time, wave
+import json, os, pathlib, struct, sys, time, wave
+def show(stage, done, total, **details):
+    snapshot = dict(stage=stage, done=done, total=total, **details)
+    pathlib.Path("asr-live.json").write_text(json.dumps(snapshot))
+    captured = pathlib.Path(os.environ["SMOKE_LOG"]) / (stage + "-captured")
+    for _ in range(300):
+        if captured.exists():
+            return
+        time.sleep(.1)
+    raise TimeoutError(stage)
+
 if sys.argv[1:] == ["prepare", "jpn"]:
+    show("download", 1750000000, 4300000000)
     sys.exit(0)
 assert sys.argv[1:] == ["transcribe", "jpn"]
 with wave.open("audio.wav") as wav:
@@ -385,14 +396,11 @@ with wave.open("audio.wav") as wav:
     samples = struct.unpack("<16000h", wav.readframes(16000))
 assert 879 <= sum(a < 0 <= b for a, b in zip(samples, samples[1:])) <= 881
 pathlib.Path("asr-device.txt").write_text("cuda")
-log = pathlib.Path(os.environ["SMOKE_LOG"])
-(log / "cuda-ready").touch()
-while not (log / "cuda-captured").exists():
-    time.sleep(.1)
+show("speech", 1200, 2000, cues=1, latest="Second audio track")
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
 COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"
-SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
+SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
     timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 mkdir -p "$SMOKE_LOG/legacy"
 SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1

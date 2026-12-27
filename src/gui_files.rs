@@ -7,6 +7,15 @@ pub(super) struct AudioImport {
     select: Option<Sender<usize>>,
     selected: Option<String>,
     cancel: Arc<AtomicBool>,
+    stage: AudioStage,
+    live: Option<asr::Live>,
+}
+
+#[derive(Copy, Clone, PartialEq, PartialOrd)]
+enum AudioStage {
+    Model,
+    Extract,
+    Speech,
 }
 
 impl AudioImport {
@@ -22,12 +31,154 @@ impl AudioImport {
             select: Some(select),
             selected: None,
             cancel,
+            stage: AudioStage::Model,
+            live: None,
         }
     }
 
     pub(super) fn belongs_to(&self, cancel: &Arc<AtomicBool>) -> bool {
         Arc::ptr_eq(&self.cancel, cancel)
     }
+
+    pub(super) fn advance(&mut self, label: &str) {
+        let next = match label {
+            asr::EXTRACT => AudioStage::Extract,
+            asr::PREPARE_SPEECH => AudioStage::Speech,
+            _ => return,
+        };
+        if next > self.stage {
+            self.stage = next;
+            self.live = None;
+        }
+    }
+
+    pub(super) fn update_live(&mut self, live: asr::Live) -> bool {
+        if self.selected.is_none()
+            || self.cancel.load(Ordering::Relaxed)
+            || !matches!(
+                (self.stage, &live),
+                (AudioStage::Model, asr::Live::Download { .. })
+                    | (AudioStage::Speech, asr::Live::Speech { .. })
+            )
+        {
+            return false;
+        }
+        self.live = Some(live);
+        true
+    }
+
+    fn live_panel(&self) -> Div {
+        let mut panel = div().flex().flex_col().gap_3().child(
+            div().flex().flex_wrap().gap_2().children(
+                [
+                    (AudioStage::Model, "準備模型"),
+                    (AudioStage::Extract, "擷取音軌"),
+                    (AudioStage::Speech, "辨識語音"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (stage, label))| {
+                    let active = stage == self.stage;
+                    let prefix = if stage < self.stage {
+                        "✓".into()
+                    } else {
+                        (index + 1).to_string()
+                    };
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .bg(rgb(if active { 0xffe7cd } else { 0xf6eee4 }))
+                        .text_color(rgb(if active { 0x92361f } else { 0x6b584e }))
+                        .when(active, |step| step.font_weight(gpui::FontWeight::BOLD))
+                        .child(format!("{prefix} {label}"))
+                }),
+            ),
+        );
+        match self.live.as_ref() {
+            Some(asr::Live::Download { done, total }) if *total > 0 => {
+                let status = if done >= total {
+                    "正在校驗模型".to_string()
+                } else {
+                    format!(
+                        "正在下載模型 · {:.1} / {:.1} MB",
+                        *done as f64 / 1_000_000.,
+                        *total as f64 / 1_000_000.
+                    )
+                };
+                panel = panel.child(audio_progress(*done, *total, status));
+            }
+            Some(asr::Live::Speech {
+                done,
+                total,
+                cues,
+                latest,
+            }) => {
+                if *total > 0 {
+                    panel = panel.child(audio_progress(
+                        *done,
+                        *total,
+                        format!(
+                            "已處理音訊 · {} / {}",
+                            audio_time(*done),
+                            audio_time(*total)
+                        ),
+                    ));
+                }
+                panel = panel.child(div().text_sm().child(format!("已辨識 {cues} 句")));
+                if !latest.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .rounded_md()
+                            .bg(rgb(0xfff4e8))
+                            .p_3()
+                            .child(div().text_xs().text_color(rgb(0x6b584e)).child("最新一句"))
+                            .child(
+                                div()
+                                    .id("asr_latest")
+                                    .max_h(px(100.))
+                                    .overflow_y_scroll()
+                                    .whitespace_normal()
+                                    .child(latest.clone()),
+                            ),
+                    );
+                }
+            }
+            _ => {}
+        }
+        panel
+    }
+}
+
+fn audio_time(ms: u64) -> String {
+    format!("{:02}:{:02}", ms / 60_000, ms / 1_000 % 60)
+}
+
+fn audio_progress(done: u64, total: u64, status: String) -> Div {
+    let ratio = (done.min(total) as f64 / total as f64) as f32;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_between()
+                .gap_2()
+                .text_sm()
+                .child(status)
+                .child(format!("{}%", u128::from(done) * 100 / u128::from(total))),
+        )
+        .child(
+            div()
+                .h(px(8.))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgb(0xf1e1cf))
+                .child(div().h_full().w(gpui::relative(ratio)).bg(rgb(0xad452a))),
+        )
 }
 
 fn audio_button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
@@ -46,6 +197,25 @@ fn audio_button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 }
 
 impl Studio {
+    pub(super) fn original_srt_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        audio_button(id)
+            .text_color(rgb(0x92361f))
+            .font_weight(gpui::FontWeight::BOLD)
+            .whitespace_nowrap()
+            .child("下載原文 SRT")
+            .on_click(cx.listener(|this, _, _, cx| this.action("original", cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.action("original", cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
     fn select_audio_track(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(audio) = self.audio_import.as_mut() else {
             return;
@@ -172,22 +342,33 @@ impl Studio {
                                             .child(tracks)
                                     })
                                     .when_some(audio.selected.clone(), |panel, selected| panel.child(selected))
-                                    .when(!cancelled, |panel| panel.child(
-                                        div().flex().child(
-                                            audio_button("audio_cancel")
-                                                .child("取消（Esc）")
-                                                .on_click(cx.listener(|this, _, _, cx| this.cancel_audio_import(cx)))
-                                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                        this.cancel_audio_import(cx);
-                                                        cx.stop_propagation();
-                                                    }
-                                                }))
-                                        )
-                                    ))
+                                    .when(running, |panel| panel.child(audio.live_panel()))
                             )
                     )
             )
+            .when(!cancelled, |panel| panel.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(rgb(0xead9c8))
+                    .bg(rgb(0xfffdf9))
+                    .child(
+                        div().w(px(840.)).max_w_full().flex().justify_end().child(
+                            audio_button("audio_cancel")
+                                .child("取消（Esc）")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_audio_import(cx)))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.cancel_audio_import(cx);
+                                        cx.stop_propagation();
+                                    }
+                                })),
+                        ),
+                    ),
+            ))
     }
 
     pub(super) fn track_choices(&self, cx: &mut Context<Self>) -> Div {

@@ -148,12 +148,29 @@ impl Studio {
                     .bg(rgb(0xfff4e8))
                     .p_3()
                     .flex()
-                    .flex_col()
-                    .child(div().font_weight(FontWeight::BOLD).child(title))
-                    .child(div().text_sm().text_color(rgb(0x6b584e)).child(format!(
-                        "共 {} 句 · 原文 → 繁體中文",
-                        self.project.cues.len()
-                    ))),
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().font_weight(FontWeight::BOLD).child(title))
+                            .child(div().text_sm().text_color(rgb(0x6b584e)).child(
+                                if self.project.asr_track.is_some() {
+                                    format!("已辨識 {} 句", self.project.cues.len())
+                                } else {
+                                    format!("共 {} 句 · 原文 → 繁體中文", self.project.cues.len())
+                                },
+                            )),
+                    )
+                    .when(self.project.asr_track.is_some(), |card| {
+                        card.child(
+                            self.original_srt_button("ready_original_srt", cx)
+                                .flex_shrink_0(),
+                        )
+                    }),
             )
             .when(self.video_source.is_some(), |panel| {
                 panel.child(self.track_choices(cx))

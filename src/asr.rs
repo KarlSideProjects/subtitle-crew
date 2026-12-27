@@ -17,6 +17,44 @@ const DOWNLOAD: &str = "Cohere 模型下載或校驗失敗，請檢查網路和�
 const GPU: &str = "正在用 NVIDIA GPU 辨識所選音軌";
 const CPU: &str = "正在用 CPU 辨識所選音軌";
 const CPU_FALLBACK: &str = "NVIDIA GPU 無法完成辨識，改用 CPU 重試";
+pub const EXTRACT: &str = "擷取所選音軌";
+pub const PREPARE_SPEECH: &str = "正在準備本機語音辨識";
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(tag = "stage", rename_all = "lowercase")]
+pub enum Live {
+    Download {
+        done: u64,
+        total: u64,
+    },
+    Speech {
+        done: u64,
+        total: u64,
+        cues: usize,
+        latest: String,
+    },
+}
+
+fn live_updates<'a>(work: &Path, live: &'a Sender<Live>, speech: bool) -> impl FnMut() + 'a {
+    let path = work.join("asr-live.json");
+    let mut previous = None;
+    move || {
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        let Ok(update) = serde_json::from_slice::<Live>(&bytes) else {
+            return;
+        };
+        let valid = match &update {
+            Live::Download { done, total } => !speech && *total > 0 && done <= total,
+            Live::Speech { done, total, .. } => speech && *total > 0 && done <= total,
+        };
+        if valid && previous.as_ref() != Some(&update) {
+            previous = Some(update.clone());
+            let _ = live.send(update);
+        }
+    }
+}
 
 fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -124,15 +162,18 @@ fn recognize(
     mut cli: Command,
     cancel: &AtomicBool,
     progress: &Sender<&'static str>,
+    live: &Sender<Live>,
 ) -> Result<Vec<Cue>, String> {
     cli.current_dir(work);
     let device_file = work.join("asr-device.txt");
     let mut previous = None;
+    let mut poll_live = live_updates(work, live, true);
     run(
         &mut cli,
         cancel,
         "Cohere 語音辨識失敗，請確認記憶體充足及音軌可播放，或改用外掛 SRT",
         || {
+            poll_live();
             let Ok(device) = fs::read_to_string(&device_file) else {
                 return;
             };
@@ -166,6 +207,7 @@ pub fn transcribe(
     track: &video::Track,
     cancel: &AtomicBool,
     progress: &Sender<&'static str>,
+    live: &Sender<Live>,
 ) -> Result<Vec<Cue>, String> {
     check(cancel)?;
     let cache = cache_dir()?;
@@ -183,10 +225,10 @@ pub fn transcribe(
         &mut recognizer(work.path(), "prepare", language)?,
         cancel,
         DOWNLOAD,
-        || {},
+        live_updates(work.path(), live, false),
     )?;
     drop(lock);
-    let _ = progress.send("擷取所選音軌");
+    let _ = progress.send(EXTRACT);
     let mut audio = video::audio_command(path, track, &work.path().join("audio.wav"))?;
     run(
         &mut audio,
@@ -194,12 +236,13 @@ pub fn transcribe(
         "無法擷取所選音軌，請檢查影片及暫存空間",
         || {},
     )?;
-    let _ = progress.send("正在準備本機語音辨識");
+    let _ = progress.send(PREPARE_SPEECH);
     recognize(
         work.path(),
         recognizer(work.path(), "transcribe", language)?,
         cancel,
         progress,
+        live,
     )
 }
 
@@ -215,7 +258,19 @@ mod tests {
         assert!(video::tracks(path).unwrap().is_empty());
         let tracks = video::audio_tracks(path).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx).unwrap();
+        let (live, live_rx) = std::sync::mpsc::channel();
+        let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx, &live).unwrap();
+        let Some(Live::Speech {
+            done,
+            total,
+            cues: count,
+            latest,
+        }) = live_rx.try_iter().last()
+        else {
+            panic!("缺少最後一筆辨識進度");
+        };
+        assert_eq!(done, total);
+        assert!(count > 0 && !latest.trim().is_empty());
         let device = match rx.try_iter().last() {
             Some(GPU) => "cuda",
             Some(CPU | CPU_FALLBACK) => "cpu",
@@ -243,10 +298,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
         let (tx, rx) = std::sync::mpsc::channel();
+        let (live, _live_rx) = std::sync::mpsc::channel();
         let simulate = |script: &str| {
             let mut cmd = Command::new("sh");
             cmd.args(["-ec", script, "mock"]);
-            recognize(dir.path(), cmd, &cancel, &tx)
+            recognize(dir.path(), cmd, &cancel, &tx, &live)
         };
         let cues =
             simulate(r#"printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#)
@@ -269,5 +325,48 @@ mod tests {
             });
             assert_eq!(simulate("exec sleep 10").unwrap_err(), CANCELLED);
         });
+    }
+
+    #[test]
+    fn live_updates_follow_current_stage_and_ignore_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asr-live.json");
+        let (live, rx) = std::sync::mpsc::channel();
+        let mut poll_download = live_updates(dir.path(), &live, false);
+        let mut poll_speech = live_updates(dir.path(), &live, true);
+        for data in [
+            "{",
+            r#"{"stage":"other","done":1,"total":2}"#,
+            r#"{"stage":"download","done":11,"total":10}"#,
+        ] {
+            fs::write(&path, data).unwrap();
+            poll_download();
+        }
+        assert!(rx.try_iter().next().is_none());
+        fs::write(&path, r#"{"stage":"download","done":9,"total":10}"#).unwrap();
+        poll_download();
+        poll_download();
+        poll_speech();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Live::Download { done: 9, total: 10 }]
+        );
+        fs::write(
+            &path,
+            r#"{"stage":"speech","done":500,"total":2000,"cues":1,"latest":"測試字幕"}"#,
+        )
+        .unwrap();
+        poll_download();
+        poll_speech();
+        poll_speech();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Live::Speech {
+                done: 500,
+                total: 2000,
+                cues: 1,
+                latest: "測試字幕".into()
+            }]
+        );
     }
 }
