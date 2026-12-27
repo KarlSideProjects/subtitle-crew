@@ -9,7 +9,7 @@ if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_SMOKE_AMBIGUOUS="$SMOKE_TMP/ambiguous"
     unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
+    "$SMOKE_TEST_BIN" gui_tests::gui_smoke --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
     app=$!
     trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" 2>/dev/null || true' EXIT
     trap 'exit 143' TERM
@@ -347,7 +347,16 @@ sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
 if [[ ${1:-} != --mock-built ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
-cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
+# Resolve the binary before starting Xvfb. A second Cargo invocation can wait
+# for parallel core builds while the window timeout is already counting down.
+SMOKE_TEST_BIN=$(cargo test --bin subtitle-crew --locked --offline --no-run --message-format=json-render-diagnostics 2>> "$SMOKE_LOG/build.log" |
+    python3 -c '
+import json, sys
+[path] = [m["executable"] for m in map(json.loads, sys.stdin)
+          if m.get("executable") and m["target"]["name"] == "subtitle-crew" and m["profile"]["test"]]
+print(path)')
+[[ -x "$SMOKE_TEST_BIN" ]]
+export SMOKE_TEST_BIN
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
 target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
