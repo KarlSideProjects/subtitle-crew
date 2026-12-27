@@ -125,12 +125,15 @@ xdotool mousemove --window "$window" 200 623 click 1
 wait_event 'SMOKE_JOURNEY working'
 wait_event 'SMOKE_JOURNEY_STAGE glossary'
 capture glossary
+# Ignore the initial working frame that can precede glossary collection.
+translated_frames=$(gui_event_count "$SMOKE_LOG/journey.log" 'SMOKE_JOURNEY_STAGE translating')
 kill -CONT "$SMOKE_MOCK_PID"
 if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     wait_event 'SMOKE_INLINE confirm_names'
     xdotool windowfocus "$window" key ctrl+Return
 fi
-wait_event 'SMOKE_JOURNEY_STAGE translating'
+wait_event SMOKE_TRANSLATION_STARTED
+wait_event 'SMOKE_JOURNEY_STAGE translating' "$((translated_frames + 1))"
 if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_INLINE confirm_names'; fi
 xdotool mousemove --window "$window" 1140 112 click 1
 wait_event 'SMOKE_FLOW_DETAILS closed'
