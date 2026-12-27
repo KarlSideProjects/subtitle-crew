@@ -40,6 +40,18 @@ pub fn complete_with_tuning(
     max_tokens: u32,
     tuning: &crate::model::ModelTuning,
 ) -> Result<(String, Option<Usage>), String> {
+    complete_with_default_off(endpoint, model, key, prompt, max_tokens, tuning, false)
+}
+
+pub(crate) fn complete_with_default_off(
+    endpoint: &str,
+    model: &str,
+    key: &str,
+    prompt: &str,
+    max_tokens: u32,
+    tuning: &crate::model::ModelTuning,
+    default_off: bool,
+) -> Result<(String, Option<Usage>), String> {
     tuning.validate()?;
     if max_tokens == 0 {
         return Err("Token limit must be positive".into());
@@ -55,16 +67,25 @@ pub fn complete_with_tuning(
         .build()
         .map_err(|_| "Unable to initialize HTTP client")?;
     let mut payload = json!({"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]});
-    if let Some(temperature) = tuning.temperature {
-        payload["temperature"] = json!(temperature);
+    for (name, value) in [
+        ("temperature", tuning.temperature),
+        ("top_p", tuning.top_p),
+        ("presence_penalty", tuning.presence_penalty),
+        ("frequency_penalty", tuning.frequency_penalty),
+    ] {
+        if let Some(value) = value {
+            payload[name] = json!(value);
+        }
     }
     if let Some(thinking) = tuning
         .thinking
-        .or_else(|| strata_qwen(&url, model).then_some(false))
+        .or_else(|| (default_off || strata_qwen(&url, model)).then_some(false))
     {
         payload["chat_template_kwargs"] = json!({"enable_thinking": thinking});
     }
-    if let Some(effort) = &tuning.effort {
+    if tuning.thinking == Some(false) {
+        payload["reasoning_effort"] = json!("none");
+    } else if let Some(effort) = &tuning.effort {
         payload["reasoning_effort"] = json!(effort);
     }
     let mut request = client.post(endpoint);

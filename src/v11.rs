@@ -53,17 +53,17 @@ impl Default for Options {
             story_tuning: ModelTuning {
                 temperature: Some(0.2),
                 thinking: Some(false),
-                effort: None,
+                ..Default::default()
             },
             editor_tuning: ModelTuning {
                 temperature: Some(0.2),
                 thinking: Some(false),
-                effort: None,
+                ..Default::default()
             },
             judge_tuning: ModelTuning {
                 temperature: Some(0.1),
                 thinking: Some(false),
-                effort: None,
+                ..Default::default()
             },
         }
     }
@@ -178,14 +178,27 @@ fn ask(
         return Err("V11 僅支援本機端點".into());
     }
     let mut stage = config.clone();
-    stage.limits.tuning = tuning.clone();
+    stage.limits.tuning = tuning.with_global(&config.limits.tuning);
+    // Old projects store false as the default role setting before users select a global override.
+    let default_off = config.limits.tuning.thinking.is_none() && tuning.thinking == Some(false);
+    if default_off {
+        stage.limits.tuning.thinking = None;
+    }
     stage.max_output_tokens = stage.max_output_tokens.max(4096);
     let model = if model.is_empty() {
         &config.model
     } else {
         model
     };
-    engine::request(&stage, meter, &config.endpoint, model, &config.key, prompt)
+    engine::request_with_default_off(
+        &stage,
+        meter,
+        &config.endpoint,
+        model,
+        &config.key,
+        prompt,
+        default_off,
+    )
 }
 
 fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -3676,6 +3689,69 @@ mod tests {
             assert_eq!(p.v11.scanned, 0);
             assert!(p.v11.evidence.is_empty());
         }
+    }
+
+    #[test]
+    fn role_tuning_reaches_http_and_invalidates_story_identity() {
+        let (endpoint, server) = server(vec!["ok".into(); 5]);
+        let mut cfg = config(endpoint);
+        let cues = [cue()];
+        let old = identity(&cues, &cfg);
+        cfg.limits.tuning = ModelTuning {
+            temperature: Some(0.2),
+            thinking: Some(true),
+            effort: Some("medium".into()),
+            top_p: Some(0.7),
+            frequency_penalty: Some(-0.6),
+            ..Default::default()
+        };
+        let global = identity(&cues, &cfg);
+        assert_ne!(old, global);
+        cfg.limits.v11.story_tuning.presence_penalty = Some(1.2);
+        cfg.limits.v11.editor_tuning.temperature = Some(0.8);
+        cfg.limits.v11.editor_tuning.top_p = Some(0.4);
+        assert_ne!(global, identity(&cues, &cfg));
+        let mut meter = Meter::default();
+        for role in [
+            &cfg.limits.v11.story_tuning,
+            &cfg.limits.v11.editor_tuning,
+            &cfg.limits.v11.judge_tuning,
+        ] {
+            assert_eq!(ask(&cfg, &mut meter, "", role, "check"), Ok("ok".into()));
+        }
+        cfg.limits.tuning.thinking = None;
+        cfg.limits.tuning.effort = None;
+        let role = cfg.limits.v11.story_tuning.clone();
+        assert_eq!(ask(&cfg, &mut meter, "", &role, "check"), Ok("ok".into()));
+        cfg.limits.tuning.thinking = Some(false);
+        assert_eq!(ask(&cfg, &mut meter, "", &role, "check"), Ok("ok".into()));
+        let requests: Vec<serde_json::Value> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect();
+        for ((request, temperature), top_p) in
+            requests.iter().zip([0.2, 0.8, 0.1]).zip([0.7, 0.4, 0.7])
+        {
+            assert_eq!(request["temperature"], temperature);
+            assert_eq!(request["top_p"], top_p);
+            assert_eq!(request["frequency_penalty"], -0.6);
+            assert_eq!(request["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(request["reasoning_effort"], "medium");
+        }
+        assert_eq!(requests[0]["presence_penalty"], 1.2);
+        assert!(requests[1].get("presence_penalty").is_none());
+        assert_eq!(
+            requests[3]["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+        assert!(requests[3].get("reasoning_effort").is_none());
+        assert_eq!(
+            requests[4]["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+        assert_eq!(requests[4]["reasoning_effort"], "none");
     }
 
     #[test]

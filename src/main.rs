@@ -962,6 +962,13 @@ impl Studio {
         .into();
     }
 
+    fn current_tuning(&self) -> &ModelTuning {
+        self.inline_editor
+            .as_ref()
+            .and_then(|e| e.tuning.as_ref())
+            .unwrap_or(&self.project.settings.advanced.tuning)
+    }
+
     fn change_tuning(
         &mut self,
         change: impl FnOnce(&mut subtitle_crew::model::ModelTuning),
@@ -969,10 +976,18 @@ impl Studio {
         if self.cancel.is_some() || self.starting {
             return false;
         }
-        let mut tuning = self.project.settings.advanced.tuning.clone();
+        let mut tuning = self.current_tuning().clone();
         change(&mut tuning);
-        if tuning == self.project.settings.advanced.tuning {
+        if &tuning == self.current_tuning() || tuning.validate().is_err() {
             return false;
+        }
+        if let Some(draft) = self.inline_editor.as_mut().and_then(|e| e.tuning.as_mut()) {
+            *draft = tuning;
+            #[cfg(test)]
+            if smoke_endpoint().is_some() {
+                eprintln!("SMOKE_TUNING_DRAFT {draft:?}");
+            }
+            return true;
         }
         self.undo = Some(self.project.clone());
         self.project.settings.advanced.tuning = tuning;
@@ -3667,7 +3682,7 @@ impl Render for Studio {
                                 div().flex().flex_wrap().gap_1().items_center()
                                     .child(format!("{name}模型"))
                                     .child(div().id(("v11_model", role)).cursor_pointer().px_2().bg(rgb(0xfffdf9)).child(if model.is_empty() { "沿用翻譯模型".to_string() } else { model.clone() }).on_click(cx.listener(move |this, _, _, cx| { if this.cancel.is_none() && !this.starting { this.action(action, cx); } })))
-                                    .child("思考")
+                                    .child(if self.project.settings.advanced.tuning.thinking.is_some() { "思考（全域優先）" } else { "思考" })
                                     .children([("自動", None), ("關", Some(false)), ("低", Some(true)), ("中", Some(true)), ("高", Some(true))].into_iter().enumerate().map(|(i, (label, thinking))| {
                                         let effort = match i { 2 => Some("low"), 3 => Some("medium"), 4 => Some("high"), _ => None };
                                         div().id(("v11_thinking", role * 5 + i)).cursor_pointer().px_2().bg(rgb(if tuning.thinking == thinking && tuning.effort.as_deref() == effort { 0xffe7cd } else { 0xfffdf9 })).child(label).on_click(cx.listener(move |this, _, _, cx| {
@@ -3702,35 +3717,7 @@ impl Render for Studio {
                                     }))
                             }))))
                             .child(div().text_sm().child(if self.project.settings.advanced.review_v11 { "先分辨風險，再依需要核對譯文；無法確認的留給你看。" } else if self.project.settings.advanced.review_v10 { "先看前後句，再對照誰做了什麼。快速模式會跳過第二次核對。" } else if self.project.settings.advanced.review_v9 { "開始翻譯會先找出名詞。只要確認有疑問的詞，翻完再核對一次。" } else if self.project.settings.advanced.review_v8 { "先對照詞表，再看修改前後。兩次都認同才推薦，沒把握的留給你看。" } else if self.project.settings.advanced.review_v7 { "連著前後句看誰做了什麼，漏掉的修改再看一次。存字幕時轉成臺灣繁體。" } else if self.project.settings.advanced.review_v6 { "分開看每句，有關連的句子一起改。難句再多想一步。簡繁都能審，存字幕時由 OpenCC 轉成臺灣繁體。" } else { "自動思考會依難度調整；手動設定優先。切換方式會作廢舊建議。" }))
-                            .child(div().flex().flex_wrap().gap_1().child("溫度").children(
-                                [("預設", None), ("0", Some(0.0)), ("0.2", Some(0.2)), ("0.6", Some(0.6)), ("1.0", Some(1.0))].into_iter().enumerate().map(|(i, (label, value))| {
-                                    div().id(("temperature", i)).px_2().rounded_md().cursor_pointer()
-                                        .bg(rgb(if self.project.settings.advanced.tuning.temperature == value { 0xffe7cd } else { 0xfffdf9 }))
-                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.change_tuning(|tuning| tuning.temperature = value) { cx.notify(); }
-                                        }))
-                                })))
-                            .child(div().flex().flex_wrap().gap_1().child("思考模式").children(
-                                [("自動", None), ("開啟", Some(true)), ("關閉", Some(false))].into_iter().enumerate().map(|(i, (label, value))| {
-                                    div().id(("thinking", i)).px_2().rounded_md().cursor_pointer()
-                                        .bg(rgb(if self.project.settings.advanced.tuning.thinking == value { 0xffe7cd } else { 0xfffdf9 }))
-                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.change_tuning(|tuning| { tuning.thinking = value; if value != Some(true) { tuning.effort = None; } }) { cx.notify(); }
-                                        }))
-                                })))
-                            .when(self.project.settings.advanced.tuning.thinking == Some(true), |view| view.child(
-                                div().flex().flex_wrap().gap_1().child("強度").children(
-                                    [("預設", None), ("低", Some("low")), ("中", Some("medium")), ("高", Some("high"))].into_iter().enumerate().map(|(i, (label, value))| {
-                                        div().id(("effort", i)).px_2().rounded_md().cursor_pointer()
-                                            .bg(rgb(if self.project.settings.advanced.tuning.effort.as_deref() == value { 0xffe7cd } else { 0xfffdf9 }))
-                                            .child(label).on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.change_tuning(|tuning| tuning.effort = value.map(str::to_string)) { cx.notify(); }
-                                            }))
-                                    }))))
-                            .child(div().text_sm().child(if self.project.settings.advanced.review_v10 { "自動模式下，本機 Qwen 會先想一下再翻譯。想快一點可以關閉思考。" } else if self.project.settings.advanced.review_v5 { "溫度低，用字較固定。翻譯預設不開思考。仔細核對會依難度調整，可能等久一點。" } else { "溫度低，用字較固定。思考越深可能越慢，部分服務不支援。自動模式下，本機 Qwen 預設不開啟思考。" }))
-                            .child(div().id("reset_tuning").cursor_pointer().child("還原預設").on_click(cx.listener(|this, _, _, cx| {
-                                if this.change_tuning(|tuning| *tuning = Default::default()) { cx.notify(); }
-                            })))
+                            .child(self.model_controls(cx))
                     ))
             ))
             .when(self.show_tools && self.show_tuning, |view| view.child(div().mx_4().text_sm().child("模型參數區可向下捲動，查看更多設定。")))

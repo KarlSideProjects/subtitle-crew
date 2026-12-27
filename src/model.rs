@@ -397,13 +397,24 @@ pub struct ModelTuning {
     pub temperature: Option<f64>,
     pub thinking: Option<bool>,
     pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
 }
 
 impl ModelTuning {
     pub fn validate(&self) -> Result<(), String> {
-        if self
-            .temperature
-            .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
+        if [
+            (self.temperature, 0.0..=2.0),
+            (self.top_p, 0.0..=1.0),
+            (self.presence_penalty, -2.0..=2.0),
+            (self.frequency_penalty, -2.0..=2.0),
+        ]
+        .into_iter()
+        .any(|(value, range)| value.is_some_and(|value| !range.contains(&value)))
             || self.effort.as_deref().is_some_and(|value| {
                 self.thinking != Some(true) || !matches!(value, "low" | "medium" | "high")
             })
@@ -415,15 +426,37 @@ impl ModelTuning {
 
     pub fn signature(&self) -> String {
         if self == &Self::default() {
-            String::new()
-        } else {
-            format!(
-                "{:?}:{:?}:{:?}",
-                self.temperature.map(f64::to_bits),
-                self.thinking,
-                self.effort
-            )
+            return String::new();
         }
+        use std::fmt::Write;
+        let mut signature = format!(
+            "{:?}:{:?}:{:?}",
+            self.temperature.map(f64::to_bits),
+            self.thinking,
+            self.effort
+        );
+        for (name, value) in [
+            ("top_p", self.top_p),
+            ("presence_penalty", self.presence_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+        ] {
+            if let Some(value) = value {
+                let _ = write!(signature, ":{name}={}", value.to_bits());
+            }
+        }
+        signature
+    }
+
+    pub(crate) fn with_global(&self, global: &Self) -> Self {
+        let mut tuning = self.clone();
+        if global.thinking.is_some() {
+            tuning.thinking = global.thinking;
+            tuning.effort = global.effort.clone();
+        }
+        tuning.top_p = tuning.top_p.or(global.top_p);
+        tuning.presence_penalty = tuning.presence_penalty.or(global.presence_penalty);
+        tuning.frequency_penalty = tuning.frequency_penalty.or(global.frequency_penalty);
+        tuning
     }
 }
 
@@ -544,6 +577,7 @@ mod tuning_tests {
             temperature: Some(0.2),
             thinking: Some(true),
             effort: Some("low".into()),
+            ..Default::default()
         };
         assert!(tuning.validate().is_ok());
         assert_ne!(tuning.signature(), settings.tuning.signature());
@@ -552,6 +586,49 @@ mod tuning_tests {
         tuning.effort = None;
         tuning.temperature = Some(f64::NAN);
         assert!(tuning.validate().is_err());
+    }
+
+    #[test]
+    fn sampling_values_preserve_legacy_serialization_and_change_signatures() {
+        let old = r#"{"temperature":0.2,"thinking":false,"effort":null}"#;
+        let mut tuning: ModelTuning = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&tuning).unwrap(), old);
+        let signature = format!("Some({}):Some(false):None", 0.2f64.to_bits());
+        assert_eq!(tuning.signature(), signature);
+        tuning.top_p = Some(0.0);
+        assert!(tuning.validate().is_ok());
+        assert_ne!(tuning.signature(), signature);
+        let signature = tuning.signature();
+        tuning.presence_penalty = Some(-2.0);
+        assert_ne!(tuning.signature(), signature);
+        let signature = tuning.signature();
+        tuning.frequency_penalty = Some(2.0);
+        assert_ne!(tuning.signature(), signature);
+        assert!(tuning.validate().is_ok());
+        assert_eq!(
+            serde_json::from_str::<ModelTuning>(&serde_json::to_string(&tuning).unwrap()).unwrap(),
+            tuning
+        );
+        for invalid in [
+            ModelTuning {
+                top_p: Some(1.01),
+                ..Default::default()
+            },
+            ModelTuning {
+                top_p: Some(f64::NAN),
+                ..Default::default()
+            },
+            ModelTuning {
+                presence_penalty: Some(-2.01),
+                ..Default::default()
+            },
+            ModelTuning {
+                frequency_penalty: Some(f64::INFINITY),
+                ..Default::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
     }
 }
 

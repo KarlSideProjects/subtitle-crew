@@ -388,6 +388,8 @@ mod review_tuning_tests {
             temperature: Some(0.7),
             thinking: Some(false),
             effort: None,
+            top_p: Some(0.9),
+            ..Default::default()
         };
         assert_eq!(review_tuning(&manual, "high"), manual);
     }
@@ -462,7 +464,7 @@ pub fn review_stage_tuning(
             && url.port_or_known_default() == Some(8080)
             && model.to_ascii_lowercase().starts_with("qwen")
     });
-    if supported || base.thinking.is_some() {
+    if (supported && level != "off") || base.thinking.is_some() {
         review_tuning(base, level)
     } else {
         base.clone()
@@ -476,6 +478,18 @@ pub fn request(
     model: &str,
     key: &str,
     prompt: &str,
+) -> Result<String, String> {
+    request_with_default_off(config, meter, endpoint, model, key, prompt, false)
+}
+
+pub(crate) fn request_with_default_off(
+    config: &TranslationConfig,
+    meter: &mut Meter,
+    endpoint: &str,
+    model: &str,
+    key: &str,
+    prompt: &str,
+    default_off: bool,
 ) -> Result<String, String> {
     let limits = &config.limits;
     if !limits.input_per_million_usd.is_finite()
@@ -511,13 +525,14 @@ pub fn request(
             .0
             .send(TranslationEvent::ModelWaiting { active: waiting.1 });
     }
-    let result = crate::provider::complete_with_tuning(
+    let result = crate::provider::complete_with_default_off(
         endpoint,
         model,
         key,
         prompt,
         config.max_output_tokens,
         &limits.tuning,
+        default_off,
     );
     if let Some(waiting) = &meter.waiting {
         let mut waiting = waiting.lock().unwrap_or_else(|error| error.into_inner());
@@ -940,16 +955,17 @@ fn rescue_single(
         });
         let mut stage = config.clone();
         if level == "off" {
-            stage.limits.tuning.temperature = Some(0.2);
+            stage.limits.tuning.temperature.get_or_insert(0.2);
+        } else if stage.limits.tuning.thinking.is_none() {
+            stage.limits.tuning.thinking = Some(true);
+            stage.limits.tuning.effort = Some(level.to_owned());
         }
-        stage.limits.tuning.thinking = Some(level != "off");
-        stage.limits.tuning.effort = (level != "off").then(|| level.to_owned());
         let attempt = {
             let count = meter.translation_attempts.entry(cue.id).or_default();
             *count += 1;
             *count
         };
-        let raw = match request(
+        let raw = match request_with_default_off(
             &stage,
             meter,
             &config.endpoint,
@@ -960,6 +976,7 @@ fn rescue_single(
             } else {
                 &prompt
             },
+            level == "off",
         ) {
             Ok(raw) => raw,
             Err(error) => {
@@ -3370,7 +3387,7 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
                 serde_json::json!({"id":7,"translation":"你好<i>朋友</i>\n你好"}),
             ];
             let mut prompts = Vec::new();
-            for response in responses {
+            for response in responses.into_iter().cycle().take(8) {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut data = Vec::new();
                 let mut buffer = [0; 4096];
@@ -3441,8 +3458,24 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
             ("CONTEXT-SENTINEL", &sender),
             &mut Default::default(),
         );
+        config.limits.tuning = crate::model::ModelTuning {
+            temperature: Some(0.7),
+            thinking: Some(false),
+            top_p: Some(0.9),
+            ..Default::default()
+        };
+        let custom = translate_with_split(
+            &config,
+            Mode::Quick,
+            std::slice::from_ref(&cue),
+            &cancel,
+            &mut Meter::default(),
+            ("CONTEXT-SENTINEL", &sender),
+            &mut Default::default(),
+        );
         let requests = server.join().unwrap();
         assert_eq!(result[0].1.as_deref(), Ok("你好<i>朋友</i>\n你好"));
+        assert_eq!(custom[0].1, result[0].1);
         assert_eq!(meter.prompt_tokens, 8);
         assert_eq!(meter.completion_tokens, 12);
         assert_eq!(
@@ -3451,6 +3484,14 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
         );
         assert_eq!(requests[3]["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(requests[2]["temperature"], 0.2);
+        assert!(requests[2].get("reasoning_effort").is_none());
+        assert_eq!(requests[3]["reasoning_effort"], "low");
+        for request in &requests[4..] {
+            assert_eq!(request["temperature"], 0.7);
+            assert_eq!(request["top_p"], 0.9);
+            assert_eq!(request["chat_template_kwargs"]["enable_thinking"], false);
+            assert_eq!(request["reasoning_effort"], "none");
+        }
         let short = requests[2]["messages"][0]["content"].as_str().unwrap();
         let expanded = requests[3]["messages"][0]["content"].as_str().unwrap();
         assert!(short.contains("friend"));
@@ -3649,6 +3690,9 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
                 temperature: Some(0.2),
                 thinking: Some(true),
                 effort: Some("high".into()),
+                top_p: Some(0.8),
+                presence_penalty: Some(-0.2),
+                frequency_penalty: Some(1.4),
             },
             ModelTuning {
                 thinking: Some(false),
@@ -3703,10 +3747,15 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
             )
             .is_ok());
             let payload = server.join().unwrap();
-            assert_eq!(
-                payload.get("temperature").and_then(|v| v.as_f64()),
-                tuning.temperature
-            );
+            for (name, expected) in [
+                ("temperature", tuning.temperature),
+                ("top_p", tuning.top_p),
+                ("presence_penalty", tuning.presence_penalty),
+                ("frequency_penalty", tuning.frequency_penalty),
+            ] {
+                assert_eq!(payload.get(name).and_then(|v| v.as_f64()), expected);
+                assert_eq!(payload.get(name).is_some(), expected.is_some());
+            }
             assert_eq!(
                 payload
                     .get("chat_template_kwargs")
@@ -3716,7 +3765,11 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
             );
             assert_eq!(
                 payload.get("reasoning_effort").and_then(|v| v.as_str()),
-                tuning.effort.as_deref()
+                if tuning.thinking == Some(false) {
+                    Some("none")
+                } else {
+                    tuning.effort.as_deref()
+                }
             );
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3725,6 +3778,18 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
         for tuning in [
             ModelTuning {
                 temperature: Some(3.0),
+                ..Default::default()
+            },
+            ModelTuning {
+                top_p: Some(f64::NAN),
+                ..Default::default()
+            },
+            ModelTuning {
+                presence_penalty: Some(-2.01),
+                ..Default::default()
+            },
+            ModelTuning {
+                frequency_penalty: Some(2.01),
                 ..Default::default()
             },
             ModelTuning {
@@ -3771,6 +3836,8 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
             temperature: Some(0.6),
             thinking: Some(true),
             effort: Some("medium".into()),
+            top_p: Some(0.95),
+            ..Default::default()
         };
         save(&path, &project).unwrap();
         assert_eq!(

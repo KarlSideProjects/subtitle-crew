@@ -90,6 +90,8 @@ pub struct Editor {
     preview: Option<Vec<BatchChange>>,
     model_picker: Option<ModelPicker>,
     pub needs_focus: bool,
+    pub(super) tuning: Option<ModelTuning>,
+    tuning_open: bool,
 }
 
 impl Editor {
@@ -224,6 +226,10 @@ impl Studio {
             second,
             revision: self.revision,
             preview: None,
+            tuning: model_picker
+                .as_ref()
+                .map(|_| self.project.settings.advanced.tuning.clone()),
+            tuning_open: false,
             model_picker,
             needs_focus: true,
         });
@@ -501,6 +507,9 @@ impl Studio {
             "settings" => subtitle_crew::film::model_chat_endpoint(&first).map(|endpoint| {
                 updated.settings.endpoint = endpoint;
                 updated.settings.model = second;
+                if let Some(tuning) = &editor.tuning {
+                    updated.settings.advanced.tuning = tuning.clone();
+                }
             }),
             "advanced" => serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&first)
                 .map_err(|e| e.to_string())
@@ -653,6 +662,7 @@ impl Studio {
         };
         div()
             .size_full()
+            .when(editor.tuning_open, |page| page.track_focus(&self.focus))
             .bg(rgb(0xfff8ef))
             .text_color(rgb(0x49372d))
             .font_family(UI_FONT)
@@ -679,7 +689,7 @@ impl Studio {
             }))
             .child(
                 div()
-                    .id("inline_content")
+                    .id(if editor.tuning_open { "inline_tuning" } else { "inline_content" })
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(
@@ -693,6 +703,7 @@ impl Studio {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            .when(!editor.tuning_open, |d| d
                             .child(
                                 div()
                                     .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
@@ -706,6 +717,7 @@ impl Studio {
                                         .trim_start_matches("已開啟 ")
                                         .trim_start_matches("已開啟：")
                                 )))
+                            )
                             .when(
                                 editor.kind == "edit"
                                     || (editor.kind == "batch" && preview.is_none()),
@@ -759,8 +771,8 @@ impl Studio {
                                 d.child("尋找文字")
                             })
                             .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { "譯文（儲存後自動通過，接著核對下一個爭議句）" } else { "譯文" }))
-                            .when(editor.kind == "settings", |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址，例如 http://127.0.0.1:8080。填好後會自動查詢可用模型。", cx)))
-                            .when(preview.is_none(), |d| {
+                            .when(editor.kind == "settings" && !editor.tuning_open, |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址，例如 http://127.0.0.1:8080。填好後會自動查詢可用模型。", cx)))
+                            .when(preview.is_none() && !editor.tuning_open, |d| {
                                 d.child(editor.first.clone()).when_some(
                                     editor.second.clone(),
                                     |d, input| {
@@ -778,7 +790,11 @@ impl Studio {
                                 )
                             })
                             .when_some(editor.model_picker.as_ref(), |d, picker| {
-                                d.child(self.model_list(editor, picker, cx))
+                                if editor.tuning_open {
+                                    d.child(self.model_controls(cx))
+                                } else {
+                                    d.child(self.model_list(editor, picker, cx))
+                                }
                             })
                             .when_some(preview, |d, changes| {
                                 d.child(
@@ -853,6 +869,25 @@ impl Studio {
                                 cx.notify();
                             })),
                     )
+                    .when(editor.kind == "settings", |bar| bar
+                        .child(div().flex_1())
+                        .child(div().id("inline_model_controls").tab_index(0)
+                            .cursor_pointer().p_3().rounded_md().bg(rgb(0xf4e6d5))
+                            .child(if editor.tuning_open { "返回網址與模型" } else { "思考與取樣參數" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(editor) = &mut this.inline_editor {
+                                    editor.tuning_open = !editor.tuning_open;
+                                    editor.needs_focus = !editor.tuning_open;
+                                    if editor.tuning_open {
+                                        window.focus(&this.focus, cx);
+                                    }
+                                    #[cfg(test)]
+                                    if smoke_endpoint().is_some() {
+                                        eprintln!("SMOKE_TUNING_OPEN {}", editor.tuning_open);
+                                    }
+                                    cx.notify();
+                                }
+                            }))))
                     .when(final_edit && !self.status.is_empty(), |d| {
                         d.child(div().flex_1().min_w_0().text_sm().text_color(rgb(0xad452a)).child(self.status.clone()))
                     }),

@@ -248,20 +248,24 @@ fn review_prechecked_meter_mode<F: FnMut(&Progress)>(
     let tracker = meter.smart_attempts.clone();
     let mut ask = |prompt: &str, deep: bool| {
         let mut stage = config.clone();
-        stage.limits.tuning = if deep {
-            config.limits.v11.editor_tuning.clone()
+        let role = if deep {
+            &config.limits.v11.editor_tuning
         } else {
-            config.limits.v11.story_tuning.clone()
+            &config.limits.v11.story_tuning
         };
-        stage.limits.tuning.thinking = Some(deep);
-        stage.limits.tuning.effort = deep.then(|| "high".into());
-        let result = engine::request(
+        stage.limits.tuning = role.with_global(&config.limits.tuning);
+        if config.limits.tuning.thinking.is_none() {
+            stage.limits.tuning.thinking = deep.then_some(true);
+            stage.limits.tuning.effort = deep.then(|| "high".into());
+        }
+        let result = engine::request_with_default_off(
             &stage,
             meter,
             &config.endpoint,
             &config.model,
             &config.key,
             &format!("{prompt}\n只回 JSON，不要審核摘要、說明或 Markdown。"),
+            !deep,
         );
         if let Some(path) = std::env::var_os("SUBTRANS_SMART_TRACE") {
             use std::io::Write;
@@ -1725,6 +1729,17 @@ mod tests {
                     let end = data.windows(4).position(|v| v == b"\r\n\r\n").unwrap();
                     let request: serde_json::Value =
                         serde_json::from_slice(&data[end + 4..]).unwrap();
+                    assert_eq!(request["chat_template_kwargs"]["enable_thinking"], false);
+                    assert_eq!(
+                        request
+                            .get("reasoning_effort")
+                            .and_then(|value| value.as_str()),
+                        fail_first.then_some("none")
+                    );
+                    assert_eq!(request["temperature"], 0.7);
+                    assert_eq!(request["top_p"], 0.8);
+                    assert_eq!(request["presence_penalty"], -0.3);
+                    assert_eq!(request["frequency_penalty"], 0.4);
                     let prompt = request["messages"][0]["content"].as_str().unwrap();
                     let rows: Vec<serde_json::Value> = serde_json::from_str(
                         prompt
@@ -1765,6 +1780,12 @@ mod tests {
             let targets: HashSet<_> = (1..=21).collect();
             let mut cfg = config();
             cfg.endpoint = endpoint;
+            cfg.limits.tuning.thinking = fail_first.then_some(false);
+            cfg.limits.tuning.top_p = Some(0.8);
+            cfg.limits.tuning.presence_penalty = Some(1.0);
+            cfg.limits.tuning.frequency_penalty = Some(0.4);
+            cfg.limits.v11.story_tuning.temperature = Some(0.7);
+            cfg.limits.v11.story_tuning.presence_penalty = Some(-0.3);
             let mut updates = Vec::new();
             let out = review_selected(&cues, &targets, &cfg, &AtomicBool::new(false), 1, |p| {
                 updates.push(p.clone())

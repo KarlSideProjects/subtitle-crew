@@ -47,6 +47,7 @@ fn tuning_from_env() -> Result<ModelTuning, Box<dyn std::error::Error>> {
             .map(|v| v.parse())
             .transpose()?,
         effort: optional_env("SUBTRANS_EFFORT")?,
+        ..Default::default()
     };
     tuning.validate()?;
     Ok(tuning)

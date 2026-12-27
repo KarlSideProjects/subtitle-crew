@@ -22,7 +22,248 @@ fn select_version(project: &mut Project, busy: bool, version: u8) -> bool {
     true
 }
 
+struct SamplingControl {
+    name: &'static str,
+    title: &'static str,
+    help: &'static str,
+    presets: [f64; 3],
+    min: f64,
+    max: f64,
+    value: Option<f64>,
+    set: fn(&mut ModelTuning, Option<f64>),
+}
+
+fn tuning_step(value: f64, delta: f64, min: f64, max: f64) -> f64 {
+    (((value + delta) * 100.).round() / 100.).clamp(min, max)
+}
+
+fn tuning_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    active: bool,
+    change: impl Fn(&mut ModelTuning) + Copy + 'static,
+    cx: &mut Context<Studio>,
+) -> Stateful<Div> {
+    let apply = move |this: &mut Studio, cx: &mut Context<Studio>| {
+        if this.change_tuning(change) {
+            cx.notify();
+        }
+    };
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .whitespace_nowrap()
+        .bg(rgb(if active { 0xad452a } else { 0xf4e6d5 }))
+        .text_color(rgb(if active { 0xffffff } else { 0x5c382d }))
+        .hover(|b| b.bg(rgb(if active { 0x92361f } else { 0xffd6ab })))
+        .focus_visible(|b| b.bg(rgb(0x126250)).text_color(rgb(0xffffff)))
+        .child(label.into())
+        .on_click(cx.listener(move |this, _, _, cx| apply(this, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                apply(this, cx);
+                cx.stop_propagation();
+            }
+        }))
+}
+
 impl Studio {
+    pub(super) fn model_controls(&self, cx: &mut Context<Self>) -> Div {
+        let tuning = self.current_tuning();
+        let hint = |text| div().text_color(rgb(0x6b584e)).child(text);
+        let row = || div().flex().items_center().flex_wrap().gap_1();
+        let mut thinking = row();
+        for (i, (label, enabled)) in [("自動", None), ("關閉", Some(false)), ("開啟", Some(true))]
+            .into_iter()
+            .enumerate()
+        {
+            thinking = thinking.child(tuning_button(
+                ("settings_thinking", i),
+                label,
+                tuning.thinking == enabled,
+                move |t| {
+                    t.thinking = enabled;
+                    if enabled != Some(true) {
+                        t.effort = None;
+                    }
+                },
+                cx,
+            ));
+        }
+        if tuning.thinking == Some(true) {
+            let mut effort = row().child("強度");
+            for (i, (label, value)) in [
+                ("預設", None),
+                ("低", Some("low")),
+                ("中", Some("medium")),
+                ("高", Some("high")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                effort = effort.child(tuning_button(
+                    ("settings_effort", i),
+                    label,
+                    tuning.effort.as_deref() == value,
+                    move |t| t.effort = value.map(str::to_owned),
+                    cx,
+                ));
+            }
+            thinking = thinking.child(effort);
+        }
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(0xfffdf9))
+            .text_sm()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window)
+                            .child("模型參數"),
+                    )
+                    .child(tuning_button(
+                        "reset_tuning",
+                        "還原全部預設",
+                        false,
+                        |t| *t = ModelTuning::default(),
+                        cx,
+                    )),
+            )
+            .child(hint(
+                "智慧審校各角色的溫度可分別設定。混合初翻使用固定設定，不受這裡的調整影響。",
+            ))
+            .child(
+                row()
+                    .justify_between()
+                    .child(row().child(div().font_weight(FontWeight::BOLD).child("思考模式")).child(hint("reasoning_effort")))
+                    .child(thinking),
+            )
+            .child(hint(
+                "自動由程式決定。關閉可減少等待。開啟後，強度越高，模型通常思考越久。部分模型不支援。",
+            ));
+        for option in [
+            SamplingControl {
+                name: "temperature",
+                title: "溫度",
+                help: "低時用字較一致，高時譯法較多變。翻字幕可先試 0.2。",
+                presets: [0.2, 0.3, 0.6],
+                min: 0.,
+                max: 2.,
+                value: tuning.temperature,
+                set: |t, v| t.temperature = v,
+            },
+            SamplingControl {
+                name: "top_p",
+                title: "取樣範圍",
+                help: "低時集中選常見的詞，高時保留更多選擇。建議先只調溫度或取樣範圍其中一項。",
+                presets: [0.85, 0.9, 1.],
+                min: 0.,
+                max: 1.,
+                value: tuning.top_p,
+                set: |t, v| t.top_p = v,
+            },
+            SamplingControl {
+                name: "presence_penalty",
+                title: "重複用詞懲罰",
+                help: "高時少用已出現過的詞，負值則鼓勵重用。太高可能讓人名和專有名詞不一致。",
+                presets: [0., 0.05, 0.1],
+                min: -2.,
+                max: 2.,
+                value: tuning.presence_penalty,
+                set: |t, v| t.presence_penalty = v,
+            },
+            SamplingControl {
+                name: "frequency_penalty",
+                title: "重複次數懲罰",
+                help: "高時越常出現的詞越不容易再用，負值則相反。太高可能省略刻意重複的台詞。",
+                presets: [0., 0.05, 0.1],
+                min: -2.,
+                max: 2.,
+                value: tuning.frequency_penalty,
+                set: |t, v| t.frequency_penalty = v,
+            },
+        ] {
+            let set = option.set;
+            let mut choices = row();
+            for (i, value) in std::iter::once(None)
+                .chain(option.presets.map(Some))
+                .enumerate()
+            {
+                choices = choices.child(tuning_button(
+                    (option.name, i),
+                    value.map_or_else(|| "預設".into(), |v| v.to_string()),
+                    option.value == value,
+                    move |t| set(t, value),
+                    cx,
+                ));
+            }
+            let mut adjust = row();
+            for (i, (label, delta)) in [("−", -0.05), ("＋", 0.05)].into_iter().enumerate() {
+                if i == 1 {
+                    adjust = adjust.child(
+                        div()
+                            .min_w(px(54.))
+                            .text_center()
+                            .font_weight(FontWeight::BOLD)
+                            .child(
+                                option
+                                    .value
+                                    .map_or_else(|| "預設".into(), |v| v.to_string()),
+                            ),
+                    );
+                }
+                let next = tuning_step(
+                    option.value.unwrap_or(option.presets[0]),
+                    delta,
+                    option.min,
+                    option.max,
+                );
+                adjust = adjust.child(tuning_button(
+                    (option.name, 4 + i),
+                    label,
+                    false,
+                    move |t| set(t, Some(next)),
+                    cx,
+                ));
+            }
+            panel = panel.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(0xead9c8))
+                    .pt_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .child(div().font_weight(FontWeight::BOLD).child(option.title))
+                                    .child(hint(option.name)),
+                            )
+                            .child(row().gap_3().child(choices).child(adjust)),
+                    )
+                    .child(hint(option.help)),
+            );
+        }
+        panel
+    }
+
     pub(super) fn settings_help(
         &self,
         id: &'static str,
@@ -138,7 +379,6 @@ impl Studio {
 
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.cancel.is_some() || self.starting;
-        let tuning = &self.project.settings.advanced.tuning;
         div()
             .size_full()
             .track_focus(&self.focus)
@@ -381,101 +621,7 @@ impl Studio {
                                         ),
                                     )),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(self.settings_help("temperature", if self.project.settings.advanced.hybrid_draft { "審校模型溫度" } else { "溫度" }, "控制模型回答的隨機程度；不確定時選預設。例如 0.2 較穩定，較高數值可能產生更多變化。", cx))
-                                        .children(
-                                            [
-                                                ("預設", None),
-                                                ("0", Some(0.0)),
-                                                ("0.2", Some(0.2)),
-                                                ("0.6", Some(0.6)),
-                                                ("1", Some(1.0)),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(
-                                                |(i, (label, value))| {
-                                                    div()
-                                                        .id(("settings_temperature", i))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .bg(rgb(if tuning.temperature == value {
-                                                            0xffe7cd
-                                                        } else {
-                                                            0xfaf3e7
-                                                        }))
-                                                        .child(label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if this.change_tuning(|t| {
-                                                                    t.temperature = value
-                                                                }) {
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(self.settings_help("thinking", "思考強度", "調整支援此功能的模型思考量；不確定時選自動。例如選高可能花較多時間，實際效果依模型而定。", cx))
-                                        .children(
-                                            [
-                                                ("自動", None, None),
-                                                ("關閉", Some(false), None),
-                                                ("低", Some(true), Some("low")),
-                                                ("中", Some(true), Some("medium")),
-                                                ("高", Some(true), Some("high")),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(
-                                                |(i, (label, thinking, effort))| {
-                                                    div()
-                                                        .id(("settings_thinking", i))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .bg(rgb(
-                                                            if tuning.thinking == thinking
-                                                                && tuning.effort.as_deref()
-                                                                    == effort
-                                                            {
-                                                                0xffe7cd
-                                                            } else {
-                                                                0xfaf3e7
-                                                            },
-                                                        ))
-                                                        .child(label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if this.change_tuning(|t| {
-                                                                    t.thinking = thinking;
-                                                                    t.effort =
-                                                                        effort.map(str::to_string);
-                                                                }) {
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                },
-                                            ),
-                                        ),
-                                )
+                                .child(self.model_controls(cx))
                                 .child(
                                     div()
                                         .flex()
@@ -561,6 +707,14 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tuning_steps_avoid_float_noise_and_respect_limits() {
+        assert_eq!(tuning_step(0.9, -0.05, 0., 1.), 0.85);
+        assert_eq!(tuning_step(0.25, 0.05, 0., 2.), 0.3);
+        assert_eq!(tuning_step(-2., -0.05, -2., 2.), -2.);
+        assert_eq!(tuning_step(1., 0.05, 0., 1.), 1.);
+    }
+
     #[test]
     fn help_toggles_and_switches_without_changing_settings() {
         assert_eq!(toggle_tip(None, "model"), Some("model"));
