@@ -744,6 +744,9 @@ impl Studio {
             self.status = "字幕已保留或資料過期".into();
             return;
         }
+        if accept {
+            self.project.series.manual_cues.insert(cue.id);
+        }
         self.project.review_session.decide(
             suggestion,
             qa::session::signature(&prompt),

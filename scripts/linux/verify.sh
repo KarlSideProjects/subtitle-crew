@@ -151,6 +151,7 @@ MOCK
     test -f "$UPDATE_TEST/restarted"
     test ! -e "$update_dir"
 
+    cached="$XDG_CACHE_HOME/SubtitleCrew/updates/SubtitleCrew-Linux-x64.deb"
     for failure in hash apt; do
         rm -f -- "$UPDATE_TEST/restarted" "$UPDATE_TEST/apt"
         prepare_update deb
@@ -167,8 +168,15 @@ MOCK
         grep -q '重新開啟字幕小隊' "$UPDATE_TEST/dialog"
         if [[ $failure == hash ]]; then
             test ! -e "$UPDATE_TEST/apt"
+            test ! -e "$cached"
         else
             test -f "$UPDATE_TEST/apt"
+            grep -q '已保留安裝包' "$UPDATE_TEST/dialog"
+            prepare_update deb
+            cp -- "$cached" "$update_file"
+            timeout 10s bash "$update_dir/update.sh" "$old" "$update_file" "${hash%% *}" "$old_exe"
+            test ! -e "$cached"
+            test -f "$UPDATE_TEST/restarted"
         fi
     done
 

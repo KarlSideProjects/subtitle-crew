@@ -14,11 +14,14 @@ mod gui_studio;
 use gui_flow::Flow;
 mod gui_glossary;
 mod gui_journey;
+mod gui_models;
 mod gui_pages;
 mod gui_review;
 mod gui_settings;
 mod gui_update;
+mod review_playback;
 mod update;
+mod update_rate;
 mod video;
 
 use gpui::{
@@ -139,6 +142,7 @@ fn new_gui_project() -> Project {
     settings.translation_mode = Some(Mode::Standard);
     settings.max_batch_chars = 1100;
     settings.max_output_tokens = 4096;
+    project.series = subtitle_crew::series::Series::new_project();
     project
 }
 
@@ -150,6 +154,8 @@ struct Studio {
     audio_import: Option<gui_files::AudioImport>,
     original_path: Option<String>,
     saved_project: Option<String>,
+    progress_file: Option<(std::path::PathBuf, Vec<u8>)>,
+    series_panel: gui_glossary::SeriesPanel,
     draft_prompt: bool,
     final_review: Option<gui_final_review::FinalReview>,
     final_resume: Option<gui_final_review::ReviewResume>,
@@ -167,6 +173,7 @@ struct Studio {
     dependency_status: Option<String>,
     dependency_running: bool,
     updater: gui_update::State,
+    models: gui_models::State,
     model_checks: usize,
     project: Project,
     selected: usize,
@@ -322,6 +329,7 @@ fn restore_v11(project: &mut Project, index: usize) -> bool {
     if !engine::apply_translation(project, record.id, version, record.original) {
         return false;
     }
+    project.series.manual_cues.insert(record.id);
     project.v11.records[index].outcome = "已還原".into();
     project.v11.applied = project.v11.applied.saturating_sub(1);
     true
@@ -395,13 +403,28 @@ fn project_changed(project: &Project, saved: Option<&str>) -> bool {
     serde_json::to_string(project).ok().as_deref() != saved
 }
 
-fn save_progress(path: &str, original: Option<&str>, project: &Project) -> Result<(), String> {
+fn save_progress(
+    path: &str,
+    original: Option<&str>,
+    project: &Project,
+    current: Option<&(std::path::PathBuf, Vec<u8>)>,
+) -> Result<(std::path::PathBuf, Vec<u8>), String> {
     if original.into_iter().chain(project.original_path.as_deref()).chain(project.video_path.as_deref()).any(|source| {
         path == source || matches!((fs::canonicalize(path), fs::canonicalize(source)), (Ok(a), Ok(b)) if a == b)
     }) {
         return Err("不能覆寫原始字幕或影片，請選擇其他位置".into());
     }
-    engine::save(Path::new(path), project)
+    let path = Path::new(path);
+    let target = path.canonicalize().ok();
+    let expected = current
+        .filter(|(file, _)| Some(file) == target.as_ref())
+        .map(|(_, snapshot)| snapshot.as_slice());
+    let snapshot = serde_json::to_vec_pretty(project).map_err(|error| error.to_string())?;
+    engine::save_checked(path, project, expected, false)?;
+    Ok((
+        path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+        snapshot,
+    ))
 }
 
 fn quality(project: &Project) -> qa::Report {
@@ -944,6 +967,9 @@ impl Studio {
             qa::decision::Decision::Rejected
         };
         for item in &unit.suggestions {
+            if accept {
+                staged.series.manual_cues.insert(item.cue_id);
+            }
             staged.review_session.decide(
                 item.clone(),
                 unit.prompt.clone(),
@@ -2238,6 +2264,13 @@ impl Studio {
     }
 
     fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if self.series_panel.busy {
+            return;
+        }
+        if action == "close" && self.models.busy() {
+            self.open_models(cx);
+            return;
+        }
         if action == "close" && self.audio_import.is_some() {
             self.cancel_audio_import(cx);
             return;
@@ -2279,6 +2312,10 @@ impl Studio {
             cx.notify();
             return;
         }
+        if action == "series_manage" {
+            self.open_series(cx);
+            return;
+        }
         if action == "glossary" && !self.project.glossary.pending.is_empty() {
             self.open_editor("confirm_glossary", cx);
             return;
@@ -2301,6 +2338,7 @@ impl Studio {
             self.open_final_review(cx);
             return;
         }
+        let progress_file = self.progress_file.clone();
         let video_source = self.video_source.clone();
         let original_path = self.original_path.clone();
         let dirty = matches!(
@@ -2309,6 +2347,7 @@ impl Studio {
         ) && !self.no_file
             && project_changed(&self.project, self.saved_project.as_deref());
         if action == "close" && !dirty {
+            self.final_review = None;
             cx.quit();
             return;
         }
@@ -2362,6 +2401,7 @@ impl Studio {
         let (kind_sender, kind_receiver) = std::sync::mpsc::channel();
         let (preview_sender, preview_receiver) = std::sync::mpsc::channel();
         let (video_sender, video_receiver) = std::sync::mpsc::channel();
+        let (progress_file_sender, progress_file_receiver) = std::sync::mpsc::channel();
         let (saved_sender, saved_receiver) = std::sync::mpsc::channel();
         let (original_sender, original_receiver) = std::sync::mpsc::channel();
         let work = cx.background_executor().spawn(async move {
@@ -2396,8 +2436,16 @@ impl Studio {
                 && should_save_changes(action == "close")?
             {
                 let path = dialog(&["--file-selection", "--save", "--title=儲存專案"])?;
-                if let Err(error) = save_progress(&path, original_path.as_deref(), &project) {
-                    return Some(Err(error));
+                match save_progress(
+                    &path,
+                    original_path.as_deref(),
+                    &project,
+                    progress_file.as_ref(),
+                ) {
+                    Ok(snapshot) => {
+                        let _ = progress_file_sender.send(snapshot);
+                    }
+                    Err(error) => return Some(Err(error)),
                 }
                 let _ = saved_sender.send(serde_json::to_string(&project).ok());
             }
@@ -2407,7 +2455,12 @@ impl Studio {
                     Some(gui_glossary::action(project, action))
                 }
                 "open" => dialog(&["--file-selection", "--title=開啟專案"]).map(|p| {
-                    engine::load(Path::new(&p)).map(|mut v| {
+                    let path = Path::new(&p);
+                    engine::load_snapshot(path).map(|(mut v, bytes)| {
+                        let _ = progress_file_sender.send((
+                            path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+                            bytes,
+                        ));
                         migrate_v10_project(&mut v);
                         if let Some(path) = &v.original_path {
                             let _ = original_sender.send(path.clone());
@@ -2428,8 +2481,16 @@ impl Studio {
                     })
                 }),
                 "save" => dialog(&["--file-selection", "--save", "--title=儲存專案"]).map(|p| {
-                    save_progress(&p, original_path.as_deref(), &project)
-                        .map(|()| (None, "已儲存專案".to_string()))
+                    save_progress(
+                        &p,
+                        original_path.as_deref(),
+                        &project,
+                        progress_file.as_ref(),
+                    )
+                    .map(|snapshot| {
+                        let _ = progress_file_sender.send(snapshot);
+                        (None, "已儲存專案".to_string())
+                    })
                 }),
                 "import" => chosen
                     .or_else(|| dialog(&["--file-selection", "--title=匯入原文 SRT"]))
@@ -2445,6 +2506,7 @@ impl Studio {
                                         original_baseline: new_baseline(&cues),
                                         original_path: Some(p.clone()),
                                         cues,
+                                        series: subtitle_crew::series::Series::new_project(),
                                         settings: gui_glossary::fresh(
                                             project.settings,
                                             project.glossary.complete
@@ -2545,6 +2607,7 @@ impl Studio {
                             format!("已開啟 {}", video_title(path, &track))
                         };
                         let subtitle_track = asr_track.is_none().then_some(track.index);
+                        let asr_audio_stream = asr_track.as_ref().map(|_| track.index);
                         let _ = video_sender.send((
                             p.clone(),
                             tracks,
@@ -2566,8 +2629,10 @@ impl Studio {
                                 video_path: Some(p.clone()),
                                 video_track: subtitle_track,
                                 asr_track,
+                                asr_audio_stream,
                                 cues,
                                 settings,
+                                series: subtitle_crew::series::Series::new_project(),
                                 ..Default::default()
                             }),
                             title,
@@ -2619,6 +2684,10 @@ impl Studio {
                         .and_then(|data| {
                             let mut updated = project;
                             srt::pair_translation(&mut updated.cues, &data)?;
+                            updated
+                                .series
+                                .manual_cues
+                                .extend(updated.cues.iter().map(|cue| cue.id));
                             Ok((Some(updated), "已匯入譯文字幕".to_string()))
                         })
                 }),
@@ -2894,6 +2963,7 @@ impl Studio {
                 let audio_cancelled = audio.is_some() && audio_cancel.load(Ordering::Relaxed);
                 if let Ok(Some(saved)) = saved_receiver.try_recv() {
                     this.saved_project = Some(saved);
+                    this.progress_file = progress_file_receiver.try_recv().ok();
                 }
                 if audio_cancelled {
                     this.flow.log("已取消語音辨識");
@@ -2921,6 +2991,12 @@ impl Studio {
                             this.preview_cache.invalidate();
                             if matches!(action, "open" | "import" | "video" | "track") {
                                 this.original_path = original_receiver.try_recv().ok();
+                                this.progress_file = if action == "open" {
+                                    progress_file_receiver.try_recv().ok()
+                                } else {
+                                    None
+                                };
+                                this.series_panel = Default::default();
                                 this.video_source = if matches!(action, "video" | "track" | "open")
                                 {
                                     video_receiver.try_recv().ok()
@@ -3041,6 +3117,7 @@ impl Studio {
                                     && !this.starting
                                     && this.inline_editor.is_none()
                                 {
+                                    this.final_review = None;
                                     cx.quit();
                                     return;
                                 }
@@ -3057,6 +3134,9 @@ impl Studio {
                                     }
                                 }
                                 return;
+                            }
+                            if action == "save" {
+                                this.progress_file = progress_file_receiver.try_recv().ok();
                             }
                             if action == "save" && this.revision == revision {
                                 this.saved_project = serde_json::to_string(&this.project).ok();
@@ -3131,11 +3211,20 @@ impl Render for Studio {
             }
             return self.editor_page(cx);
         }
+        if self.series_panel.active {
+            if !self.focus.contains_focused(window, cx) {
+                window.focus(&self.focus, cx);
+            }
+            return self.series_page(cx);
+        }
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
         if self.final_review.is_some() {
             return self.final_review_page(cx);
+        }
+        if self.models.visible {
+            return self.model_page(cx);
         }
         if self.show_settings {
             return self.settings_page(cx);
@@ -3662,7 +3751,7 @@ impl Render for Studio {
                     }),
             )
             .when(self.show_tools, |view| view.child(
-                div().id("tool_settings_scroll").mx_4().max_h(px(180.)).overflow_y_scroll().child(div().flex().gap_2().items_center().children([("series_in","沿用字庫"),("glossary","核對名詞"),("edit_names","編輯字庫"),("series_out","另存字庫")].into_iter().map(|(id,name)|div().id(id).cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child(name).on_click(cx.listener(move|this,_,_,cx|this.action(id,cx))))).child(format!("{} 個詞 · {} 個待確認",self.project.settings.advanced.terms.len(),self.project.glossary.pending.len()))).child(div().id("toggle_tuning").cursor_pointer().py_1()
+                div().id("tool_settings_scroll").mx_4().max_h(px(180.)).overflow_y_scroll().child(div().flex().gap_2().items_center().children([("series_in","沿用字庫"),("glossary","核對名詞"),("edit_names","編輯字庫"),("series_out","另存字庫"),("series_manage","跨集譯名")].into_iter().map(|(id,name)|div().id(id).cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child(name).on_click(cx.listener(move|this,_,_,cx|this.action(id,cx))))).child(format!("{} 個詞 · {} 個待確認",self.project.settings.advanced.terms.len(),self.project.glossary.pending.len()))).child(div().id("toggle_tuning").cursor_pointer().py_1()
                     .child(if self.show_tuning { "收起模型參數" } else { "模型參數" })
                     .on_click(cx.listener(|this, _, _, cx| { this.show_tuning = !this.show_tuning; cx.notify(); })))
                     .when(self.show_tuning, |view| view.child(
@@ -4282,6 +4371,7 @@ impl Render for Studio {
                                                             cue.version,
                                                             replacement,
                                                         ) {
+                                                            this.project.series.manual_cues.insert(cue.id);
                                                             this.undo = Some(previous);
                                                             this.revision += 1;
                                                             this.status = "已接受建議".into();
@@ -4542,6 +4632,7 @@ fn main() {
                     .map(Path::new)
                     .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")))
                     .map(|p| p.to_string_lossy().into_owned());
+                let mut progress_file = None;
                 let (initial, status) = match path {
                     Some(path) => {
                         let path = Path::new(&path);
@@ -4559,7 +4650,10 @@ fn main() {
                                     ..new_gui_project()
                                 })
                         } else {
-                            engine::load(path)
+                            engine::load_snapshot(path).map(|(project, bytes)| {
+                                progress_file = Some((path.canonicalize().unwrap_or_else(|_| path.to_owned()), bytes));
+                                project
+                            })
                         };
                         match loaded {
                             Ok(mut project) => {
@@ -4598,6 +4692,7 @@ fn main() {
                         focus,
                         dependency_status: None,
                         updater: gui_update::State::Hidden,
+                        models: Default::default(),
                         flow: Flow::default(),
                         journey: if cfg!(test)
                             && std::env::var_os("SUBTRANS_JOURNEY_SMOKE").is_none()
@@ -4614,6 +4709,8 @@ fn main() {
                         saved_project: initial
                             .as_ref()
                             .and_then(|project| serde_json::to_string(project).ok()),
+                        progress_file,
+                        series_panel: Default::default(),
                         draft_prompt: false,
                         final_review: None,
                         final_resume: None,
@@ -4763,12 +4860,12 @@ mod gui_tests {
         };
         let restored: Project =
             serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
-        assert!(save_progress(video.to_str().unwrap(), None, &restored).is_err());
+        assert!(save_progress(video.to_str().unwrap(), None, &restored, None).is_err());
         #[cfg(unix)]
         {
             let alias = dir.join("alias.mkv");
             std::os::unix::fs::symlink(&video, &alias).unwrap();
-            assert!(save_progress(alias.to_str().unwrap(), None, &restored).is_err());
+            assert!(save_progress(alias.to_str().unwrap(), None, &restored, None).is_err());
         }
         assert_eq!(fs::read(&video).unwrap(), b"synthetic video");
         fs::remove_dir_all(dir).unwrap();
@@ -4783,7 +4880,7 @@ mod gui_tests {
         assert!(project_changed(&project, Some(&saved)));
         project.settings.model.clear();
         assert!(!project_changed(&project, Some(&saved)));
-        assert!(save_progress("original.srt", Some("original.srt"), &project).is_err());
+        assert!(save_progress("original.srt", Some("original.srt"), &project, None).is_err());
     }
 
     #[test]

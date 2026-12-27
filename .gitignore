@@ -19,3 +19,6 @@ private-acceptance/
 
 __pycache__/
 *.py[cod]
+
+*.subtrans-lock
+*.before-series-*.json

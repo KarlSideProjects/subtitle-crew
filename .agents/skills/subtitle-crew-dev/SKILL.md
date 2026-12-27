@@ -42,6 +42,9 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
 | Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
 | Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/deb-launch.sh` `scripts/linux/verify.sh` |
+| 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
+| 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
+| 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
 | 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
 | 發行兩個平台 | `scripts/release.sh` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |

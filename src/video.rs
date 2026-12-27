@@ -229,14 +229,15 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
     Ok(tracks)
 }
 
+fn number(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_str()?
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+}
+
 fn audio_duration_ms(stream: &serde_json::Value, format: &serde_json::Value) -> Option<u64> {
-    fn number(value: &serde_json::Value) -> Option<f64> {
-        value
-            .as_str()?
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-    }
     fn millis(seconds: f64) -> Option<u64> {
         let value = (seconds * 1000.).round();
         (value > 0. && value < u64::MAX as f64).then_some(value as u64)
@@ -264,7 +265,10 @@ fn audio_duration_ms(stream: &serde_json::Value, format: &serde_json::Value) -> 
 }
 
 pub fn audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
-    let probe = probe_streams(path)?;
+    probed_audio_tracks(&probe_streams(path)?)
+}
+
+fn probed_audio_tracks(probe: &Probe) -> Result<Vec<Track>, String> {
     let tracks = probe
         .streams
         .iter()
@@ -281,6 +285,65 @@ pub fn audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
         return Err("影片沒有音軌，無法辨識語音。請匯入外掛 SRT 字幕。".into());
     }
     Ok(tracks)
+}
+
+pub fn review_playback_command(
+    path: &Path,
+    asr_stream: Option<usize>,
+    asr_label: Option<&str>,
+    start_ms: u64,
+    duration_ms: u64,
+) -> Result<Command, String> {
+    let path = local_path(path)?;
+    let probe = probe_streams(&path)?;
+    let duration = duration_ms as f64 / 1000.0;
+    let seek = start_ms as f64 / 1000.0;
+    let start = number(&probe.format["start_time"]).unwrap_or_default() + seek;
+    // ffplay can seek back to a keyframe, so trim both streams on the video timeline.
+    let range = format!("start={start:.6}:end={:.6}", start + duration);
+    let mut command = crate::dependencies::command("ffplay");
+    input_options(&mut command).args([
+        "-noinfbuf",
+        "-autoexit",
+        "-x",
+        "640",
+        "-y",
+        "360",
+        "-window_title",
+        "字幕小隊・片段播放",
+        "-ss",
+        &format!("{seek:.3}"),
+        "-t",
+        &format!("{duration:.3}"),
+        "-vf",
+        &format!("trim={range}"),
+        "-af",
+        &format!("atrim={range}"),
+    ]);
+    if asr_stream.is_some() || asr_label.is_some() {
+        let tracks = probed_audio_tracks(&probe)?;
+        let index = match asr_stream {
+            Some(index) if tracks.iter().any(|track| track.index == index) => index,
+            Some(_) => return Err("影片已找不到辨識時選用的音軌".into()),
+            None => tracks
+                .iter()
+                .find(|track| {
+                    asr_label.is_some_and(|label| {
+                        label == track.label
+                            || label
+                                .split_once(" · ")
+                                .is_some_and(|(_, original)| original == track.label)
+                    })
+                })
+                .map(|track| track.index)
+                .ok_or(
+                    "無法確認舊專案的辨識音軌。請在影片播放器手動選軌，核對原音後再回來審校。",
+                )?,
+        };
+        command.args(["-ast", &index.to_string()]);
+    }
+    command.arg("-i").arg(path);
+    Ok(command)
 }
 
 pub fn audio_command(path: &Path, track: &Track, wav: &Path) -> Result<Command, String> {
@@ -520,6 +583,69 @@ mod tests {
         assert_eq!(audio[1].duration_ms, Some(1500));
         assert_eq!(audio[1].language.as_deref(), Some("jpn"));
         assert_eq!(audio[1].label, "音軌 2 · 日文 (jpn) - 測試音軌");
+        let project = subtitle_crew::model::Project {
+            asr_track: Some(audio[1].label.clone()),
+            asr_audio_stream: Some(audio[1].index),
+            ..Default::default()
+        };
+        let snapshot = dir.path().join("辨識進度.json");
+        subtitle_crew::engine::save(&snapshot, &project).unwrap();
+        let loaded = subtitle_crew::engine::load(&snapshot).unwrap();
+        assert_eq!(loaded.asr_audio_stream, Some(2));
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(snapshot).unwrap()).unwrap();
+        saved.as_object_mut().unwrap().remove("asr_audio_stream");
+        let old: subtitle_crew::model::Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(old.asr_audio_stream, None);
+        let old_label = format!("CPU · {}", old.asr_track.unwrap());
+        let old_command = review_playback_command(&video, None, Some(&old_label), 0, 1800).unwrap();
+        assert!(old_command
+            .get_args()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|args| args == ["-ast", "2"]));
+        assert!(review_playback_command(&video, None, Some("來源不明"), 0, 1800).is_err());
+        assert!(review_playback_command(&video, Some(0), Some(&old_label), 0, 1800).is_err());
+        let command = review_playback_command(
+            &video,
+            loaded.asr_audio_stream,
+            loaded.asr_track.as_deref(),
+            650,
+            250,
+        )
+        .unwrap();
+        assert!(command
+            .get_args()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|args| args == ["-ast", "2"]));
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = command;
+            let audio_filter = command
+                .get_args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|args| args[0] == "-af")
+                .unwrap()[1]
+                .to_string_lossy();
+            let stats = format!("{audio_filter},astats");
+            let playback = command
+                .env("SDL_AUDIODRIVER", "dummy")
+                .args(["-v", "info", "-vn", "-nodisp", "-af", &stats])
+                .output()
+                .unwrap();
+            assert!(playback.status.success());
+            let log = String::from_utf8_lossy(&playback.stderr);
+            assert!(
+                log.lines().any(|line| {
+                    line.split_once("Zero crossings: ")
+                        .and_then(|(_, count)| count.parse::<usize>().ok())
+                        .is_some_and(|count| (430..=450).contains(&count))
+                }),
+                "預期 ffplay 播放第二軌的 880 Hz：{log}"
+            );
+        }
         assert!(audio_command(&video, &audio[1], &wav)
             .unwrap()
             .status()

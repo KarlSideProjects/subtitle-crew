@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
-from cohere_asr import download, live_reporter, prepare
+from cohere_asr import cleanup, download, inventory, live_reporter, prepare, probe
 from cohere_infer import (
     RATE, model_language, select_gpu, subtitle_cues, timestamp, transcribe, transcribe_on_device,
 )
@@ -39,7 +39,7 @@ class CohereInferenceTests(unittest.TestCase):
             download(*args, progress)
             self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=3-")
             self.assertEqual(path.read_bytes(), data)
-            self.assertEqual(progress.call_args_list, [call(3), call(9)])
+            self.assertEqual(progress.call_args_list, [call(3, 0), call(9, 6), call(9, 0, True)])
             progress.reset_mock()
             download(*args, progress)
             fetch.assert_called_once()
@@ -63,7 +63,6 @@ class CohereInferenceTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch("cohere_asr.importlib.util.find_spec", return_value=object()),
-            patch("cohere_asr.json.loads", return_value=manifest),
             patch("cohere_asr.urlopen") as fetch,
         ):
             root = Path(directory)
@@ -74,13 +73,89 @@ class CohereInferenceTests(unittest.TestCase):
             response.status = 206
             response.headers = {"Content-Range": "bytes 2-4/5"}
             progress = Mock()
-            prepare(root, progress)
+            prepare(root, manifest, progress, require_runtime=True)
             self.assertEqual(progress.call_args_list, [
-                call({"stage": "download", "done": done, "total": 15}) for done in (7, 10, 15)
+                call({"stage": "download", "done": done, "total": 15, "received": received,
+                      "validating": validating})
+                for done, received, validating in [(7, 0, False), (10, 3, False),
+                                                    (10, 3, True), (15, 3, False)]
             ])
             progress.reset_mock()
-            prepare(root, progress)
+            prepare(root, manifest, progress, require_runtime=True)
             progress.assert_not_called()
+
+    def test_interrupted_download_retains_only_bytes_received(self):
+        data = b"synthetic"
+        with tempfile.TemporaryDirectory() as directory, patch("cohere_asr.urlopen") as fetch:
+            path = Path(directory) / "model"
+            response = fetch.return_value
+            response.__enter__.return_value = response
+            response.status = 200
+            response.read.side_effect = [data[:3], OSError("connection lost")]
+            progress = Mock()
+            with self.assertRaises(OSError):
+                download("https://example.test/test", path, len(data),
+                         hashlib.sha256(data).hexdigest(), progress)
+            self.assertFalse(path.exists())
+            self.assertEqual(path.with_suffix(".part").read_bytes(), data[:3])
+            self.assertEqual(progress.call_args_list, [call(0, 0), call(3, 3)])
+
+    def test_inventory_and_cleanup_only_touch_manifest_paths(self):
+        manifest = {"files": [{"path": "model", "size": 5},
+                              {"path": "tokens/config", "size": 6}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "model").write_bytes(b"12345")
+            (root / "tokens").mkdir()
+            (root / "tokens/config.part").write_bytes(b"123")
+            (root / "unrelated.part").write_bytes(b"keep me")
+            stats = inventory(root, manifest)
+            self.assertEqual((stats["done"], stats["ready"], stats["partial"]), (8, 5, 3))
+            self.assertFalse(stats["complete"])
+            self.assertGreater(stats["free"], 0)
+            cleanup(root, manifest, include_model=False)
+            self.assertTrue((root / "model").is_file())
+            self.assertFalse((root / "tokens/config.part").exists())
+            cleanup(root, manifest, include_model=True)
+            self.assertFalse((root / "model").exists())
+            self.assertEqual((root / "unrelated.part").read_bytes(), b"keep me")
+
+    def test_cleanup_rejects_linked_parents_before_deleting(self):
+        manifest = {"files": [{"path": "model", "size": 5},
+                              {"path": "tokens/config", "size": 6}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "cache"
+            root.mkdir()
+            (root / "model").write_bytes(b"12345")
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (outside / "config").write_bytes(b"retain")
+            try:
+                (root / "tokens").symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(str(error))
+            with self.assertRaises(ValueError):
+                cleanup(root, manifest, include_model=True)
+            self.assertEqual((outside / "config").read_bytes(), b"retain")
+            self.assertEqual((root / "model").read_bytes(), b"12345")
+
+    def test_probe_requires_matching_backend_and_real_calculation(self):
+        torch = MagicMock()
+        torch.version.hip = None
+        torch.cuda.is_available.return_value = True
+        torch.cuda.device_count.return_value = 1
+        sample = torch.ones.return_value
+        result = sample.__matmul__.return_value.sum.return_value.item
+        with patch.dict("sys.modules", {"torch": torch}):
+            self.assertEqual(probe("rocm"), "unavailable")
+            torch.ones.assert_not_called()
+            result.return_value = 64
+            self.assertEqual(probe("cuda"), "passed")
+            torch.cuda.set_device.assert_called_once_with(0)
+            result.return_value = 63
+            self.assertEqual(probe("cpu"), "failed")
+            with self.assertRaises(RuntimeError):
+                probe("cuda")
 
     def test_live_snapshot_remains_valid_on_reader_conflict(self):
         with tempfile.TemporaryDirectory() as directory, chdir(directory):

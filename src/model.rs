@@ -55,6 +55,8 @@ pub struct Project {
     pub video_track: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_track: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_audio_stream: Option<usize>,
     #[serde(default)]
     pub independent_review: Option<Vec<crate::final_review::IndependentRow>>,
     #[serde(default)]
@@ -80,6 +82,8 @@ pub struct Project {
     pub memory: TranslationMemory,
     #[serde(default)]
     pub review_session: crate::qa::session::Session,
+    #[serde(default, skip_serializing_if = "crate::series::Series::is_empty")]
+    pub series: crate::series::Series,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

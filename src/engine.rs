@@ -18,10 +18,14 @@ use std::io::Write;
 use std::path::Path;
 
 pub fn load(path: &Path) -> Result<Project, String> {
+    load_snapshot(path).map(|(project, _)| project)
+}
+
+pub fn load_snapshot(path: &Path) -> Result<(Project, Vec<u8>), String> {
     let data = fs::read(path).map_err(|error| error.to_string())?;
     let project: Project = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
     validate(&project)?;
-    Ok(project)
+    Ok((project, data))
 }
 
 fn validate(project: &Project) -> Result<(), String> {
@@ -65,17 +69,77 @@ fn save_preserves_interrupted_temporary_file() {
     assert!(load(&path).is_ok());
     fs::remove_file(path).unwrap();
     fs::remove_file(residue).unwrap();
+    fs::remove_file(dir.join("project.json.subtrans-lock")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 
 pub fn save(path: &Path, project: &Project) -> Result<(), String> {
+    save_checked(path, project, None, false).map(|_| ())
+}
+
+pub fn save_checked(
+    path: &Path,
+    project: &Project,
+    expected: Option<&[u8]>,
+    backup: bool,
+) -> Result<Option<std::path::PathBuf>, String> {
     validate(project)?;
     let data = serde_json::to_vec_pretty(project).map_err(|error| error.to_string())?;
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let mut lock_name = target.as_os_str().to_os_string();
+    lock_name.push(".subtrans-lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_name)
+        .map_err(|error| error.to_string())?;
+    lock.try_lock()
+        .map_err(|error| format!("專案正在儲存，請稍後重試（{error}）"))?;
+    if expected.is_some_and(|old| !fs::read(path).is_ok_and(|bytes| bytes == old)) {
+        return Err("磁碟上的專案已變更，請重新開啟後核對".into());
+    }
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let backup_path = if backup {
+        let original = expected.ok_or("缺少要備份的專案版本")?;
+        loop {
+            let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                path.with_extension(format!("before-series-{}-{id}.json", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(original).and_then(|()| file.sync_all()) {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!("無法建立備份：{error}"));
+                    }
+                    break Some(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("無法建立備份：{error}")),
+            }
+        }
+    } else {
+        None
+    };
     let (temp, mut file) = loop {
         let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = path.with_extension(format!("subtrans-tmp-{}-{id}", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.to_string()),
@@ -90,7 +154,9 @@ pub fn save(path: &Path, project: &Project) -> Result<(), String> {
     if result.is_err() {
         let _cleanup = fs::remove_file(&temp);
     }
-    result.map_err(|error| error.to_string())
+    result
+        .map(|()| backup_path)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn next_version(version: u64) -> Option<u64> {

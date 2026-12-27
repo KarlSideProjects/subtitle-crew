@@ -292,6 +292,27 @@ impl Studio {
                             .on_mouse_down(gpui::MouseButton::Left, drag_window),
                     )
                     .when(self.no_file, |row| row.child(self.update_control(cx)))
+                    .when(
+                        !self.no_file
+                            && matches!(
+                                self.journey,
+                                Journey::Ready | Journey::Review | Journey::Done
+                            ),
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("journey_series")
+                                    .mr_5()
+                                    .text_sm()
+                                    .text_color(rgb(0x6b584e))
+                                    .cursor_pointer()
+                                    .child("跨集譯名")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.action("series_manage", cx)
+                                    })),
+                            )
+                        },
+                    )
                     .child(div().mr_5().child(self.close_button(cx)))
                     .child(
                         div()
@@ -329,6 +350,17 @@ impl Studio {
                                         cx.listener(|this, _, _, cx| this.action("open", cx)),
                                     ),
                             )
+                            .when(self.journey == Journey::Home, |row| {
+                                row.child(
+                                    div()
+                                        .id("journey_models")
+                                        .cursor_pointer()
+                                        .child("AI 模型管理")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_models(cx)),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("journey_workbench")

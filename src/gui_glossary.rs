@@ -173,6 +173,7 @@ pub(super) fn apply_names(p: &mut Project, text: &str) -> Result<(), String> {
     p.glossary
         .pending
         .retain(|item| !next.iter().any(|t| t.source == item.source));
+    p.series.record_names(current, &next);
     p.settings.advanced.terms = next;
     activate(p);
     Ok(())
@@ -264,5 +265,240 @@ mod tests {
         assert!(fresh(p.settings.clone(), true).advanced.terms.is_empty());
         p.settings.advanced.review_v9 = false;
         assert!(fresh(p.settings, true).advanced.terms.is_empty());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SeriesPanel {
+    pub active: bool,
+    pub busy: bool,
+    paths: Vec<std::path::PathBuf>,
+    episodes: Vec<subtitle_crew::series::Episode>,
+    warnings: Vec<String>,
+    result: String,
+}
+
+fn series_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    run: impl Fn(&mut Studio, &mut Context<Studio>) + Copy + 'static,
+    cx: &mut Context<Studio>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .rounded_md()
+        .px_3()
+        .py_1()
+        .cursor_pointer()
+        .bg(rgb(0xffe7cd))
+        .hover(|button| button.bg(rgb(0xffd6ab)))
+        .focus_visible(|button| button.bg(rgb(0x126250)).text_color(rgb(0xffffff)))
+        .child(label.into())
+        .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                run(this, cx);
+                cx.stop_propagation();
+            }
+        }))
+}
+
+impl Studio {
+    pub(super) fn open_series(&mut self, cx: &mut Context<Self>) {
+        if self.no_file || self.cancel.is_some() || self.starting || self.flow.dialog.is_some() {
+            self.status = "請先開啟專案並等目前工作結束".into();
+            cx.notify();
+            return;
+        }
+        self.series_panel.active = true;
+        self.refresh_series(false, cx);
+    }
+
+    pub(super) fn preview_edited_names(&mut self, cx: &mut Context<Self>) {
+        if !self.series_panel.paths.is_empty() {
+            self.open_series(cx);
+        }
+    }
+
+    fn refresh_series(&mut self, add_file: bool, cx: &mut Context<Self>) {
+        if self.series_panel.busy {
+            return;
+        }
+        self.series_panel.busy = true;
+        self.series_panel.result.clear();
+        let mut paths = self.series_panel.paths.clone();
+        let project = self.project.clone();
+        let current = self.progress_file.as_ref().map(|(path, _)| path.clone());
+        let revision = self.revision;
+        let work = cx.background_executor().spawn(async move {
+            let mut warnings = Vec::new();
+            if add_file {
+                let path = dialog(&["--file-selection", "--title=選取同系列的另一集專案"])?;
+                let selected = std::path::PathBuf::from(path);
+                match subtitle_crew::series::selected_file(&selected) {
+                    Ok(path) if Some(&path) == current.as_ref() => {
+                        warnings.push("目前這集請直接編輯字庫。".into())
+                    }
+                    Ok(path)
+                        if !paths.iter().any(|existing| {
+                            existing.canonicalize().ok().as_ref() == Some(&path)
+                        }) =>
+                    {
+                        paths.push(selected)
+                    }
+                    Ok(_) => warnings.push("已選取這份專案。".into()),
+                    Err(error) => warnings.push(error),
+                }
+            }
+            let (episodes, errors) = subtitle_crew::series::scan(
+                &project.series,
+                &paths,
+                current.as_deref(),
+                &project.cues,
+                &project.settings.advanced.terms,
+            );
+            warnings.extend(errors);
+            Some((paths, episodes, warnings))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.series_panel.busy = false;
+                if this.revision == revision {
+                    if let Some((paths, episodes, warnings)) = result {
+                        this.series_panel.paths = paths;
+                        this.series_panel.episodes = episodes;
+                        this.series_panel.warnings = warnings;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_series(&mut self, target: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        if self.series_panel.busy {
+            return;
+        }
+        self.series_panel.busy = true;
+        let mut episodes = std::mem::take(&mut self.series_panel.episodes);
+        let work = cx.background_executor().spawn(async move {
+            let mut applied = 0;
+            let mut reports = Vec::new();
+            for (index, episode) in episodes.iter_mut().enumerate() {
+                let ids: Vec<_> = episode
+                    .changes
+                    .iter()
+                    .filter(|item| {
+                        item.protected.is_none()
+                            && target.is_none_or(|(file, id)| file == index && id == item.cue.id)
+                    })
+                    .map(|item| item.cue.id)
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                match episode.apply(&ids) {
+                    Ok((count, backup)) => {
+                        applied += count;
+                        reports.push(format!("{} 的備份　{}", episode.label, backup.display()));
+                    }
+                    Err(error) => reports.push(format!("{} 未套用　{error}", episode.label)),
+                }
+            }
+            (
+                episodes,
+                format!("已套用 {applied} 句。\n{}", reports.join("\n")),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let (episodes, result) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.series_panel.busy = false;
+                this.series_panel.episodes = episodes;
+                this.series_panel.result = result;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn series_page(&self, cx: &mut Context<Self>) -> Div {
+        let panel = &self.series_panel;
+        let eligible = panel
+            .episodes
+            .iter()
+            .flat_map(|episode| &episode.changes)
+            .filter(|item| item.protected.is_none())
+            .count();
+        div().size_full().track_focus(&self.focus).bg(rgb(0xfff8ef))
+            .text_color(rgb(0x49372d)).font_family(UI_FONT).p_6()
+            .flex().flex_col().gap_3()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && !this.series_panel.busy {
+                    this.series_panel.active = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().text_xl().child("跨集譯名"))
+            .child(div().text_sm().child(
+                "選取同系列各集的專案。儲存字庫的新譯名後，這裡會找出其他集的舊譯。套用前請比對原文和譯文。"
+            ))
+            .child(div().flex().flex_wrap().gap_2()
+                .when(!panel.busy, |bar| bar
+                    .child(series_button("series_add", "加入其他集", |this, cx| this.refresh_series(true, cx), cx))
+                    .child(series_button("series_edit_names", "編輯字庫", |this, cx| this.action("edit_names", cx), cx))
+                    .child(series_button("series_scan", "重新掃描", |this, cx| this.refresh_series(false, cx), cx))
+                    .child(series_button("series_close", "返回", |this, cx| {
+                        this.series_panel.active = false;
+                        cx.notify();
+                    }, cx))
+                    .when(eligible > 0, |bar| bar.child(
+                        series_button("series_apply_all", format!("確認套用全部 {eligible} 句"),
+                            |this, cx| this.apply_series(None, cx), cx)
+                    )))
+                .when(panel.busy, |bar| bar.child("正在處理專案…")))
+            .child(div().id("series_changes").flex_1().min_h_0().overflow_y_scroll()
+                .child(div().flex().flex_col().gap_3()
+                    .when(!panel.result.is_empty(), |body| body.child(panel.result.clone()))
+                    .children(panel.warnings.iter().cloned())
+                    .children(panel.paths.iter().enumerate().map(|(index, path)| {
+                        div().flex().gap_2().items_center()
+                            .child(div().flex_1().min_w_0().child(path.display().to_string()))
+                            .when(!panel.busy, |row| row.child(
+                                series_button(("series_remove", index), "移除", move |this, cx| {
+                                    this.series_panel.paths.remove(index);
+                                    this.refresh_series(false, cx);
+                                }, cx)
+                            ))
+                    }))
+                    .when(!panel.busy && !panel.paths.is_empty() && panel.episodes.iter().all(|episode| episode.changes.is_empty()),
+                        |body| body.child("目前沒有找到需要核對的舊譯。"))
+                    .children(panel.episodes.iter().enumerate().map(|(index, episode)| {
+                        div().flex().flex_col().gap_2().child(episode.label.clone())
+                            .children(episode.changes.iter().map(|item| {
+                                let id = item.cue.id;
+                                div().bg(rgb(0xfffdf9)).rounded_md().p_3().flex().flex_col().gap_1()
+                                    .child(format!("第 {id} 句　{} → {}",
+                                        srt::format_time(item.cue.start_ms),
+                                        srt::format_time(item.cue.end_ms)))
+                                    .child(format!("原文　{}", item.cue.original))
+                                    .child(format!("舊譯　{}", item.cue.translation))
+                                    .child(format!("新譯　{}", item.proposed))
+                                    .when_some(item.protected, |row, reason| row.child(reason))
+                                    .when(item.protected.is_none() && !panel.busy, |row| row.child(
+                                        div().flex().child(series_button(
+                                            gpui::SharedString::from(format!("series_apply_one_{index}_{id}")),
+                                            "確認套用這句", move |this, cx| this.apply_series(Some((index, id)), cx), cx))
+                                    ))
+                            }))
+                    }))))
     }
 }

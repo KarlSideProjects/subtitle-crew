@@ -418,6 +418,17 @@ impl Studio {
                     )
                     .child(
                         div()
+                            .id("settings_models")
+                            .cursor_pointer()
+                            .mr_3()
+                            .px_3()
+                            .py_2()
+                            .text_color(rgb(0xad452a))
+                            .child("AI 模型管理")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_models(cx))),
+                    )
+                    .child(
+                        div()
                             .id("settings_close")
                             .cursor_pointer()
                             .px_4()

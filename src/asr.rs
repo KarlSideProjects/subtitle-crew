@@ -11,8 +11,8 @@ use std::{
 };
 use subtitle_crew::{model::Cue, srt};
 
-const CANCELLED: &str = "已取消語音辨識";
-const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
+pub(super) const CANCELLED: &str = "已取消語音辨識";
+pub(super) const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
 const DOWNLOAD: &str = "Cohere 模型下載或校驗失敗，請檢查網路和磁碟空間後重選音軌";
 const PROBE: &str = "正在測試可用的 GPU";
 const NVIDIA: &str = "正在用 NVIDIA GPU 辨識所選音軌";
@@ -79,7 +79,7 @@ fn live_updates<'a>(work: &Path, live: &'a Sender<Live>, speech: bool) -> impl F
     }
 }
 
-fn cache_dir() -> Result<PathBuf, String> {
+pub(super) fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -87,12 +87,58 @@ fn cache_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
-    let dir = base
-        .filter(|p| p.is_absolute())
-        .ok_or(SPACE)?
-        .join("SubtitleCrew/asr/cohere-transcribe-2.0");
-    fs::create_dir_all(&dir).map_err(|_| SPACE)?;
+    let base = base.filter(|p| p.is_absolute()).ok_or(SPACE)?;
+    fs::create_dir_all(&base).map_err(|_| SPACE)?;
+    let mut dir = base.canonicalize().map_err(|_| SPACE)?;
+    for name in ["SubtitleCrew", "asr", "cohere-transcribe-2.0"] {
+        dir.push(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(SPACE.into()),
+        }
+        let info = fs::symlink_metadata(&dir).map_err(|_| SPACE)?;
+        if !info.is_dir() || is_link(&info) {
+            return Err(SPACE.into());
+        }
+    }
     Ok(dir)
+}
+
+fn is_link(info: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        info.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    info.is_symlink()
+}
+
+pub(super) struct ModelLock(File);
+
+impl Drop for ModelLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock_cache(cache: &Path) -> Result<ModelLock, String> {
+    let path = cache.join("prepare.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_file() && !is_link(&info) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(SPACE.into()),
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|_| SPACE)?;
+    lock.try_lock()
+        .map_err(|_| "另一個視窗正在下載或使用語音模型，請稍後再試")?;
+    Ok(ModelLock(lock))
 }
 
 fn check(cancel: &AtomicBool) -> Result<(), String> {
@@ -103,7 +149,7 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, String> {
+pub(super) fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, String> {
     #[cfg(test)]
     if crate::smoke_endpoint().is_some() {
         let mut cmd = dependencies::command("cohere-test-cli");
@@ -114,7 +160,7 @@ fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, Stri
     let (mut cmd, script) = {
         let exe = std::env::current_exe().map_err(|_| SPACE)?;
         let root = exe.parent().ok_or(SPACE)?;
-        let cmd = if action == "transcribe-gpu" {
+        let cmd = if matches!(action, "transcribe-gpu" | "probe-rocm") {
             let runtime = root.join("runtime");
             let runtime_bin = runtime.join("Library").join("bin");
             let amd = root.join("amd");
@@ -157,7 +203,7 @@ fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, Stri
     Ok(cmd)
 }
 
-fn run(
+pub(super) fn run(
     cmd: &mut Command,
     cancel: &AtomicBool,
     error: &str,
@@ -326,9 +372,7 @@ pub fn transcribe(
     check(cancel)?;
     let cache = cache_dir()?;
     let work = tempfile::tempdir_in(&cache).map_err(|_| SPACE)?;
-    let lock = File::create(cache.join("prepare.lock")).map_err(|_| SPACE)?;
-    lock.try_lock()
-        .map_err(|_| "另一個視窗正在準備語音模型，請稍後再試")?;
+    let _lock = lock_cache(&cache)?;
     let language = track.language.as_deref().unwrap_or_default();
     let _ = progress.send(if cache.join("model.safetensors").exists() {
         "校驗本機 Cohere Transcribe 2 模型"
@@ -341,7 +385,6 @@ pub fn transcribe(
         DOWNLOAD,
         live_updates(work.path(), live, false),
     )?;
-    drop(lock);
     let _ = progress.send(EXTRACT);
     let wav = work.path().join("audio.wav");
     let mut audio = video::audio_command(path, track, &wav)?;
@@ -594,6 +637,15 @@ mod tests {
             );
         });
         assert!(rx.try_iter().all(|label| label == AMD));
+    }
+
+    #[test]
+    fn model_cache_mutation_waits_until_recognition_releases_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let lock = lock_cache(cache.path()).unwrap();
+        assert!(lock_cache(cache.path()).is_err());
+        drop(lock);
+        assert!(lock_cache(cache.path()).is_ok());
     }
 
     #[test]

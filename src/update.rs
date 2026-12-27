@@ -303,6 +303,32 @@ fn save_verified(
 }
 
 impl Release {
+    #[cfg(target_os = "linux")]
+    fn reuse_deb(&self, cache: &Path, destination: &Path, cancel: &AtomicBool) -> bool {
+        let file = cache.join("SubtitleCrew/updates").join(self.filename);
+        if self.filename != "SubtitleCrew-Linux-x64.deb"
+            || !file
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == self.size)
+        {
+            return false;
+        }
+        let Ok(input) = std::fs::File::open(file) else {
+            return false;
+        };
+        // Copy into our private staging directory and verify against this release's GitHub digest.
+        save_verified(
+            input,
+            destination,
+            self.size,
+            &self.digest,
+            Instant::now(),
+            cancel,
+            |_| {},
+        )
+        .is_ok()
+    }
+
     pub fn download(
         &self,
         dir: &Path,
@@ -312,6 +338,21 @@ impl Release {
         check_cancelled(cancel)?;
         if self.tag.strip_prefix('v').and_then(version).is_none() {
             return Err("更新版本格式有誤".into());
+        }
+        let destination = dir.join(self.filename);
+        #[cfg(target_os = "linux")]
+        {
+            let cache = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+                });
+            if cache.is_some_and(|cache| self.reuse_deb(&cache, &destination, cancel)) {
+                check_cancelled(cancel)?;
+                return Ok(destination);
+            }
+            check_cancelled(cancel)?;
         }
         let start = Instant::now();
         let response = client(Policy::custom(|attempt| {
@@ -339,7 +380,6 @@ impl Release {
         {
             return Err("更新檔大小與 GitHub 公布的不符".into());
         }
-        let destination = dir.join(self.filename);
         save_verified(
             response,
             &destination,
@@ -484,6 +524,25 @@ mod tests {
         assert_eq!(updates, [64 * 1024, contents.len() as u64]);
         assert_eq!(result.unwrap_err(), "更新檔的 SHA-256 校驗失敗");
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_checks_cached_deb_against_latest_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SubtitleCrew/updates").join(DEB);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let dest = dir.path().join(DEB);
+        let cancel = AtomicBool::new(false);
+        let mut release = sample_release();
+        release.size = 3;
+        release.digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
+        std::fs::write(&file, b"bad").unwrap();
+        assert!(!release.reuse_deb(dir.path(), &dest, &cancel));
+        assert!(!dest.exists());
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(release.reuse_deb(dir.path(), &dest, &cancel));
+        assert_eq!(std::fs::read(dest).unwrap(), b"abc");
     }
 
     #[test]

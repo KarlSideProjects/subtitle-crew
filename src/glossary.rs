@@ -383,7 +383,7 @@ pub fn harmonize(p: &mut crate::model::Project) -> Result<usize, String> {
     for cue in p
         .cues
         .iter()
-        .filter(|c| !c.locked && !c.translation.is_empty())
+        .filter(|c| !c.locked && !p.series.preserve_in_harmonize(c) && !c.translation.is_empty())
     {
         let mut text = cue.translation.clone();
         for (_, _, t) in spans(&cue.original, terms) {

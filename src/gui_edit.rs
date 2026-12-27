@@ -76,6 +76,10 @@ fn apply_batch(project: &Project, changes: &[BatchChange]) -> Result<Project, St
     if changes.iter().all(|(id, version, text, _)| {
         engine::apply_translation(&mut updated, *id, *version, text.clone())
     }) {
+        updated
+            .series
+            .manual_cues
+            .extend(changes.iter().map(|(id, _, _, _)| *id));
         Ok(updated)
     } else {
         Err("字幕已保留、資料過期或版本已達上限".into())
@@ -489,6 +493,7 @@ impl Studio {
                     updated.cues[self.selected].locked = false;
                 }
                 if engine::apply_translation(&mut updated, cue.id, cue.version, first) {
+                    updated.series.manual_cues.insert(cue.id);
                     if self.final_review.is_some() && !engine::toggle_lock(&mut updated, cue.id) {
                         self.status = "版本已達上限，無法鎖定這句".into();
                         cx.notify();
@@ -562,6 +567,9 @@ impl Studio {
                     self.pass_edited_cue(cx);
                 }
                 self.inline_undo = matches!(kind, "edit" | "batch").then_some(self.revision);
+                if kind == "edit_names" {
+                    self.preview_edited_names(cx);
+                }
                 if kind == "confirm_glossary" {
                     self.action("glossary", cx);
                 }

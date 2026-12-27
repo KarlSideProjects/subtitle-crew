@@ -65,12 +65,30 @@ fi
 digest=$(sha256sum <"$package") || fail '無法檢查更新檔。'
 [[ ${digest%% *} == "$expected" ]] || fail '更新檔校驗失敗。'
 
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/SubtitleCrew/updates"
+cached="$cache/${package##*/}"
+save_retry() (
+    umask 077
+    [[ $cache = /* && ! -L $cache ]] || exit 1
+    mkdir -p -- "$cache" || exit 1
+    tmp=$(mktemp "$cache/.retry.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cp -- "$package" "$tmp" && mv -fT -- "$tmp" "$cached"
+)
+
 case $package in
     *.deb)
         [[ $executable == */lib/subtitle-crew/subtitle-crew ]] || fail '找不到系統版啟動器。'
         launcher="${executable%/lib/subtitle-crew/subtitle-crew}/bin/subtitle-crew"
-        pkexec /usr/bin/apt-get install -y --no-remove "$package" >/dev/null 2>&1 ||
-            fail '未能安裝更新，可能尚未取得系統授權。'
+        if ! pkexec /usr/bin/apt-get install -y --no-remove "$package" >/dev/null 2>&1; then
+            if save_retry; then
+                fail '授權取消或安裝失敗。已保留安裝包，重試同一版本時會重新驗證。'
+            fi
+            fail '未能安裝或保留更新檔，請檢查系統授權和可用空間。'
+        fi
+        if [[ $cache = /* && ! -L $cache && -f $cached && ! -L $cached ]]; then
+            rm -f -- "$cached" || true
+        fi
         ;;
     *.tar.gz)
         [[ $executable == */target/release/subtitle-crew ]] || fail '找不到使用者版啟動器。'

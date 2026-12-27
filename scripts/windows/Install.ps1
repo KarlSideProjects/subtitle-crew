@@ -259,11 +259,30 @@ foreach ($file in $files) {
     if (!(Test-Path -LiteralPath "$source\$file" -PathType Leaf)) { throw "安裝包缺少 $file，請重新解壓縮。" }
 }
 
+function Confirm-FirstStart($program) {
+    Write-Host '正在等待新版主視窗啟動，請勿關閉安裝視窗。'
+    $process = Start-Process -FilePath $program -WorkingDirectory $homeDir -PassThru
+    try {
+        $stable = 0
+        while (!$process.WaitForExit(500)) {
+            $process.Refresh()
+            if ($process.MainWindowHandle -and $process.MainWindowTitle -like '*字幕小隊*' -and $process.Responding) {
+                if (++$stable -ge 3) { return }
+            } else { $stable = 0 }
+        }
+        throw '新版在主視窗就緒前結束，已停止更新。'
+    } finally { $process.Dispose() }
+}
+
 # Keep only installer-owned files in the rollback directory. Never move projects or caches.
 $backup = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
 $moved = @{}
 $installed = @()
+$savedLink = Join-Path $backup.FullName 'previous.lnk'
+$linkChanged = $false
 try {
+    if (Test-Link $shortcut) { throw '桌面捷徑是檔案系統連結，已停止更新。' }
+    if ([IO.File]::Exists($shortcut)) { [IO.File]::Copy($shortcut, $savedLink) }
     foreach ($dir in Get-ChildItem -LiteralPath $base -Directory) {
         if ($dir.Name -notmatch '^[0-9a-f]{12}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
         if ($dir.FullName -ne $homeDir -and !(Test-Path -LiteralPath "$($dir.FullName)\subtitle-crew.exe" -PathType Leaf)) { continue }
@@ -283,14 +302,26 @@ try {
         [IO.File]::Copy("$source\$file", "$homeDir\$file")
         $installed += "$homeDir\$file"
     }
+    $linkChanged = $true
     [CrewLink]::Save($shortcut, $exe, "$homeDir\logo.ico")
+    if ($moved.Keys -like '*\subtitle-crew.exe') {
+        if (!$TestInstall) { Confirm-FirstStart $exe }
+    } elseif (!$TestInstall) {
+        Start-Process -FilePath $exe -WorkingDirectory $homeDir
+    }
 } catch {
     foreach ($file in $installed) { [IO.File]::Delete($file) }
     foreach ($old in $moved.Keys) { [IO.File]::Move($moved[$old], $old) }
+    if ($linkChanged) {
+        if ([IO.File]::Exists($savedLink)) { [IO.File]::Copy($savedLink, $shortcut, $true) }
+        else { [IO.File]::Delete($shortcut) }
+    }
+    [IO.File]::Delete($savedLink)
     [IO.Directory]::Delete($backup.FullName)
+    if ($moved.Count) { Write-Host '已還原舊版程式與原桌面捷徑，專案資料保留。' }
     throw
 }
-Remove-Item -LiteralPath $backup.FullName -Recurse -Force
+Remove-Item -LiteralPath $backup.FullName -Recurse -Force -ErrorAction Continue
 $legacy = Join-Path $desktop '字幕小隊.cmd'
 if (Test-Path -LiteralPath $legacy -PathType Leaf) {
     $content = Get-Content -LiteralPath $legacy -Raw
@@ -298,4 +329,3 @@ if (Test-Path -LiteralPath $legacy -PathType Leaf) {
         Remove-Item -LiteralPath $legacy
     }
 }
-if (!$TestInstall) { Start-Process -FilePath $exe -WorkingDirectory $homeDir }

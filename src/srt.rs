@@ -56,7 +56,7 @@ pub fn parse(input: &str) -> Result<Vec<Cue>, String> {
     Ok(cues)
 }
 
-fn format_time(ms: u64) -> String {
+pub fn format_time(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02},{:03}",
         ms / 3_600_000,

@@ -1,7 +1,6 @@
 use super::*;
+use crate::update_rate as rate;
 use update::Release;
-#[path = "update_rate.rs"]
-mod rate;
 
 pub(super) struct Transfer {
     done: u64,
@@ -261,6 +260,8 @@ impl Studio {
             && self.cancel.is_none()
             && !self.dependency_running
             && !self.show_settings
+            && !self.models.visible
+            && !self.models.busy()
             && self.inline_editor.is_none()
     }
 

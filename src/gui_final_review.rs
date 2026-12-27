@@ -25,6 +25,7 @@ pub(super) struct FinalReview {
     pub independent_stale: bool,
     pub playback_digest: Option<String>,
     pub playback_cache: Option<(String, VideoIdentity)>,
+    playback: Option<crate::review_playback::Playback>,
     pub cards_enabled: bool,
     pub cards_output: Option<String>,
     pub cards_report: Option<serde_json::Value>,
@@ -460,6 +461,9 @@ fn video_digest(project: &Project, path: &str) -> Result<String, String> {
         ))
         .map_err(|e| e.to_string())?,
     );
+    if let Some(index) = project.asr_audio_stream {
+        hash.update(format!("\nasr_audio_stream={index}"));
+    }
     Ok(hash
         .finalize()
         .iter()
@@ -929,6 +933,7 @@ impl Studio {
                         independent_stale,
                         playback_digest: None,
                         playback_cache,
+                        playback: None,
                         cards_enabled,
                         cards_output,
                         cards_report,
@@ -1791,6 +1796,7 @@ impl Studio {
     fn edit_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
         self.select_final_cue(index, cx);
         if let Some(review) = &mut self.final_review {
+            review.playback = None;
             review.force_confirmation = None;
             self.open_editor("edit", cx);
         }
@@ -1818,6 +1824,9 @@ impl Studio {
         };
         let id = cue.id;
         if self.selected != index {
+            if review.playback.take().is_some() && self.status.starts_with("正在播放") {
+                self.status = "已停止播放".into();
+            }
             review.playback_digest = None;
         }
         self.selected = index;
@@ -1841,6 +1850,17 @@ impl Studio {
             eprintln!("SMOKE_FINAL_CUE {id}");
         }
         cx.notify();
+    }
+
+    fn navigate_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
+        let was_playing = self
+            .final_review
+            .as_ref()
+            .is_some_and(|review| review.playback.is_some());
+        self.select_final_cue(index, cx);
+        if was_playing {
+            self.play_final_clip(cx);
+        }
     }
 
     fn filter_final_cues(&mut self, filter: CueFilter, cx: &mut Context<Self>) {
@@ -1871,6 +1891,9 @@ impl Studio {
         if let Some(index) = next {
             self.select_final_cue(index, cx);
         } else {
+            if review.playback.take().is_some() && self.status.starts_with("正在播放") {
+                self.status = "已停止播放".into();
+            }
             review.playback_digest = None;
             cx.notify();
         }
@@ -1946,7 +1969,7 @@ impl Studio {
             ReviewShortcut::Previous | ReviewShortcut::Next => {
                 let forward = shortcut == ReviewShortcut::Next;
                 if let Some(index) = adjacent_cue(&review.visible_rows(), self.selected, forward) {
-                    self.select_final_cue(index, cx);
+                    self.navigate_final_cue(index, cx);
                 }
             }
         }
@@ -2113,6 +2136,7 @@ impl Studio {
         if let Some(index) = first {
             self.select_final_cue(index, cx);
         } else {
+            review.playback = None;
             review.playback_digest = None;
             cx.notify();
         }
@@ -2184,6 +2208,7 @@ impl Studio {
                         return;
                     }
                     if next.is_none() {
+                        review.playback = None;
                         review.playback_digest = None;
                     }
                 }
@@ -2768,9 +2793,12 @@ impl Studio {
                                     }),
                                 )
                                 .when(self.video_source.is_some(), |buttons| {
-                                    buttons.child(review_button("final_play", "播放片段").on_click(
-                                        cx.listener(|this, _, _, cx| this.play_final_clip(cx)),
-                                    ))
+                                    buttons.child(
+                                        review_button("final_play", "播放原音（前後 3 秒）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.play_final_clip(cx)
+                                            })),
+                                    )
                                 })
                                 .when(review.playback_digest.is_some(), |buttons| {
                                     buttons.child(
@@ -2791,7 +2819,7 @@ impl Studio {
                                 review_button("final_video_prev", "‹ 上一句")
                                     .when_some(prev, |button, at| {
                                         button.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_final_cue(at, cx)
+                                            this.navigate_final_cue(at, cx)
                                         }))
                                     })
                                     .when(prev.is_none(), |button| {
@@ -2802,7 +2830,7 @@ impl Studio {
                                 review_button("final_video_next", "下一句 ›")
                                     .when_some(next, |button, at| {
                                         button.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_final_cue(at, cx)
+                                            this.navigate_final_cue(at, cx)
                                         }))
                                     })
                                     .when(next.is_none(), |button| {
@@ -2814,92 +2842,105 @@ impl Studio {
     }
 
     fn play_final_clip(&mut self, cx: &mut Context<Self>) {
-        let index = self.selected;
-        let Some((path, cue)) = self.video_source.as_ref().and_then(|v| {
-            self.project
-                .cues
-                .get(index)
-                .map(|cue| (v.0.clone(), cue.clone()))
-        }) else {
-            self.status = "請選擇字幕並載入影片".into();
-            cx.notify();
+        let Some(cue) = self.project.cues.get(self.selected) else {
             return;
         };
-        let project = self.project.clone();
-        let cached = self
-            .final_review
-            .as_ref()
-            .and_then(|r| r.playback_cache.clone());
-        let revision = self.revision;
-        let Some(review) = &self.final_review else {
-            return;
-        };
-        let report_digest = review.report.digest.clone();
         #[cfg(test)]
         if smoke_endpoint().is_some() {
             eprintln!("SMOKE_FINAL_PLAY {}", cue.id);
         }
-        if let Some(r) = &mut self.final_review {
-            r.playback_digest = None;
+        let (start, duration) = crate::review_playback::cue_window(cue.start_ms, cue.end_ms);
+        self.play_final_media(start, duration, true, cx);
+    }
+
+    fn play_final_media(
+        &mut self,
+        start: u64,
+        duration: u64,
+        dialogue: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, _, _)) = self.video_source.clone() else {
+            self.status = "請載入影片後再播放".into();
+            cx.notify();
+            return;
+        };
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let playback = crate::review_playback::Playback::default();
+        let job = playback.job();
+        review.playback = Some(playback);
+        review.playback_digest = None;
+        let cached = review.playback_cache.clone();
+        let project = self.project.clone();
+        let revision = self.revision;
+        let index = self.selected;
+        let player = job.clone();
+        let playing_path = path.clone();
+        self.status = if dialogue {
+            "正在播放原音"
+        } else {
+            "正在播放字卡附近片段"
         }
-        self.status = "播放中，請看完片段".into();
+        .into();
         cx.notify();
         let work = cx.background_executor().spawn(async move {
-            let identity = video_identity(&path)?;
-            let before = match cached {
-                Some((digest, cached_identity)) if cached_identity == identity => digest,
-                _ => video_digest(&project, &path)?,
-            };
-            if identity != video_identity(&path)? {
+            let identity = video_identity(&playing_path)?;
+            let command = video::review_playback_command(
+                Path::new(&playing_path),
+                project.asr_audio_stream,
+                project.asr_track.as_deref(),
+                start,
+                duration,
+            )?;
+            if identity != video_identity(&playing_path)? {
                 return Err("影片已改變".to_string());
             }
-            let start = cue.start_ms.saturating_sub(3000) as f64 / 1000.0;
-            let duration = (cue.end_ms.saturating_sub(cue.start_ms) + 6000) as f64 / 1000.0;
-            let status = crate::dependencies::command("ffplay")
-                .args([
-                    "-autoexit",
-                    "-ss",
-                    &start.to_string(),
-                    "-t",
-                    &duration.to_string(),
-                    "-i",
-                ])
-                .arg(&path)
-                .status()
-                .map_err(|e| e.to_string())?;
-            let after = video_identity(&path)?;
-            verify_playback(
-                status.success(),
-                &format!("{identity:?}"),
-                &format!("{after:?}"),
-            )?;
-            Ok::<_, String>((path, before, identity))
+            let success = player.play(command)?;
+            let after = video_identity(&playing_path)?;
+            verify_playback(success, &format!("{identity:?}"), &format!("{after:?}"))?;
+            if !dialogue {
+                return Ok(None);
+            }
+            let digest = match cached {
+                Some((digest, cached_identity)) if cached_identity == identity => digest,
+                _ => video_digest(&project, &playing_path)?,
+            };
+            Ok::<_, String>(Some((digest, identity)))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.selected != index
-                    || this
-                        .final_review
-                        .as_ref()
-                        .is_none_or(|review| review.report.digest != report_digest)
+                let Some(review) = &mut this.final_review else {
+                    return;
+                };
+                if !review
+                    .playback
+                    .as_ref()
+                    .is_some_and(|playback| playback.matches(&job))
                 {
                     return;
                 }
-                match result {
-                    Ok((path, digest, identity))
-                        if video_identity(&path).ok() == Some(identity)
-                            && this.revision == revision
-                            && this.video_source.as_ref().is_some_and(|v| v.0 == path) =>
-                    {
-                        if let Some(r) = &mut this.final_review {
-                            r.playback_cache = Some((digest.clone(), identity));
-                            r.playback_digest = Some(digest);
+                review.playback = None;
+                if this.selected != index
+                    || this.revision != revision
+                    || this.video_source.as_ref().is_none_or(|v| v.0 != path)
+                {
+                    this.status = "資料已改變，請重新播放".into();
+                } else {
+                    this.status = match result {
+                        Ok(Some((digest, identity)))
+                            if video_identity(&path).ok() == Some(identity) =>
+                        {
+                            review.playback_cache = Some((digest.clone(), identity));
+                            review.playback_digest = Some(digest);
+                            "播放完成，抽查後可記錄看片結果".into()
                         }
-                        this.status = "播放完成，抽查後可記錄看片結果".into();
-                    }
-                    Ok(_) => this.status = "資料已改變，請重新播放".into(),
-                    Err(error) => this.status = format!("無法播放：{error}"),
+                        Ok(Some(_)) => "影片已改變，請重新播放".into(),
+                        Ok(None) => "已播放字卡附近片段".into(),
+                        Err(error) => format!("無法播放：{error}"),
+                    };
                 }
                 cx.notify();
             });
@@ -3136,24 +3177,7 @@ impl Studio {
                                     "{start:.1} 秒　{source} → {translation}（{status}）"
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some((path, _, _)) = &this.video_source {
-                                        let result = crate::dependencies::command("ffplay")
-                                            .args([
-                                                "-autoexit",
-                                                "-ss",
-                                                &start.to_string(),
-                                                "-t",
-                                                "5",
-                                                "-i",
-                                            ])
-                                            .arg(path)
-                                            .spawn();
-                                        this.status = match result {
-                                            Ok(_) => "播放字卡附近片段，請核對畫面".into(),
-                                            Err(e) => format!("無法播放：{e}"),
-                                        };
-                                    }
-                                    cx.notify();
+                                    this.play_final_media((start * 1000.0) as u64, 5000, false, cx);
                                 })),
                         );
                     }
@@ -3854,6 +3878,7 @@ mod tests {
             independent_stale: false,
             playback_digest: None,
             playback_cache: None,
+            playback: None,
             cards_enabled: false,
             cards_output: None,
             cards_report: None,
@@ -4185,9 +4210,12 @@ mod tests {
         });
         let changed = video_digest(&project, path.to_str().unwrap()).unwrap();
         assert_ne!(before, changed);
+        project.asr_audio_stream = Some(2);
+        let with_audio = video_digest(&project, path.to_str().unwrap()).unwrap();
+        assert_ne!(changed, with_audio);
         fs::write(&path, b"changed").unwrap();
         assert_ne!(
-            changed,
+            with_audio,
             video_digest(&project, path.to_str().unwrap()).unwrap()
         );
         fs::remove_file(path).unwrap();

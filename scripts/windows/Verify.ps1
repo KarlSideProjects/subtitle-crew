@@ -142,6 +142,25 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
                 ) -Wait -PassThru -RedirectStandardError "$test\expected-error.log"
                 if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous') { throw '安裝失敗未還原舊版' }
             } finally { $handle.Dispose() }
+            # Exercise the first-launch rollback with an actual process that exits before showing a window.
+            $shortcut = "$test\SubtitleCrew\字幕小隊.lnk"
+            $linkHash = (Get-FileHash -LiteralPath $shortcut).Hash
+            $crashInstaller = "$test\package\Crash.ps1"
+            $crash = $installerText.Replace('if (!$TestInstall) { Confirm-FirstStart $exe }',
+                'Confirm-FirstStart "$PSScriptRoot\ExitEarly.exe"')
+            if ($crash -eq $installerText) { throw '未能注入首次啟動失敗測試' }
+            Add-Type -TypeDefinition 'public class ExitEarly { public static int Main() { System.IO.File.WriteAllText("crash-marker", "ran"); return 7; } }' -OutputAssembly "$test\package\ExitEarly.exe" -OutputType WindowsApplication
+            Set-Content -LiteralPath $crashInstaller -Value $crash -Encoding UTF8
+            $failed = Start-Process $powershell -ArgumentList (
+                '-NoProfile -ExecutionPolicy Bypass -File "' + $crashInstaller + '" -TestInstall'
+            ) -Wait -PassThru -RedirectStandardError "$test\early-exit.log"
+            if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous' -or
+                ($linkHash -ne (Get-FileHash -LiteralPath $shortcut).Hash) -or
+                (Get-Content "$old\project.json") -ne 'keep' -or
+                !(Test-Path -LiteralPath "$dir\crash-marker")) {
+                throw '首次啟動失敗時未還原程式、捷徑或保留專案'
+            }
+            Write-Host '首次啟動失敗的還原驗收通過。'
             Remove-Item -LiteralPath "$dir/runtime/Lib/site-packages/torchaudio/functional/__init__.py"
         }
         if ($step -eq '修復語音辨識工具') {

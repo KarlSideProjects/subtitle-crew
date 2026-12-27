@@ -22,3 +22,5 @@ pub mod smart_cache;
 pub mod final_review;
 
 pub mod blind_audit;
+
+pub mod series;
