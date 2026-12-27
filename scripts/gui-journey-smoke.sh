@@ -2,7 +2,7 @@
 set -euo pipefail
 source scripts/gui-assertions.sh
 export SUBTRANS_JOURNEY_SMOKE=1
-"$SMOKE_TEST_BIN" gui_tests::gui_smoke --ignored --exact --nocapture >"$SMOKE_LOG/journey.log" 2>&1 &
+cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/journey.log" 2>&1 &
 app=$!
 trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
 wait_event() {

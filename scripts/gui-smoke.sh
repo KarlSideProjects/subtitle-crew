@@ -9,7 +9,7 @@ if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_SMOKE_AMBIGUOUS="$SMOKE_TMP/ambiguous"
     unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-    "$SMOKE_TEST_BIN" gui_tests::gui_smoke --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
+    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
     app=$!
     trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" 2>/dev/null || true' EXIT
     trap 'exit 143' TERM
@@ -55,10 +55,13 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 900 50 click 1
     wait_event SMOKE_SUBTITLE_ONLY
     wait_event SMOKE_TRANSLATION_STARTED
+    # The event precedes the frame that replaces the toolbar buttons.
+    sleep .5
     gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
     gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_LOOKUP
     xdotool mousemove --window "$window" 460 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
+    sleep .5
     xdotool mousemove --window "$window" 50 90 click 1
     wait_event SMOKE_FILE_LOADED 2
     wait_event 'SMOKE_VIDEO_TRACK 2'
@@ -75,6 +78,7 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-fallback.png"
     xdotool mousemove --window "$window" 458 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED 2
+    sleep .5
     rm "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 2
@@ -347,16 +351,7 @@ sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
 if [[ ${1:-} != --mock-built ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
-# Resolve the binary before starting Xvfb. A second Cargo invocation can wait
-# for parallel core builds while the window timeout is already counting down.
-SMOKE_TEST_BIN=$(cargo test --bin subtitle-crew --locked --offline --no-run --message-format=json-render-diagnostics 2>> "$SMOKE_LOG/build.log" |
-    python3 -c '
-import json, sys
-[path] = [m["executable"] for m in map(json.loads, sys.stdin)
-          if m.get("executable") and m["target"]["name"] == "subtitle-crew" and m["profile"]["test"]]
-print(path)')
-[[ -x "$SMOKE_TEST_BIN" ]]
-export SMOKE_TEST_BIN
+cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
 target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
@@ -365,6 +360,7 @@ for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done
 if [[ ${1:-} != --journey-only ]]; then
     TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
+        grep '^Timed out waiting for SMOKE_' "$SMOKE_LOG/session.log" >&2 || true
         printf "GUI smoke failed; see %s/session.log and app.log\n" "$SMOKE_LOG" >&2
         exit 1
     fi
