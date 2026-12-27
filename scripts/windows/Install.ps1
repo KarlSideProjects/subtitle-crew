@@ -33,6 +33,10 @@ function Test-Runtime {
 if (Get-Process -Name subtitle-crew -ErrorAction SilentlyContinue) {
     throw '請關閉字幕小隊再重新安裝。'
 }
+function Test-Link($path) {
+    return (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+}
+if ((Test-Link $homeDir) -or (Test-Link "$homeDir\scripts")) { throw '安裝目錄不可使用連結。' }
 New-Item -ItemType Directory -Force -Path "$homeDir\scripts" | Out-Null
 $ready = $false
 if (Test-Path -LiteralPath "$runtime\python.exe") {
@@ -149,6 +153,7 @@ try {
     foreach ($dir in Get-ChildItem -LiteralPath $base -Directory) {
         if ($dir.Name -notmatch '^[0-9a-f]{12}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
         if ($dir.FullName -ne $homeDir -and !(Test-Path -LiteralPath "$($dir.FullName)\subtitle-crew.exe" -PathType Leaf)) { continue }
+        if (Test-Link "$($dir.FullName)\scripts") { throw "舊版腳本目錄為連結，已停止更新。" }
         foreach ($file in $files) {
             $old = Join-Path $dir.FullName $file
             if (Test-Path -LiteralPath $old -PathType Leaf) {
@@ -168,6 +173,7 @@ try {
 } catch {
     foreach ($file in $installed) { [IO.File]::Delete($file) }
     foreach ($old in $moved.Keys) { [IO.File]::Move($moved[$old], $old) }
+    [IO.Directory]::Delete($backup.FullName)
     throw
 }
 Remove-Item -LiteralPath $backup.FullName -Recurse -Force

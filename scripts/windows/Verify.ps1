@@ -41,6 +41,15 @@ try {
             throw '捷徑目標與本次建置不符。'
         }
         if ($step -eq '初次安裝') {
+            # Force a failure after replacing the executable. The previous copy must return.
+            Set-Content -LiteralPath $exe -Value 'previous'
+            $handle = [IO.File]::Open("$test\package\logo.ico", 'Open', 'Read', 'None')
+            try {
+                $failed = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList (
+                    '-NoProfile -ExecutionPolicy Bypass -File "' + $test.FullName + '\package\Install.ps1" -TestInstall'
+                ) -Wait -PassThru -RedirectStandardError "$test\expected-error.log"
+                if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous') { throw '安裝失敗未還原舊版' }
+            } finally { $handle.Dispose() }
             Remove-Item -LiteralPath "$dir/runtime/Library/bin/ffprobe.exe"
         }
     }
