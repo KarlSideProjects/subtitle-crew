@@ -2768,8 +2768,10 @@ impl Studio {
             }
         });
         cx.spawn(async move |this, cx| {
+            let mut audio_tick = None;
             loop {
                 if let Ok((file, tracks, select)) = audio_receiver.try_recv() {
+                    audio_tick = Some(std::time::Instant::now());
                     this.update(cx, |this, cx| {
                         if this.revision != revision || this.audio_import.is_some() {
                             return;
@@ -2791,7 +2793,14 @@ impl Studio {
                 // Read live values first so their corresponding step labels are already queued.
                 let live = asr_updates.try_iter().last();
                 let next = updates.try_recv();
-                if next.is_ok() || live.is_some() {
+                let tick = audio_tick.as_mut().is_some_and(|last| {
+                    if last.elapsed() < Duration::from_secs(1) {
+                        return false;
+                    }
+                    *last = std::time::Instant::now();
+                    true
+                });
+                if next.is_ok() || live.is_some() || tick {
                     this.update(cx, |this, cx| {
                         if this.revision != revision
                             || audio_cancel.load(Ordering::Relaxed)
@@ -2802,7 +2811,7 @@ impl Studio {
                         {
                             return;
                         }
-                        let mut changed = false;
+                        let mut changed = tick && this.audio_import.is_some();
                         for label in next.into_iter().chain(updates.try_iter()) {
                             if let Some(audio) = &mut this.audio_import {
                                 audio.advance(label);
@@ -2819,6 +2828,10 @@ impl Studio {
                             #[cfg(test)]
                             let marker = match &event {
                                 asr::Live::Download { .. } => "SMOKE_ASR_LIVE_DOWNLOAD",
+                                asr::Live::Extract { done, total } if *done > 0 && done < total => {
+                                    "SMOKE_ASR_LIVE_EXTRACT"
+                                }
+                                asr::Live::Extract { .. } => "SMOKE_ASR_EXTRACT",
                                 asr::Live::Speech { .. } => "SMOKE_ASR_LIVE_SPEECH",
                             };
                             if audio.update_live(event) {
@@ -5440,6 +5453,7 @@ mod gui_tests {
     #[test]
     fn video_title_keeps_track_after_long_filename() {
         let track = video::Track {
+            duration_ms: None,
             index: 4,
             label: "繁體中文".into(),
             language: Some("zh".into()),

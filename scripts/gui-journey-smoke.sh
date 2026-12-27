@@ -68,6 +68,9 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event SMOKE_ASR_LIVE_DOWNLOAD
     capture audio-download
     touch "$SMOKE_LOG/download-captured"
+    wait_event SMOKE_ASR_LIVE_EXTRACT
+    capture audio-extract
+    wait_event SMOKE_ASR_LIVE_EXTRACT 2
     wait_event 'SMOKE_ASR_DEVICE 正在測試可用的 GPU'
     touch "$SMOKE_LOG/probe-captured"
     wait_event 'SMOKE_ASR_DEVICE 正在用 AMD GPU'

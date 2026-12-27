@@ -372,7 +372,7 @@ unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
 # Exercise the actual picker and FFmpeg, substituting only the recognizer.
 mkdir -p "$SMOKE_LOG/asr"
-ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f lavfi -i sine=f=880:d=2 \
+ffmpeg -v error -f lavfi -i color=s=320x240:d=8 -f lavfi -i sine=f=330:d=8 -f lavfi -i sine=f=880:d=8 \
     -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
     -c:v mpeg4 -c:a pcm_s16le "$SMOKE_TMP/雙音軌.mkv"
 cat > "$SMOKE_TMP/bin/cohere-test-cli" <<'COHERE'
@@ -403,12 +403,12 @@ device = pathlib.Path("asr-device.txt")
 device.write_text("probe")
 wait_capture("probe")
 device.write_text("rocm")
-show("speech", 1200, 2000, cues=1, latest="Second audio track")
+show("speech", 4800, 8000, cues=1, latest="Second audio track")
 wait_capture("speech")
-show("speech", 0, 2000, cues=0, latest="")
+show("speech", 0, 8000, cues=0, latest="")
 device.write_text("cpu-fallback")
 wait_capture("fallback")
-show("speech", 2000, 2000, cues=1, latest="Second audio track")
+show("speech", 8000, 8000, cues=1, latest="Second audio track")
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
 COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"

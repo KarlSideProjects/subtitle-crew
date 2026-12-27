@@ -1,17 +1,17 @@
 use super::*;
-use std::sync::mpsc::Sender;
+use std::{sync::mpsc::Sender, time::Instant};
 
 pub(super) struct AudioImport {
     file: String,
     tracks: Vec<video::Track>,
     select: Option<Sender<usize>>,
-    selected: Option<String>,
+    selected: Option<(String, Instant)>,
     cancel: Arc<AtomicBool>,
     stage: AudioStage,
     live: Option<asr::Live>,
 }
 
-#[derive(Copy, Clone, PartialEq, PartialOrd)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum AudioStage {
     Model,
     Extract,
@@ -58,6 +58,7 @@ impl AudioImport {
             || !matches!(
                 (self.stage, &live),
                 (AudioStage::Model, asr::Live::Download { .. })
+                    | (AudioStage::Extract, asr::Live::Extract { .. })
                     | (AudioStage::Speech, asr::Live::Speech { .. })
             )
         {
@@ -67,35 +68,44 @@ impl AudioImport {
         true
     }
 
-    fn live_panel(&self) -> Div {
-        let mut panel = div().flex().flex_col().gap_3().child(
-            div().flex().flex_wrap().gap_2().children(
-                [
-                    (AudioStage::Model, "準備模型"),
-                    (AudioStage::Extract, "擷取音軌"),
-                    (AudioStage::Speech, "辨識語音"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (stage, label))| {
-                    let active = stage == self.stage;
-                    let prefix = if stage < self.stage {
-                        "✓".into()
-                    } else {
-                        (index + 1).to_string()
-                    };
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .text_sm()
-                        .bg(rgb(if active { 0xffe7cd } else { 0xf6eee4 }))
-                        .text_color(rgb(if active { 0x92361f } else { 0x6b584e }))
-                        .when(active, |step| step.font_weight(gpui::FontWeight::BOLD))
-                        .child(format!("{prefix} {label}"))
-                }),
-            ),
-        );
+    fn live_panel(&self, started: Instant) -> Div {
+        let mut steps = div().flex().items_center().text_sm();
+        for (stage, number, label) in [
+            (AudioStage::Model, "1", "準備模型"),
+            (AudioStage::Extract, "2", "擷取音軌"),
+            (AudioStage::Speech, "3", "辨識語音"),
+        ] {
+            let (bg, fg, marker) = match stage.cmp(&self.stage) {
+                std::cmp::Ordering::Less => (0xe1f4eb, 0x126250, "✓"),
+                std::cmp::Ordering::Equal => (0xad452a, 0xffffff, number),
+                std::cmp::Ordering::Greater => (0xf0efed, 0x635e5b, number),
+            };
+            if stage != AudioStage::Model {
+                steps = steps.child(div().w(px(24.)).h(px(2.)).bg(rgb(if stage <= self.stage {
+                    0x34846c
+                } else {
+                    0xe2ded8
+                })));
+            }
+            steps = steps.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(bg))
+                    .text_color(rgb(fg))
+                    .when(stage == self.stage, |step| {
+                        step.font_weight(gpui::FontWeight::BOLD)
+                    })
+                    .child(marker)
+                    .child(label),
+            );
+        }
+        let mut panel = div().flex().flex_col().gap_3().child(steps);
         match self.live.as_ref() {
             Some(asr::Live::Download { done, total }) if *total > 0 => {
                 let status = if done >= total {
@@ -108,6 +118,20 @@ impl AudioImport {
                     )
                 };
                 panel = panel.child(audio_progress(*done, *total, status));
+            }
+            Some(asr::Live::Extract { done, total }) => {
+                let status = format!("已擷取音訊 · {}", audio_time(*done));
+                panel = if *total == 0 {
+                    panel.child(div().text_sm().child(status))
+                } else if done >= total {
+                    panel.child(div().text_sm().child(format!("{status}　正在整理音檔")))
+                } else {
+                    panel.child(audio_progress(
+                        *done,
+                        *total,
+                        format!("{status} / {}", audio_time(*total)),
+                    ))
+                };
             }
             Some(asr::Live::Speech {
                 done,
@@ -147,12 +171,58 @@ impl AudioImport {
             }
             _ => {}
         }
-        panel
+        let next = match self.stage {
+            AudioStage::Model => "接著會擷取所選音軌",
+            AudioStage::Extract => "接著會測試 GPU 並開始辨識",
+            AudioStage::Speech => "辨識完成後可下載原文 SRT",
+        };
+        panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_between()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(0x6b584e))
+                .child(format!(
+                    "已用時間　{}",
+                    audio_time(started.elapsed().as_secs() * 1000)
+                ))
+                .child(next),
+        )
     }
 }
 
 fn audio_time(ms: u64) -> String {
-    format!("{:02}:{:02}", ms / 60_000, ms / 1_000 % 60)
+    let seconds = ms / 1_000;
+    if seconds < 3600 {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+}
+
+#[test]
+fn extraction_progress_only_updates_the_current_step() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut audio = AudioImport::new(String::new(), vec![], tx, Arc::new(AtomicBool::new(false)));
+    audio.selected = Some(("音軌 2".into(), Instant::now()));
+    let event = asr::Live::Extract {
+        done: 3_723_500,
+        total: 0,
+    };
+    assert_eq!(audio_time(3_723_500), "01:02:03");
+    assert!(!audio.update_live(event.clone()));
+    audio.advance(asr::EXTRACT);
+    assert!(audio.update_live(event.clone()));
+    audio.advance(asr::PREPARE_SPEECH);
+    assert!(audio.live.is_none());
+    assert!(!audio.update_live(event));
 }
 
 fn audio_progress(done: u64, total: u64, status: String) -> Div {
@@ -225,7 +295,7 @@ impl Studio {
         };
         if let Some(select) = audio.select.take() {
             let _ = select.send(index);
-            audio.selected = Some(track.label.clone());
+            audio.selected = Some((track.label.clone(), Instant::now()));
             self.flow.dialog = Some((0, "準備語音辨識"));
             #[cfg(test)]
             if smoke_endpoint().is_some() {
@@ -341,8 +411,10 @@ impl Studio {
                                             .child(div().text_sm().child("首次下載 Cohere Transcribe 2 約 4.3 GB，支援 14 種語言。先測試 GPU，不可用時自動改用 CPU。影音留在本機。"))
                                             .child(tracks)
                                     })
-                                    .when_some(audio.selected.clone(), |panel, selected| panel.child(selected))
-                                    .when(running, |panel| panel.child(audio.live_panel()))
+                                    .when_some(audio.selected.clone(), |panel, (selected, started)| {
+                                        panel.child(div().whitespace_normal().child(selected))
+                                            .when(running, |panel| panel.child(audio.live_panel(started)))
+                                    })
                             )
                     )
             )

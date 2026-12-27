@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use subtitle_crew::{model::Cue, srt};
@@ -9,6 +11,7 @@ pub struct Track {
     pub language: Option<String>,
     pub default: bool,
     pub forced: bool,
+    pub duration_ms: Option<u64>,
 }
 
 fn local_path(path: &Path) -> Result<PathBuf, String> {
@@ -109,11 +112,18 @@ pub fn preferred(tracks: &[Track]) -> Option<usize> {
         .map(|track| track.index)
 }
 
-fn probe_streams(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+#[derive(serde::Deserialize)]
+struct Probe {
+    streams: Vec<serde_json::Value>,
+    #[serde(default)]
+    format: serde_json::Value,
+}
+
+fn probe_streams(path: &Path) -> Result<Probe, String> {
     let path = local_path(path)?;
     let output = run(
         input_options(&mut crate::dependencies::command("ffprobe"))
-            .args(["-show_streams", "-of", "json"])
+            .args(["-show_streams", "-show_format", "-of", "json"])
             .arg(path),
         "ffprobe",
     )
@@ -124,13 +134,7 @@ fn probe_streams(path: &Path) -> Result<Vec<serde_json::Value>, String> {
             error
         }
     })?;
-    #[derive(serde::Deserialize)]
-    struct Probe {
-        streams: Vec<serde_json::Value>,
-    }
-    serde_json::from_slice::<Probe>(&output)
-        .map(|probe| probe.streams)
-        .map_err(|_| "無法解析影片軌道資訊".into())
+    serde_json::from_slice::<Probe>(&output).map_err(|_| "無法解析影片軌道資訊".into())
 }
 
 fn track_info(stream: &serde_json::Value) -> Result<Track, String> {
@@ -169,6 +173,7 @@ fn track_info(stream: &serde_json::Value) -> Result<Track, String> {
         language,
         default,
         forced,
+        duration_ms: None,
     })
 }
 
@@ -176,7 +181,7 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
     let mut tracks = Vec::new();
     let mut image_count = 0;
     let mut unknown_count = 0;
-    for stream in probe_streams(path)? {
+    for stream in probe_streams(path)?.streams {
         if stream["codec_type"].as_str() != Some("subtitle") {
             continue;
         }
@@ -224,14 +229,51 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
     Ok(tracks)
 }
 
+fn audio_duration_ms(stream: &serde_json::Value, format: &serde_json::Value) -> Option<u64> {
+    fn number(value: &serde_json::Value) -> Option<f64> {
+        value
+            .as_str()?
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+    }
+    fn millis(seconds: f64) -> Option<u64> {
+        let value = (seconds * 1000.).round();
+        (value > 0. && value < u64::MAX as f64).then_some(value as u64)
+    }
+    let origin = number(&format["start_time"]).unwrap_or_default();
+    number(&stream["duration"])
+        .filter(|duration| *duration > 0.)
+        .and_then(|duration| {
+            millis(duration + number(&stream["start_time"]).unwrap_or(origin) - origin)
+        })
+        .or_else(|| {
+            // Matroska can store the end timestamp as an audio stream tag.
+            let tag = stream["tags"]["DURATION"].as_str()?;
+            let (hours, rest) = tag.split_once(':')?;
+            let (minutes, seconds) = rest.split_once(':')?;
+            let hours = f64::from(hours.parse::<u32>().ok()?);
+            let minutes = f64::from(minutes.parse::<u8>().ok()?);
+            let seconds = seconds.parse::<f64>().ok()?;
+            if minutes >= 60. || !(0. ..60.).contains(&seconds) {
+                return None;
+            }
+            millis(hours * 3600. + minutes * 60. + seconds - origin)
+        })
+        .or_else(|| number(&format["duration"]).and_then(millis))
+}
+
 pub fn audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
-    let tracks = probe_streams(path)?
+    let probe = probe_streams(path)?;
+    let tracks = probe
+        .streams
         .iter()
         .filter(|stream| stream["codec_type"].as_str() == Some("audio"))
         .enumerate()
         .map(|(i, stream)| {
             let mut track = track_info(stream)?;
             track.label = format!("音軌 {} · {}", i + 1, track.label);
+            track.duration_ms = audio_duration_ms(stream, &probe.format);
             Ok(track)
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -249,28 +291,61 @@ pub fn audio_command(path: &Path, track: &Track, wav: &Path) -> Result<Command, 
     }
     let mut command = crate::dependencies::command("ffmpeg");
     // WAV starts at zero, so pad delayed audio to match the film timeline.
-    input_options(&mut command)
-        .args(["-nostdin", "-n", "-copyts", "-start_at_zero", "-i"])
-        .arg(path)
-        .args([
-            "-map",
-            &format!("0:{}", track.index),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-af",
-            "aresample=16000:async=1:first_pts=0",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "wav",
-        ])
-        .arg(wav);
+    input_options(&mut command).args(["-nostdin", "-n", "-copyts", "-start_at_zero"]);
+    #[cfg(test)]
+    if crate::smoke_endpoint().is_some() {
+        command.arg("-re");
+    }
+    command.arg("-i").arg(path).args([
+        "-map",
+        &format!("0:{}", track.index),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        "-af",
+        "aresample=16000:async=1:first_pts=0",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+    ]);
+    #[cfg(test)]
+    if crate::smoke_endpoint().is_some() {
+        command.args(["-flush_packets", "1"]);
+    }
+    command.arg(wav);
     Ok(command)
+}
+
+fn wav_data_start(wav: &Path) -> Option<u64> {
+    let mut wav = File::open(wav).ok()?;
+    let mut header = [0; 12];
+    wav.read_exact(&mut header).ok()?;
+    if !matches!(&header[..4], b"RIFF" | b"RF64") || &header[8..] != b"WAVE" {
+        return None;
+    }
+    loop {
+        let mut chunk = [0; 8];
+        wav.read_exact(&mut chunk).ok()?;
+        if &chunk[..4] == b"data" {
+            return wav.stream_position().ok();
+        }
+        let length = i64::from(u32::from_le_bytes(chunk[4..].try_into().ok()?));
+        wav.seek(SeekFrom::Current(length + length % 2)).ok()?;
+    }
+}
+
+pub fn extracted_audio_ms(wav: &Path, data_start: &mut Option<u64>) -> Option<u64> {
+    if data_start.is_none() {
+        *data_start = wav_data_start(wav);
+    }
+    let length = std::fs::metadata(wav).ok()?.len();
+    // The extractor always writes 16 kHz mono s16 PCM, which uses 32 bytes per millisecond.
+    Some(length.saturating_sub((*data_start)?) / 32)
 }
 
 pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
@@ -310,6 +385,7 @@ mod tests {
             language: language.map(str::to_owned),
             default,
             forced,
+            duration_ms: None,
         };
         let mut tracks = vec![
             track(2, Some("ja"), true, false),
@@ -366,6 +442,46 @@ mod tests {
     }
 
     #[test]
+    fn estimates_audio_duration_on_the_extracted_timeline() {
+        use serde_json::json;
+        assert_eq!(
+            audio_duration_ms(
+                &json!({"start_time":"2.5","duration":"1.2"}),
+                &json!({"start_time":"2","duration":"4"})
+            ),
+            Some(1700)
+        );
+        assert_eq!(
+            audio_duration_ms(&json!({"duration":"N/A"}), &json!({"duration":"3.5"})),
+            Some(3500)
+        );
+        assert_eq!(
+            audio_duration_ms(&json!({"duration":"NaN"}), &json!({"duration":"-1"})),
+            None
+        );
+    }
+
+    #[test]
+    fn wav_progress_counts_only_audio_bytes() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("audio.wav");
+        let mut data_start = None;
+        assert_eq!(extracted_audio_ms(&wav, &mut data_start), None);
+        let mut stream = File::create(&wav).unwrap();
+        stream
+            .write_all(b"RIFF\0\0\0\0WAVEJUNK\x03\0\0\0AB")
+            .unwrap();
+        assert_eq!(extracted_audio_ms(&wav, &mut data_start), None);
+        stream.write_all(b"C\0data\xff\xff\xff\xff").unwrap();
+        assert_eq!(extracted_audio_ms(&wav, &mut data_start), Some(0));
+        stream.write_all(&[0; 32_000]).unwrap();
+        assert_eq!(extracted_audio_ms(&wav, &mut data_start), Some(1000));
+        stream.write_all(&[0; 3200]).unwrap();
+        assert_eq!(extracted_audio_ms(&wav, &mut data_start), Some(1100));
+    }
+
+    #[test]
     fn extracts_selected_audio_with_its_original_delay() {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("雙音軌 測試.mkv");
@@ -401,6 +517,7 @@ mod tests {
         assert_eq!(audio.len(), 2);
         assert!(audio[0].default);
         assert_eq!(audio[1].index, 2);
+        assert_eq!(audio[1].duration_ms, Some(1500));
         assert_eq!(audio[1].language.as_deref(), Some("jpn"));
         assert_eq!(audio[1].label, "音軌 2 · 日文 (jpn) - 測試音軌");
         assert!(audio_command(&video, &audio[1], &wav)
@@ -408,6 +525,10 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        assert!(matches!(
+            extracted_audio_ms(&wav, &mut None),
+            Some(1499..=1501)
+        ));
         let output = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&wav)

@@ -45,6 +45,10 @@ pub enum Live {
         done: u64,
         total: u64,
     },
+    Extract {
+        done: u64,
+        total: u64,
+    },
     Speech {
         done: u64,
         total: u64,
@@ -66,6 +70,7 @@ fn live_updates<'a>(work: &Path, live: &'a Sender<Live>, speech: bool) -> impl F
         let valid = match &update {
             Live::Download { done, total } => !speech && *total > 0 && done <= total,
             Live::Speech { done, total, .. } => speech && *total > 0 && done <= total,
+            Live::Extract { .. } => false,
         };
         if valid && previous.as_ref() != Some(&update) {
             previous = Some(update.clone());
@@ -338,12 +343,24 @@ pub fn transcribe(
     )?;
     drop(lock);
     let _ = progress.send(EXTRACT);
-    let mut audio = video::audio_command(path, track, &work.path().join("audio.wav"))?;
+    let wav = work.path().join("audio.wav");
+    let mut audio = video::audio_command(path, track, &wav)?;
+    let total = track.duration_ms.unwrap_or_default();
+    let _ = live.send(Live::Extract { done: 0, total });
+    let mut data_start = None;
+    let mut previous = 0;
     run(
         &mut audio,
         cancel,
         "無法擷取所選音軌，請檢查影片及暫存空間",
-        || {},
+        || {
+            if let Some(done) = video::extracted_audio_ms(&wav, &mut data_start) {
+                if done > previous {
+                    previous = done;
+                    let _ = live.send(Live::Extract { done, total });
+                }
+            }
+        },
     )?;
     let _ = progress.send(PREPARE_SPEECH);
     #[cfg(windows)]
@@ -389,17 +406,24 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (live, live_rx) = std::sync::mpsc::channel();
         let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx, &live).unwrap();
+        let updates: Vec<_> = live_rx.try_iter().collect();
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, Live::Extract { done: 0, .. })));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, Live::Extract { done, .. } if *done > 0)));
         let Some(Live::Speech {
             done,
             total,
             cues: count,
             latest,
-        }) = live_rx.try_iter().last()
+        }) = updates.last()
         else {
             panic!("缺少最後一筆辨識進度");
         };
         assert_eq!(done, total);
-        assert!(count > 0 && !latest.trim().is_empty());
+        assert!(*count > 0 && !latest.trim().is_empty());
         let device = match rx.try_iter().last() {
             Some(NVIDIA) => "cuda",
             Some(AMD) => "rocm",
@@ -575,6 +599,7 @@ mod tests {
         for data in [
             "{",
             r#"{"stage":"other","done":1,"total":2}"#,
+            r#"{"stage":"extract","done":1,"total":2}"#,
             r#"{"stage":"download","done":11,"total":10}"#,
         ] {
             fs::write(&path, data).unwrap();
