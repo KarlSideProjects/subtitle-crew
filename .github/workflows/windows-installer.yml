@@ -1,8 +1,10 @@
 name: Windows installer
 on:
+  release:
+    types: [published]
   push:
-    branches: [main, fix/windows-installer]
-    paths: ['scripts/windows/**', 'scripts/screen_cards.py', '.github/workflows/windows-installer.yml']
+    branches: [main, 'fix/windows-*']
+    paths: ['assets/logo.ico', 'scripts/windows/**', 'scripts/screen_cards.py', '.github/workflows/windows-installer.yml']
 permissions:
   contents: read
 jobs:
@@ -11,7 +13,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Test installer with the published Windows executable
+      - name: Download published Windows package
+        if: github.event_name == 'release'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$env:GITHUB_REF_NAME" --pattern 'SubtitleCrew-Windows-x64.zip*' --dir target
+          if ($LASTEXITCODE) { throw 'Missing Windows release' }
+      - name: Package installer with the reference Windows executable
+        if: github.event_name == 'push'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -20,6 +31,9 @@ jobs:
           if ((Get-FileHash original.zip).Hash -ne 'A81560B8B8717A4FB3EEDE8495007E61630B971C1572D18AB83271D583589C48') { throw 'Unexpected release hash' }
           Expand-Archive original.zip target/x86_64-pc-windows-msvc/release
           ./scripts/windows/Build.ps1 -CrossBuilt
+      - name: Test installer
+        shell: powershell
+        run: |
           # Make native loader failures return their exit codes on the headless runner.
           Add-Type -Namespace Test -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
           [void][Test.Native]::SetErrorMode(0x8003)

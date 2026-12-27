@@ -151,14 +151,112 @@ pub fn user_film(title: &str, summary: &str) -> Option<Film> {
     })
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
+fn client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
+}
+
+fn client() -> Result<reqwest::blocking::Client, String> {
+    client_builder()
         .user_agent("SubtitleCrew/0.1 (film metadata)")
         .build()
         .map_err(|e| e.to_string())
 }
+
+fn model_url(endpoint: &str) -> Result<reqwest::Url, String> {
+    let endpoint = endpoint.trim();
+    if !endpoint.contains("://")
+        || endpoint.contains('\\')
+        || endpoint.chars().any(char::is_control)
+    {
+        return Err("請輸入有效的模型服務網址".into());
+    }
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "請輸入有效的模型服務網址")?;
+    let localhost = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && localhost) {
+        return Err("遠端模型服務網址必須使用 HTTPS，本機可使用 HTTP".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err("模型服務網址不能含帳密或 # 片段".into());
+    }
+    Ok(url)
+}
+
+fn model_base(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        "/v1"
+    } else {
+        path.strip_suffix("/chat/completions")
+            .or_else(|| path.strip_suffix("/models"))
+            .unwrap_or(path)
+    }
+}
+
+pub fn model_chat_endpoint(endpoint: &str) -> Result<String, String> {
+    let mut url = model_url(endpoint)?;
+    let path = url.path().trim_end_matches('/');
+    let tail = path.rsplit('/').next().unwrap_or_default();
+    let version_root = tail
+        .strip_prefix('v')
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    if path.is_empty()
+        || version_root
+        || path.ends_with("/models")
+        || path.ends_with("/chat/completions")
+    {
+        let path = format!("{}/chat/completions", model_base(path));
+        url.set_path(&path);
+    }
+    Ok(url.into())
+}
+
+pub fn available_models(endpoint: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
+    let mut url = model_url(endpoint)?;
+    let path = format!("{}/models", model_base(url.path()));
+    url.set_path(&path);
+    let mut builder = client_builder();
+    if url.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|_| "無法建立模型查詢連線")?;
+    let mut request = client.get(url);
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().map_err(|error| {
+        if error.is_timeout() {
+            "查詢模型清單逾時，請重試"
+        } else {
+            "無法連上模型服務，請確認網址和網路連線"
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = match status.as_u16() {
+            300..=399 => "模型服務要求轉址，請填入實際服務網址",
+            401 | 403 => "服務拒絕查詢，請確認 API 金鑰或存取權限",
+            404 => "找不到模型清單，請確認模型服務網址",
+            _ => "服務無法提供模型清單",
+        };
+        return Err(format!("{message}（HTTP {}）", status.as_u16()));
+    }
+    let value = read_json(response).map_err(|_| "無法讀取模型清單回應")?;
+    let data = value["data"]
+        .as_array()
+        .ok_or("服務回傳的模型清單格式不支援")?;
+    let mut models: Vec<_> = data
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    Ok(models)
+}
+
 pub fn configured_model(endpoint: &str) -> Result<String, String> {
     match std::env::var("SUBTRANS_MODEL") {
         Ok(model) if !model.trim().is_empty() => Ok(model),
@@ -524,6 +622,138 @@ pub fn confident(q: &Query, results: &[Film]) -> Option<Film> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn mock_model_response(
+        status: &'static str,
+        headers: String,
+        body: String,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        (url, worker)
+    }
+
+    #[test]
+    fn model_urls_support_openai_and_preserve_custom_routes() {
+        for (endpoint, expected) in [
+            (
+                "https://example.test",
+                "https://example.test/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:11434/v1/",
+                "http://127.0.0.1:11434/v1/chat/completions",
+            ),
+            (
+                "https://example.test/team%20one/v2/models?region=a",
+                "https://example.test/team%20one/v2/chat/completions?region=a",
+            ),
+            (
+                "https://example.test/proxy/v1/chat/completions/",
+                "https://example.test/proxy/v1/chat/completions",
+            ),
+            (
+                "https://example.test/custom?region=a",
+                "https://example.test/custom?region=a",
+            ),
+        ] {
+            assert_eq!(model_chat_endpoint(endpoint).unwrap(), expected);
+        }
+        for endpoint in [
+            "example.test",
+            "http://example.test",
+            "file:///local/v1",
+            "https://test:secret@example.test/v1",
+            "https://example.test/v1#models",
+            "https://example.test/\nv1",
+        ] {
+            assert!(model_chat_endpoint(endpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn model_discovery_uses_the_selected_server_and_optional_key() {
+        let (url, request) = mock_model_response(
+            "200 OK",
+            String::new(),
+            r#"{"data":[{"id":"org/two"},{"id":"one"},{"id":"one"},{"id":""},{"id":"bad\nname"},{"id":3}]}"#.into(),
+        );
+        let result = available_models(
+            &format!("{url}/proxy/v1/chat/completions?region=dev"),
+            Some("synthetic-key"),
+        );
+        assert_eq!(result.unwrap(), ["one", "org/two"]);
+        let request = request.join().unwrap();
+        assert!(request.starts_with("GET /proxy/v1/models?region=dev HTTP/1.1\r\n"));
+        assert!(request.contains("authorization: Bearer synthetic-key\r\n"));
+
+        let (url, request) = mock_model_response("200 OK", String::new(), r#"{"data":[]}"#.into());
+        assert!(available_models(&url, None).unwrap().is_empty());
+        let request = request.join().unwrap();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        assert!(!request.contains("authorization:"));
+    }
+
+    #[test]
+    fn model_discovery_rejects_redirects_and_hides_service_error_bodies() {
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = redirect.local_addr().unwrap();
+        redirect.set_nonblocking(true).unwrap();
+        for (status, headers) in [
+            (
+                "302 Found",
+                format!("Location: http://{address}/v1/models\r\n"),
+            ),
+            ("401 Unauthorized", String::new()),
+        ] {
+            let (url, request) = mock_model_response(status, headers, "synthetic-key".into());
+            let error = available_models(&url, Some("synthetic-key")).unwrap_err();
+            assert!(error.contains(&format!("HTTP {}", &status[..3])));
+            assert!(!error.contains("synthetic-key"));
+            request.join().unwrap();
+        }
+        assert_eq!(
+            redirect.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn model_discovery_rejects_malformed_and_oversized_replies() {
+        let (url, request) = mock_model_response("200 OK", String::new(), r#"{"data":{}}"#.into());
+        assert!(available_models(&url, None).is_err());
+        request.join().unwrap();
+
+        let body = format!("{{\"data\":[]}}{}", " ".repeat(1_048_576));
+        let (url, request) = mock_model_response("200 OK", String::new(), body);
+        assert!(available_models(&url, None).is_err());
+        request.join().unwrap();
+    }
+
     #[test]
     fn user_input_is_bounded_and_never_accepts_arbitrary_urls() {
         assert_eq!(user_query("Arrival 2016").unwrap().year, Some(2016));

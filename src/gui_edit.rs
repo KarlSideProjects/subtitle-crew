@@ -2,6 +2,31 @@ use super::*;
 
 type BatchChange = (usize, u64, String, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelRequest {
+    Automatic,
+    Retry,
+    WithKey,
+}
+
+#[derive(Default)]
+enum ModelList {
+    #[default]
+    EmptyUrl,
+    InvalidUrl(String),
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
+struct ModelPicker {
+    endpoint: String,
+    list: ModelList,
+    _url_observer: gpui::Subscription,
+    // Dropping the task cancels the debounce and discards late responses.
+    task: Option<gpui::Task<()>>,
+}
+
 fn finish_manual_translation(
     flow: &mut crate::gui_flow::Flow,
     job_error: &mut bool,
@@ -63,7 +88,19 @@ pub struct Editor {
     second: Option<gpui::Entity<gui_input::TextInput>>,
     revision: u64,
     preview: Option<Vec<BatchChange>>,
+    model_picker: Option<ModelPicker>,
     pub needs_focus: bool,
+}
+
+impl Editor {
+    fn model_query_matches(
+        &self,
+        url: &gpui::Entity<gui_input::TextInput>,
+        endpoint: &str,
+        cx: &App,
+    ) -> bool {
+        self.first == *url && self.first.read(cx).value().trim() == endpoint
+    }
 }
 
 impl Studio {
@@ -172,6 +209,14 @@ impl Studio {
                 }
             })
         });
+        let model_picker = (kind == "settings").then(|| ModelPicker {
+            endpoint: String::new(),
+            list: ModelList::default(),
+            _url_observer: cx.observe(&first, |this, _, cx| {
+                this.query_model_list(ModelRequest::Automatic, cx);
+            }),
+            task: None,
+        });
         self.status.clear();
         self.inline_editor = Some(Editor {
             kind,
@@ -179,13 +224,183 @@ impl Studio {
             second,
             revision: self.revision,
             preview: None,
+            model_picker,
             needs_focus: true,
         });
+        if kind == "settings" {
+            self.query_model_list(ModelRequest::Automatic, cx);
+        }
         #[cfg(test)]
         if smoke_endpoint().is_some() {
             eprintln!("SMOKE_INLINE {kind}");
         }
         cx.notify();
+    }
+
+    fn query_model_list(&mut self, request: ModelRequest, cx: &mut Context<Self>) {
+        let Some(editor) = self.inline_editor.as_mut() else {
+            return;
+        };
+        let Some(picker) = editor.model_picker.as_mut() else {
+            return;
+        };
+        let url = editor.first.clone();
+        let revision = editor.revision;
+        let endpoint = url.read(cx).value().trim().to_owned();
+        if request == ModelRequest::Automatic && endpoint == picker.endpoint {
+            return;
+        }
+        if request != ModelRequest::Automatic {
+            editor.needs_focus = true;
+        }
+        picker.task = None;
+        picker.endpoint = endpoint.clone();
+        if endpoint.is_empty() {
+            picker.list = ModelList::EmptyUrl;
+        } else if let Err(error) = subtitle_crew::film::model_chat_endpoint(&endpoint) {
+            picker.list = ModelList::InvalidUrl(error);
+        } else {
+            picker.list = ModelList::Loading;
+            picker.task = Some(cx.spawn(async move |this, cx| {
+                let background = cx.background_executor().clone();
+                if request == ModelRequest::Automatic {
+                    background.timer(Duration::from_millis(450)).await;
+                }
+                let key = if request == ModelRequest::WithKey {
+                    background
+                        .spawn(async {
+                            dialog(&["--password", "--title=輸入 API 金鑰查詢模型"])
+                        })
+                        .await
+                } else {
+                    None
+                };
+                let current = this.update(cx, |this, cx| {
+                    this.revision == revision
+                        && this
+                            .inline_editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.model_query_matches(&url, &endpoint, cx))
+                });
+                if !current.unwrap_or(false) {
+                    return;
+                }
+                let result = if request == ModelRequest::WithKey
+                    && key.as_ref().is_none_or(|k| k.trim().is_empty())
+                {
+                    Err("未輸入金鑰，仍可手動填寫模型名稱。".into())
+                } else {
+                    let endpoint = endpoint.clone();
+                    background
+                        .spawn(async move {
+                            subtitle_crew::film::available_models(&endpoint, key.as_deref())
+                        })
+                        .await
+                };
+                this.update(cx, |this, cx| {
+                    if this.revision != revision {
+                        return;
+                    }
+                    let Some(picker) = this
+                        .inline_editor
+                        .as_mut()
+                        .filter(|editor| editor.model_query_matches(&url, &endpoint, cx))
+                        .and_then(|editor| editor.model_picker.as_mut())
+                    else {
+                        return;
+                    };
+                    picker.list = match result {
+                        Ok(models) => ModelList::Ready(models),
+                        Err(error) => ModelList::Failed(error),
+                    };
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        cx.notify();
+    }
+
+    fn model_list_button(label: &'static str) -> Stateful<Div> {
+        div()
+            .id(label)
+            .tab_index(0)
+            .cursor_pointer()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0xf4e6d5))
+            .hover(|button| button.bg(rgb(0xffe7cd)))
+            .focus_visible(|button| button.bg(rgb(0xffe7cd)))
+            .child(label)
+    }
+
+    fn model_list(&self, editor: &Editor, picker: &ModelPicker, cx: &mut Context<Self>) -> Div {
+        let pane = div().flex().flex_col().gap_2().text_sm();
+        let can_retry = matches!(&picker.list, ModelList::Failed(_))
+            || matches!(&picker.list, ModelList::Ready(models) if models.is_empty());
+        let pane = match &picker.list {
+            ModelList::EmptyUrl => pane.child("輸入服務網址後會自動查詢可用模型。"),
+            ModelList::InvalidUrl(error) => pane.text_color(rgb(0xad452a)).child(error.clone()),
+            ModelList::Loading => pane.child("查詢模型中…"),
+            ModelList::Failed(error) => {
+                pane.child(div().text_color(rgb(0xad452a)).child(error.clone()))
+            }
+            ModelList::Ready(models) if models.is_empty() => {
+                pane.child("服務沒有列出可用模型。你也可以手動填寫模型名稱。")
+            }
+            ModelList::Ready(models) => pane.child(format!("可用模型（{}）", models.len())).child(
+                div()
+                    .id(("model_list", editor.first.entity_id()))
+                    .max_h(px(192.))
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0xdacabd))
+                    .children(models.iter().enumerate().map(|(index, model)| {
+                        let url = editor.first.clone();
+                        let endpoint = picker.endpoint.clone();
+                        let model = model.clone();
+                        div()
+                            .id(("available_model", index))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(0xf4e6d5))
+                            .hover(|row| row.bg(rgb(0xf4e6d5)))
+                            .focus_visible(|row| row.bg(rgb(0xf4e6d5)))
+                            .whitespace_normal()
+                            .child(model.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(input) = this
+                                    .inline_editor
+                                    .as_ref()
+                                    .filter(|editor| {
+                                        editor.model_query_matches(&url, &endpoint, cx)
+                                    })
+                                    .and_then(|editor| editor.second.as_ref())
+                                {
+                                    input.update(cx, |input, cx| {
+                                        input.set_value(&model, window, cx)
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            ),
+        };
+        pane.when(can_retry, |pane| {
+            pane.child(div().flex().flex_wrap().gap_2().children([
+                Self::model_list_button("重新查詢").on_click(cx.listener(|this, _, _, cx| {
+                    this.query_model_list(ModelRequest::Retry, cx);
+                })),
+                Self::model_list_button("輸入金鑰查詢").on_click(cx.listener(|this, _, _, cx| {
+                    this.query_model_list(ModelRequest::WithKey, cx);
+                })),
+            ]))
+        })
     }
 
     fn save_editor(&mut self, cx: &mut Context<Self>) {
@@ -283,11 +498,10 @@ impl Studio {
             }),
             "edit_names" => gui_glossary::apply_names(&mut updated, &first),
             "confirm_names" | "confirm_glossary" => gui_glossary::apply_rows(&mut updated, &first),
-            "settings" => {
-                updated.settings.endpoint = first;
+            "settings" => subtitle_crew::film::model_chat_endpoint(&first).map(|endpoint| {
+                updated.settings.endpoint = endpoint;
                 updated.settings.model = second;
-                Ok(())
-            }
+            }),
             "advanced" => serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&first)
                 .map_err(|e| e.to_string())
                 .and_then(|advanced| {
@@ -446,12 +660,21 @@ impl Studio {
             .flex()
             .flex_col()
             .gap_3()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.inline_editor = None;
                     cx.notify();
                 } else if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
                     this.save_editor(cx);
+                } else if ev.keystroke.key == "tab"
+                    && this.inline_editor.as_ref().is_some_and(|editor| editor.kind == "settings")
+                {
+                    if ev.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -536,13 +759,13 @@ impl Studio {
                                 d.child("尋找文字")
                             })
                             .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { "譯文（儲存後自動通過，接著核對下一個爭議句）" } else { "譯文" }))
-                            .when(editor.kind == "settings", |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址；例如本機服務可填 http://127.0.0.1:8080。請依服務文件填寫。", cx)))
+                            .when(editor.kind == "settings", |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址，例如 http://127.0.0.1:8080。填好後會自動查詢可用模型。", cx)))
                             .when(preview.is_none(), |d| {
                                 d.child(editor.first.clone()).when_some(
                                     editor.second.clone(),
                                     |d, input| {
                                         d.child(if editor.kind == "settings" {
-                                            self.settings_help("model_name", "模型名稱", "填服務列出的模型名稱，需和服務顯示的名稱一致；例如 qwen2.5:7b。需要 API 金鑰時，開始工作會另開隱藏輸入視窗。", cx).into_any_element()
+                                            self.settings_help("model_name", "模型名稱", "從下方清單選擇，或手動輸入服務顯示的完整名稱，例如 qwen2.5:7b。", cx).into_any_element()
                                         } else if editor.kind == "batch" {
                                             div().child("取代為").into_any_element()
                                         } else if editor.kind == "film_input" {
@@ -553,6 +776,9 @@ impl Studio {
                                         .child(input)
                                     },
                                 )
+                            })
+                            .when_some(editor.model_picker.as_ref(), |d, picker| {
+                                d.child(self.model_list(editor, picker, cx))
                             })
                             .when_some(preview, |d, changes| {
                                 d.child(
@@ -604,6 +830,7 @@ impl Studio {
                     .child(
                         div()
                             .id("inline_save")
+                            .when(editor.kind == "settings", |button| button.tab_index(0))
                             .cursor_pointer()
                             .p_3()
                             .rounded_md()
@@ -615,6 +842,7 @@ impl Studio {
                     .child(
                         div()
                             .id("inline_cancel")
+                            .when(editor.kind == "settings", |button| button.tab_index(0))
                             .cursor_pointer()
                             .p_3()
                             .rounded_md()

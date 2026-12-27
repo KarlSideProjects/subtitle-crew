@@ -12,24 +12,44 @@ $previous = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $test.FullName
     Expand-Archive -LiteralPath $zip -DestinationPath "$test/package"
-    $link = "$test\SubtitleCrew\字幕小隊.lnk"
+    $old = "$test\SubtitleCrew\0123456789AB"
+    New-Item -ItemType Directory -Path "$old\scripts" -Force | Out-Null
+    Set-Content "$old\subtitle-crew.exe" 'old'
+    Set-Content "$old\scripts\screen_cards.py" 'old'
+    Set-Content "$old\project.json" 'keep'
+    $legacy = "$test\SubtitleCrew\字幕小隊.cmd"
+    @('@echo off','start "" /D "%LOCALAPPDATA%\SubtitleCrew\0123456789AB" "%LOCALAPPDATA%\SubtitleCrew\0123456789AB\subtitle-crew.exe"') |
+        Set-Content -LiteralPath $legacy -Encoding ASCII
     foreach ($step in '初次安裝','修復','重裝') {
         & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
         if ($LASTEXITCODE) { throw "$step 失敗" }
         $id = (Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12)
         $dir = "$test\SubtitleCrew\$id"
         $exe = "$dir\subtitle-crew.exe"
-        if (Test-Path -LiteralPath $link) {
-            $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
-            if ([Environment]::ExpandEnvironmentVariables($target) -ne $exe) { throw '捷徑目標有誤' }
-        } else {
-            $line = (Get-Content -LiteralPath "$test\SubtitleCrew\字幕小隊.cmd")[-1]
-            if (![Environment]::ExpandEnvironmentVariables($line).EndsWith('"' + $exe + '"')) { throw '啟動檔目標有誤' }
+        foreach ($obsolete in $legacy, "$old\subtitle-crew.exe", "$old\scripts\screen_cards.py") {
+            if (Test-Path -LiteralPath $obsolete) { throw "未移除 $obsolete" }
         }
+        if ((Get-Content "$old\project.json") -ne 'keep') { throw '專案保留失敗' }
+        $folder = (New-Object -ComObject Shell.Application).Namespace("$test\SubtitleCrew")
+        $item = $folder.ParseName('字幕小隊.lnk').GetLink
+        if ($item.Path -ne $exe) { throw '捷徑目標有誤' }
+        $icon = ''
+        $index = $item.GetIconLocation([ref]$icon)
+        if ($index -ne 0 -or $icon -ne "$dir\logo.ico" -or
+            (Get-FileHash $icon).Hash -ne (Get-FileHash "$test\package\logo.ico").Hash) { throw '捷徑圖示有誤' }
         if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$test/package/subtitle-crew.exe").Hash) {
             throw '捷徑目標與本次建置不符。'
         }
         if ($step -eq '初次安裝') {
+            # Force a failure after replacing the executable. The previous copy must return.
+            Set-Content -LiteralPath $exe -Value 'previous'
+            $handle = [IO.File]::Open("$test\package\logo.ico", 'Open', 'Read', 'None')
+            try {
+                $failed = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList (
+                    '-NoProfile -ExecutionPolicy Bypass -File "' + $test.FullName + '\package\Install.ps1" -TestInstall'
+                ) -Wait -PassThru -RedirectStandardError "$test\expected-error.log"
+                if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous') { throw '安裝失敗未還原舊版' }
+            } finally { $handle.Dispose() }
             Remove-Item -LiteralPath "$dir/runtime/Library/bin/ffprobe.exe"
         }
     }

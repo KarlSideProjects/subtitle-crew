@@ -278,7 +278,7 @@ impl Studio {
                                 ),
                             ))
                             .when(self.project.settings.advanced.hybrid_draft, |view| view.child(div().text_sm().child("原版混合初翻固定使用本機 127.0.0.1:8080，溫度 0.2；內建初譯品質選項不適用。")))
-                            .child(self.settings_help("model", "模型與參數", "先填服務網址和模型名稱；使用本機服務可選「使用本機模型」。例如網址 http://127.0.0.1:8080，模型名稱請照服務顯示填寫。需要金鑰時會另開隱藏輸入視窗。", cx))
+                            .child(self.settings_help("model", "模型與參數", "填寫服務網址，例如 http://127.0.0.1:8080，就會自動查詢可用模型。你可以從清單選擇或手動填寫名稱。使用本機服務也可選「使用本機模型」。", cx))
                             .child(
                                 div().flex().flex_wrap().gap_2().children(
                                     [

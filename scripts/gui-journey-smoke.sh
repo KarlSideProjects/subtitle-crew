@@ -65,6 +65,10 @@ xdotool mousemove --window "$window" 299 296 click 1
 wait_event 'SMOKE_SETTINGS_HELP model false'
 xdotool mousemove --window "$window" 280 342 click 1
 wait_event 'SMOKE_INLINE settings'
+capture settings-models
+xdotool mousemove --window "$window" 300 390 click 1
+xdotool windowfocus "$window" mousemove --window "$window" 300 268 click 1 key ctrl+a ctrl+c
+[[ $(xclip -selection clipboard -o) == mock-alt ]]
 # Clear only the form fields; cancel leaves the original settings untouched.
 xdotool mousemove --window "$window" 300 180 click 1 key ctrl+a BackSpace
 xdotool mousemove --window "$window" 300 225 click 1

@@ -77,6 +77,13 @@ impl TextInput {
         self.content.to_string()
     }
 
+    pub(super) fn set_value(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.replace_text_in_range(None, value, window, cx);
+    }
+
     fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_next(cx);
     }

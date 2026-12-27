@@ -57,6 +57,9 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             }
         }
     }
+    if data.starts_with(b"GET /v1/models ") {
+        return respond(stream, json!({"data":[{"id":"mock"},{"id":"mock-alt"}]}));
+    }
     let (start, length) = expected.unwrap_or((0, 0));
     let request: Value =
         serde_json::from_slice(&data[start..start + length]).unwrap_or(Value::Null);
@@ -291,9 +294,12 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     if !fast && env::var_os("SUBTRANS_MOCK_LOG").is_none() {
         thread::sleep(Duration::from_secs(2));
     }
-    let body = json!({"choices":[{"message":{"content":result}}]}).to_string();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
-    Ok(())
+    respond(stream, json!({"choices":[{"message":{"content":result}}]}))
+}
+
+fn respond(mut stream: TcpStream, body: Value) -> std::io::Result<()> {
+    let body = body.to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
