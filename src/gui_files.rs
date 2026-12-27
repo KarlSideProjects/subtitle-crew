@@ -1,6 +1,195 @@
 use super::*;
+use std::sync::mpsc::Sender;
+
+pub(super) struct AudioImport {
+    file: String,
+    tracks: Vec<video::Track>,
+    select: Option<Sender<usize>>,
+    selected: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl AudioImport {
+    pub(super) fn new(
+        file: String,
+        tracks: Vec<video::Track>,
+        select: Sender<usize>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            file,
+            tracks,
+            select: Some(select),
+            selected: None,
+            cancel,
+        }
+    }
+
+    pub(super) fn belongs_to(&self, cancel: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.cancel, cancel)
+    }
+}
+
+fn audio_button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .px_4()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0xe5d5c5))
+        .bg(rgb(0xfffdf9))
+        .hover(|button| button.bg(rgb(0xffe7cd)))
+        .focus_visible(|button| button.bg(rgb(0xffe7cd)))
+}
 
 impl Studio {
+    fn select_audio_track(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(audio) = self.audio_import.as_mut() else {
+            return;
+        };
+        let Some(track) = audio.tracks.iter().find(|track| track.index == index) else {
+            return;
+        };
+        if let Some(select) = audio.select.take() {
+            let _ = select.send(index);
+            audio.selected = Some(track.label.clone());
+            self.flow.dialog = Some((0, "準備語音辨識"));
+            #[cfg(test)]
+            if smoke_endpoint().is_some() {
+                eprintln!("SMOKE_ASR_SELECTED {index}");
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_audio_import(&mut self, cx: &mut Context<Self>) {
+        if let Some(audio) = self.audio_import.as_mut() {
+            audio.cancel.store(true, Ordering::Relaxed);
+            audio.select = None;
+            self.flow.dialog = Some((0, "正在取消語音辨識"));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn audio_import_page(&self, cx: &mut Context<Self>) -> Div {
+        let audio = self.audio_import.as_ref().expect("audio import page");
+        let choosing = audio.select.is_some();
+        let cancelled = audio.cancel.load(Ordering::Relaxed);
+        let running = !choosing && !cancelled;
+        let heading = if choosing {
+            "選擇要辨識的音軌"
+        } else {
+            self.flow.dialog.map_or("準備語音辨識", |(_, label)| label)
+        };
+        let tracks = div()
+            .id("audio_tracks")
+            .w_full()
+            .max_h(px(290.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(audio.tracks.iter().map(|track| {
+                let index = track.index;
+                audio_button(("audio_track", index))
+                    .child(track.label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_audio_track(index, cx)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.select_audio_track(index, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+            }));
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(rgb(0xfaf3e7))
+            .text_color(rgb(0x432d26))
+            .font_family(UI_FONT)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.cancel_audio_import(cx),
+                    "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
+                    "tab" => window.focus_next(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .h(px(64.))
+                    .flex_shrink_0()
+                    .bg(rgb(0xfffdf9))
+                    .border_b_1()
+                    .border_color(rgb(0xead9c8))
+                    .flex()
+                    .items_center()
+                    .px_6()
+                    .gap_2()
+                    .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window)
+                    .child(gui_journey::crew_logo())
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("字幕小隊 · 語音辨識")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id("audio_import")
+                    .overflow_y_scroll()
+                    .p_6()
+                    .child(
+                        div()
+                            .mx_auto()
+                            .w(px(840.))
+                            .max_w_full()
+                            .flex()
+                            .gap_5()
+                            .p_5()
+                            .rounded_lg()
+                            .bg(rgb(0xfffdf9))
+                            .child(div().w(px(168.)).h(px(112.)).flex_shrink_0().child(
+                                gui_cat::cat_scene(1, running)
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(heading))
+                                    .child(div().text_sm().text_color(rgb(0x6b584e)).child(short_title(&audio.file)))
+                                    .when(choosing, |panel| {
+                                        panel
+                                            .child("這部影片沒有內嵌字幕。點選音軌後，就會在這台電腦產生字幕。")
+                                            .child(div().text_sm().child("首次會下載約 148 MB 的 Whisper 多語模型。影片和音訊留在本機。"))
+                                            .child(tracks)
+                                    })
+                                    .when_some(audio.selected.clone(), |panel, selected| panel.child(selected))
+                                    .when(!cancelled, |panel| panel.child(
+                                        div().flex().child(
+                                            audio_button("audio_cancel")
+                                                .child("取消（Esc）")
+                                                .on_click(cx.listener(|this, _, _, cx| this.cancel_audio_import(cx)))
+                                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                        this.cancel_audio_import(cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                }))
+                                        )
+                                    ))
+                            )
+                    )
+            )
+    }
+
     pub(super) fn track_choices(&self, cx: &mut Context<Self>) -> Div {
         let mut choices = div().flex().flex_col().gap_2();
         if let Some((_, tracks, selected)) = &self.video_source {
@@ -65,6 +254,15 @@ impl Studio {
                 }
                 choices = choices.child(list);
             }
+        }
+        if let Some(track) = &self.project.asr_track {
+            choices = choices.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x92361f))
+                    .truncate()
+                    .child(format!("語音辨識 · {track}")),
+            );
         }
         choices
     }

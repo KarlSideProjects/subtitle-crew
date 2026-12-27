@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod asr;
 mod buddy;
 mod dependencies;
 mod gui_cat;
@@ -144,6 +145,7 @@ struct Studio {
     journey: gui_journey::Journey,
     show_settings: bool,
     video_source: Option<(String, Vec<video::Track>, usize)>,
+    audio_import: Option<gui_files::AudioImport>,
     original_path: Option<String>,
     saved_project: Option<String>,
     draft_prompt: bool,
@@ -2218,6 +2220,10 @@ impl Studio {
     }
 
     fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if action == "close" && self.audio_import.is_some() {
+            self.cancel_audio_import(cx);
+            return;
+        }
         if action == "close" && (self.cancel.is_some() || self.starting) {
             self.status = "工作進行中，請先取消任務並等候結束，再關閉程式".into();
             cx.notify();
@@ -2320,6 +2326,9 @@ impl Studio {
         self.flow.dialog = Some((station, task));
         cx.notify();
         let (progress, updates) = std::sync::mpsc::channel();
+        let (audio_sender, audio_receiver) = std::sync::mpsc::channel();
+        let audio_cancel = Arc::new(AtomicBool::new(false));
+        let transcribe_cancel = audio_cancel.clone();
         let (basename, selected_file) = std::sync::mpsc::channel();
         let (output_sender, output_receiver) = std::sync::mpsc::channel();
         let (kind_sender, kind_receiver) = std::sync::mpsc::channel();
@@ -2440,17 +2449,43 @@ impl Studio {
                         } else {
                             video::tracks(path)?
                         };
-                        let index = if action == "track" {
-                            path_arg_index
+                        let (cues, track, asr_track) = if action == "video" && tracks.is_empty() {
+                            let audio = video::audio_tracks(path)?;
+                            let (select, selected) = std::sync::mpsc::channel();
+                            let _ = progress.send("等待選擇音軌");
+                            if audio_sender
+                                .send((gui_film::basename(path), audio.clone(), select))
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                            let Ok(index) = selected.recv() else {
+                                return Ok(None);
+                            };
+                            let track = audio
+                                .into_iter()
+                                .find(|track| track.index == index)
+                                .ok_or("這條音軌已無法使用，請重新選擇影片")?;
+                            let result =
+                                asr::transcribe(path, &track, &transcribe_cancel, &progress);
+                            if transcribe_cancel.load(Ordering::Relaxed) {
+                                return Ok(None);
+                            }
+                            let label = track.label.clone();
+                            (result?, track, Some(label))
                         } else {
-                            video::preferred(&tracks)
+                            let index = if action == "track" {
+                                path_arg_index
+                            } else {
+                                video::preferred(&tracks)
+                            };
+                            let track = tracks
+                                .iter()
+                                .find(|track| Some(track.index) == index)
+                                .ok_or("影片沒有可用的字幕軌")?;
+                            let _ = progress.send("取出影片字幕");
+                            (video::extract(path, track)?, track.clone(), None)
                         };
-                        let track = tracks
-                            .iter()
-                            .find(|track| Some(track.index) == index)
-                            .ok_or_else(|| "影片沒有可用的字幕軌".to_string())?;
-                        let _ = progress.send("取出影片字幕");
-                        let cues = video::extract(path, track)?;
                         if let Ok(frame) = dependencies::command("ffmpeg")
                             .args(["-v", "error", "-i"])
                             .arg(path)
@@ -2471,8 +2506,17 @@ impl Studio {
                                 let _ = preview_sender.send(frame.stdout);
                             }
                         }
-                        let title = video_title(path, track);
-                        let _ = video_sender.send((p.clone(), tracks.clone(), track.index));
+                        let title = if asr_track.is_some() {
+                            format!("語音辨識完成 · {}", gui_film::basename(path))
+                        } else {
+                            format!("已開啟 {}", video_title(path, &track))
+                        };
+                        let subtitle_track = asr_track.is_none().then_some(track.index);
+                        let _ = video_sender.send((
+                            p.clone(),
+                            tracks,
+                            subtitle_track.unwrap_or(usize::MAX),
+                        ));
                         let mut settings = gui_glossary::fresh(
                             project.settings,
                             project.glossary.complete || project.glossary.scanned > 0,
@@ -2487,12 +2531,13 @@ impl Studio {
                                 original_path: Some(p.clone()),
                                 video_fps: video::fps(path),
                                 video_path: Some(p.clone()),
-                                video_track: Some(track.index),
+                                video_track: subtitle_track,
+                                asr_track,
                                 cues,
                                 settings,
                                 ..Default::default()
                             }),
-                            format!("已開啟 {}", title),
+                            title,
                         )))
                     })();
                     match result {
@@ -2705,12 +2750,38 @@ impl Studio {
         });
         cx.spawn(async move |this, cx| {
             loop {
+                if let Ok((file, tracks, select)) = audio_receiver.try_recv() {
+                    this.update(cx, |this, cx| {
+                        if this.revision != revision || this.audio_import.is_some() {
+                            return;
+                        }
+                        this.audio_import = Some(gui_files::AudioImport::new(
+                            file,
+                            tracks,
+                            select,
+                            audio_cancel.clone(),
+                        ));
+                        #[cfg(test)]
+                        if smoke_endpoint().is_some() {
+                            eprintln!("SMOKE_ASR_PICKER");
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
                 match updates.try_recv() {
                     Ok(label) => {
                         this.update(cx, |this, cx| {
-                            this.flow.log(label);
-                            this.flow.dialog = Some((station, label));
-                            cx.notify();
+                            if this
+                                .audio_import
+                                .as_ref()
+                                .is_none_or(|audio| audio.belongs_to(&audio_cancel))
+                                && !audio_cancel.load(Ordering::Relaxed)
+                            {
+                                this.flow.log(label);
+                                this.flow.dialog = Some((station, label));
+                                cx.notify();
+                            }
                         })
                         .ok();
                     }
@@ -2725,11 +2796,27 @@ impl Studio {
             let result = work.await;
             let action = kind_receiver.try_recv().unwrap_or(action);
             this.update(cx, |this, cx| {
+                if this
+                    .audio_import
+                    .as_ref()
+                    .is_some_and(|audio| !audio.belongs_to(&audio_cancel))
+                {
+                    return;
+                }
                 this.flow.dialog = None;
+                let audio = this.audio_import.take();
+                let audio_cancelled = audio.is_some() && audio_cancel.load(Ordering::Relaxed);
                 if let Ok(Some(saved)) = saved_receiver.try_recv() {
                     this.saved_project = Some(saved);
                 }
-                if let Some(result) = result {
+                if audio_cancelled {
+                    this.flow.log("已取消語音辨識");
+                    #[cfg(test)]
+                    if smoke_endpoint().is_some() {
+                        eprintln!("SMOKE_ASR_CANCELLED");
+                    }
+                    this.status = "已取消語音辨識，原專案已保留".into();
+                } else if let Some(result) = result {
                     match result {
                         Ok((Some(project), message))
                             if this.revision == revision
@@ -2750,13 +2837,15 @@ impl Studio {
                                     None
                                 };
                                 #[cfg(test)]
-                                if let Some((_, _, index)) = &this.video_source {
+                                if let Some(index) = this.project.video_track {
                                     eprintln!("SMOKE_VIDEO_TRACK {index}");
                                 }
                                 this.flow = Flow::default();
                                 this.flow.log(format!(
                                     "{} · 讀入 {} 句",
-                                    if action == "video" {
+                                    if audio.is_some() {
+                                        "語音辨識完成"
+                                    } else if action == "video" {
                                         "取出影片字幕"
                                     } else if action == "open" {
                                         "開啟進度"
@@ -2802,7 +2891,11 @@ impl Studio {
                                 this.restore_review();
                             }
                             if matches!(action, "open" | "import" | "video" | "track") {
-                                this.saved_project = serde_json::to_string(&this.project).ok();
+                                this.saved_project = if audio.is_some() {
+                                    None
+                                } else {
+                                    serde_json::to_string(&this.project).ok()
+                                };
                                 this.show_preview = matches!(action, "video" | "track");
                                 this.track_menu = false;
                                 this.draft_prompt = false;
@@ -2897,8 +2990,14 @@ impl Studio {
                             this.status = message;
                         }
                         Err(error) => {
-                            this.flow.log(format!("{task} · 失敗"));
-                            this.status = if action == "close" {
+                            this.flow.log(if audio.is_some() {
+                                "語音辨識失敗".into()
+                            } else {
+                                format!("{task} · 失敗")
+                            });
+                            this.status = if audio.is_some() {
+                                format!("操作失敗：{error}。可重選影片再試，或匯入外掛 SRT")
+                            } else if action == "close" {
                                 format!("關閉前儲存失敗：{error}")
                             } else {
                                 format!("操作失敗：{error}")
@@ -2919,6 +3018,12 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.audio_import.is_some() {
+            if !self.focus.contains_focused(window, cx) {
+                window.focus(&self.focus, cx);
+            }
+            return self.audio_import_page(cx);
+        }
         if let Some(editor) = &mut self.inline_editor {
             if editor.needs_focus {
                 editor.needs_focus = false;
@@ -4427,6 +4532,7 @@ fn main() {
                             gui_journey::Journey::Ready
                         },
                         video_source: initial_video,
+                        audio_import: None,
                         original_path: if no_file { None } else { original_path },
                         saved_project: initial
                             .as_ref()

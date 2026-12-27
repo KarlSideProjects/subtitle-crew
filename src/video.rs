@@ -109,7 +109,7 @@ pub fn preferred(tracks: &[Track]) -> Option<usize> {
         .map(|track| track.index)
 }
 
-pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
+fn probe_streams(path: &Path) -> Result<Vec<serde_json::Value>, String> {
     let path = local_path(path)?;
     let output = run(
         input_options(&mut crate::dependencies::command("ffprobe"))
@@ -124,12 +124,59 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
             error
         }
     })?;
-    let data: serde_json::Value =
-        serde_json::from_slice(&output).map_err(|_| "無法解析影片字幕資訊".to_string())?;
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        streams: Vec<serde_json::Value>,
+    }
+    serde_json::from_slice::<Probe>(&output)
+        .map(|probe| probe.streams)
+        .map_err(|_| "無法解析影片軌道資訊".into())
+}
+
+fn track_info(stream: &serde_json::Value) -> Result<Track, String> {
+    let index = stream["index"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("無法辨識影片軌道編號")?;
+    let raw = stream["tags"]["language"].as_str().unwrap_or("und");
+    let language = valid_language(raw).then(|| raw.to_ascii_lowercase());
+    let name = language
+        .as_deref()
+        .map(language_name)
+        .unwrap_or("未知語言（自動判讀）");
+    let mut label = format!("{name} ({})", language.as_deref().unwrap_or("und"));
+    let title: String = stream["tags"]["title"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    if !title.is_empty() {
+        label.push_str(&format!(" - {title}"));
+    }
+    let forced = stream["disposition"]["forced"].as_i64() == Some(1);
+    let default = stream["disposition"]["default"].as_i64() == Some(1);
+    if forced {
+        label.push_str(" [強制]");
+    }
+    if default {
+        label.push_str(" [影片預設]");
+    }
+    Ok(Track {
+        index,
+        label,
+        language,
+        default,
+        forced,
+    })
+}
+
+pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
     let mut tracks = Vec::new();
     let mut image_count = 0;
     let mut unknown_count = 0;
-    for stream in data["streams"].as_array().into_iter().flatten() {
+    for stream in probe_streams(path)? {
         if stream["codec_type"].as_str() != Some("subtitle") {
             continue;
         }
@@ -164,49 +211,66 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
             }
             continue;
         }
-        let Some(index) = stream["index"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-        else {
-            continue;
-        };
-        let raw = stream["tags"]["language"].as_str().unwrap_or("und");
-        let language = valid_language(raw).then(|| raw.to_ascii_lowercase());
-        let name = language
-            .as_deref()
-            .map(language_name)
-            .unwrap_or("未知語言（自動判讀）");
-        let title = stream["tags"]["title"].as_str().unwrap_or("");
-        let mut label = format!("{name} ({})", language.as_deref().unwrap_or("und"));
-        if !title.is_empty() {
-            let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
-            label.push_str(&format!(" - {title}"));
-        }
-        if stream["disposition"]["forced"].as_i64() == Some(1) {
-            label.push_str(" [強制]");
-        }
-        if stream["disposition"]["default"].as_i64() == Some(1) {
-            label.push_str(" [影片預設]");
-        }
-        tracks.push(Track {
-            index,
-            language,
-            default: stream["disposition"]["default"].as_i64() == Some(1),
-            forced: stream["disposition"]["forced"].as_i64() == Some(1),
-            label: label.chars().filter(|c| !c.is_control()).collect(),
-        });
+        tracks.push(track_info(&stream)?);
     }
     if tracks.is_empty() {
-        return Err(if unknown_count > 0 {
-            "影片的字幕格式不支援，請改用外掛 SRT 字幕"
-        } else if image_count > 0 {
-            "影片只有圖片字幕，無法直接讀取文字，請改用外掛 SRT 字幕"
-        } else {
-            "影片沒有內嵌字幕，請使用外掛 SRT 字幕"
+        if unknown_count > 0 {
+            return Err("影片的字幕格式不支援，請改用外掛 SRT 字幕".into());
         }
-        .into());
+        if image_count > 0 {
+            return Err("影片只有圖片字幕，無法直接讀取文字，請改用外掛 SRT 字幕".into());
+        }
     }
     Ok(tracks)
+}
+
+pub fn audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
+    let tracks = probe_streams(path)?
+        .iter()
+        .filter(|stream| stream["codec_type"].as_str() == Some("audio"))
+        .enumerate()
+        .map(|(i, stream)| {
+            let mut track = track_info(stream)?;
+            track.label = format!("音軌 {} · {}", i + 1, track.label);
+            Ok(track)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if tracks.is_empty() {
+        return Err("影片沒有音軌，無法辨識語音。請匯入外掛 SRT 字幕。".into());
+    }
+    Ok(tracks)
+}
+
+pub fn audio_command(path: &Path, track: &Track, wav: &Path) -> Result<Command, String> {
+    let path = local_path(path)?;
+    if !std::fs::symlink_metadata(wav).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("無法建立新的音訊暫存檔".into());
+    }
+    let mut command = crate::dependencies::command("ffmpeg");
+    // WAV starts at zero, so pad delayed audio to match the film timeline.
+    input_options(&mut command)
+        .args(["-nostdin", "-n", "-copyts", "-start_at_zero", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:{}", track.index),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map_metadata",
+            "-1",
+            "-af",
+            "aresample=16000:async=1:first_pts=0",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+        ])
+        .arg(wav);
+    Ok(command)
 }
 
 pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
@@ -297,7 +361,75 @@ mod tests {
         let found = tracks(&video).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(extract(&video, &found[1]).unwrap()[0].original, "second");
+        assert!(audio_tracks(&video).unwrap_err().contains("沒有音軌"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extracts_selected_audio_with_its_original_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("雙音軌 測試.mkv");
+        let wav = dir.path().join("第二軌.wav");
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-n"])
+            .args(["-f", "lavfi", "-i", "color=s=32x32:d=2"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=330:duration=1"])
+            .args([
+                "-itsoffset",
+                "0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=1",
+            ])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-metadata:s:a:0", "language=eng"])
+            .args(["-metadata:s:a:1", "language=jpn"])
+            .args(["-metadata:s:a:1", "title=測試音軌"])
+            .args(["-disposition:a:0", "default", "-disposition:a:1", "0"])
+            .args(["-c:v", "mpeg4", "-c:a", "pcm_s16le"])
+            .arg(&video)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(tracks(&video).unwrap().is_empty());
+        let audio = audio_tracks(&video).unwrap();
+        assert_eq!(audio.len(), 2);
+        assert!(audio[0].default);
+        assert_eq!(audio[1].index, 2);
+        assert_eq!(audio[1].language.as_deref(), Some("jpn"));
+        assert_eq!(audio[1].label, "音軌 2 · 日文 (jpn) - 測試音軌");
+        assert!(audio_command(&video, &audio[1], &wav)
+            .unwrap()
+            .status()
+            .unwrap()
+            .success());
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&wav)
+            .args(["-f", "s16le", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let (samples, remainder) = output.stdout.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let samples: Vec<_> = samples.iter().copied().map(i16::from_le_bytes).collect();
+        assert!((23970..=24030).contains(&samples.len()));
+        assert!(samples[..7950].iter().all(|&s| s == 0));
+        let cycles = samples[8800..16800]
+            .windows(2)
+            .filter(|w| w[0] <= 0 && w[1] > 0)
+            .count();
+        assert!(
+            (438..=442).contains(&cycles),
+            "期望第二軌的 880 Hz，得到 {cycles} 個週期"
+        );
+        assert!(audio_command(&video, &audio[1], &wav).is_err());
+        assert!(tracks(&dir.path().join("不存在的影片.mkv")).is_err());
     }
 }
 

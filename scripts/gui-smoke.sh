@@ -323,7 +323,7 @@ printf '%s\n' "$*" >> "$SMOKE_LOG/dialogs.log"
 case "$*" in
   *--version*) echo '4.0';;
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
-  *'選擇影片或字幕檔'*) echo "$SMOKE_TMP/second.srt";;
+  *'選擇影片或字幕檔'*) echo "${SMOKE_ASR_VIDEO:-$SMOKE_TMP/second.srt}";;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
   *'另存原文字幕'*) echo "$SMOKE_TMP/original.srt";;
   *'儲存專案'*) echo "$SMOKE_TMP/review.json";;
@@ -369,6 +369,25 @@ export PATH="$SMOKE_TMP/bin:$PATH"
 export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$SMOKE_TMP/port")/v1/chat/completions"
 unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
+# Exercise the actual picker and FFmpeg, substituting only the recognizer.
+mkdir -p "$SMOKE_LOG/asr"
+ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f lavfi -i sine=f=880:d=2 \
+    -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
+    -c:v mpeg4 -c:a pcm_s16le "$SMOKE_TMP/雙音軌.mkv"
+cat > "$SMOKE_TMP/bin/whisper-cli" <<'WHISPER'
+#!/usr/bin/env python3
+import pathlib, struct, sys, wave
+if sys.argv[1:] == ["--help"]:
+    sys.exit(0)
+with wave.open("audio.wav") as wav:
+    assert (wav.getframerate(), wav.getnchannels()) == (16000, 1)
+    samples = struct.unpack("<16000h", wav.readframes(16000))
+assert 879 <= sum(a < 0 <= b for a, b in zip(samples, samples[1:])) <= 881
+pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
+WHISPER
+chmod +x "$SMOKE_TMP/bin/whisper-cli"
+SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
+    timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 mkdir -p "$SMOKE_LOG/legacy"
 SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1
 rm -f "$SMOKE_TMP/journey-export.srt"

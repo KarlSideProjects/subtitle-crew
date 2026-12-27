@@ -51,6 +51,25 @@ capture() {
     sleep 1
 }
 wait_event 'SMOKE_JOURNEY home'
+if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
+    sleep 1
+    xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1
+    wait_event SMOKE_ASR_PICKER
+    capture audio-tracks
+    xdotool key Escape
+    wait_event SMOKE_ASR_CANCELLED
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
+    sleep .6
+    xdotool mousemove --window "$window" 200 538 click 1
+    wait_event SMOKE_ASR_PICKER 2
+    sleep .6
+    xdotool mousemove --window "$window" 500 335 click 1
+    wait_event 'SMOKE_ASR_SELECTED 2'
+    wait_event SMOKE_FILE_LOADED
+    wait_event 'SMOKE_JOURNEY ready'
+    capture audio-ready
+    exit 0
+fi
 capture home
 # Record the real GUI interaction using the isolated synthetic sample.
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 12 -i "$DISPLAY+172,110" -t 15 -c:v mpeg4 "$SMOKE_LOG/journey-operation.mp4" &

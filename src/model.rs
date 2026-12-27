@@ -53,6 +53,8 @@ pub struct Project {
     pub video_path: Option<String>,
     #[serde(default)]
     pub video_track: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_track: Option<String>,
     #[serde(default)]
     pub independent_review: Option<Vec<crate::final_review::IndependentRow>>,
     #[serde(default)]
