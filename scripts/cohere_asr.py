@@ -74,6 +74,9 @@ if __name__ == "__main__":
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from cohere_infer import transcribe
-        transcribe(root, Path("audio.wav"), Path("speech.srt"), language or None)
+        transcribe(
+            root, Path("audio.wav"), Path("speech.srt"), language or None,
+            progress=lambda device: Path("asr-device.txt").write_text(device, encoding="ascii"),
+        )
     else:
         raise SystemExit(2)

@@ -65,6 +65,9 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     sleep .6
     xdotool mousemove --window "$window" 500 335 click 1
     wait_event 'SMOKE_ASR_SELECTED 2'
+    timeout 15 bash -c 'until test -f "$SMOKE_LOG/cuda-ready"; do sleep .1; done'
+    capture audio-cuda
+    touch "$SMOKE_LOG/cuda-captured"
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
     capture audio-ready

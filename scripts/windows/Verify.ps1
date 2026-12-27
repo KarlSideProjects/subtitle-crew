@@ -12,6 +12,22 @@ $previous = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $test.FullName
     Expand-Archive -LiteralPath $zip -DestinationPath "$test/package"
+    $installer = "$test/package/Install.ps1"
+    $installerText = Get-Content -LiteralPath $installer -Raw
+    $parseTokens = $null
+    $parseErrors = $null
+    $installerAst = [System.Management.Automation.Language.Parser]::ParseInput($installerText, [ref]$parseTokens, [ref]$parseErrors)
+    $selectCuda = $installerAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Select-CudaVariant'
+    }, $false)
+    if ($parseErrors -or !$selectCuda) { throw '無法讀取 NVIDIA 驅動判斷' }
+    . ([scriptblock]::Create($selectCuda.Extent.Text))
+    if ((Select-CudaVariant @('560.94, 8.9','572.61, N/A','572.61, 3.5')) -or
+        (Select-CudaVariant @('595.00, 6.1')) -ne 'cu126' -or
+        (Select-CudaVariant @('561.17, 8.9')) -ne 'cu126' -or
+        (Select-CudaVariant @('572.61, 6.1','572.61, 12.0')) -ne 'cu128') { throw 'NVIDIA 套件選擇有誤' }
+    $powershell = "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe"
     $old = "$test\SubtitleCrew\0123456789AB"
     New-Item -ItemType Directory -Path "$old\scripts" -Force | Out-Null
     Set-Content "$old\subtitle-crew.exe" 'old'
@@ -21,7 +37,7 @@ try {
     @('@echo off','start "" /D "%LOCALAPPDATA%\SubtitleCrew\0123456789AB" "%LOCALAPPDATA%\SubtitleCrew\0123456789AB\subtitle-crew.exe"') |
         Set-Content -LiteralPath $legacy -Encoding ASCII
     foreach ($step in '初次安裝','修復語音辨識工具','修復影片工具','重裝') {
-        & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
+        & $powershell -NoProfile -ExecutionPolicy Bypass -File $installer -TestInstall
         if ($LASTEXITCODE) { throw "$step 失敗" }
         $fingerprint = (Get-FileHash "$test/package/runtime.lock").Hash + (Get-FileHash "$test/package/asr-wheels.lock").Hash
         $id = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($fingerprint)))).Hash.Substring(0,12)
@@ -64,6 +80,25 @@ try {
     }
     $env:PATH = "$dir\runtime\Library\bin;$dir\runtime;$env:PATH"
     $env:TESSDATA_PREFIX = "$dir\runtime\share\tessdata"
+    $python = "$dir\runtime\python.exe"
+    $variant = & $python -I -c 'import torch; print(torch.version.cuda or str())'
+    if ($LASTEXITCODE) { throw '無法檢查已安裝的辨識工具版本' }
+    if (!$variant) {
+        # Inject a candidate card and install only the small GPU torchaudio wheel to force a broken pair.
+        $forcedCuda = $installerText.Replace('$cuda = Get-CudaVariant', '$cuda = ''cu128''')
+        if ($forcedCuda -eq $installerText) { throw '未注入 NVIDIA 測試設備' }
+        Set-Content -LiteralPath $installer -Value $forcedCuda -Encoding UTF8
+        $gpuLock = "$test/package/asr-cu128.lock"
+        $onlyAudio = Get-Content -LiteralPath $gpuLock | Where-Object { $_ -match '/torchaudio-' }
+        if (!$onlyAudio) { throw 'CUDA 鎖檔缺少 torchaudio' }
+        Set-Content -LiteralPath $gpuLock -Value $onlyAudio -Encoding ASCII
+        $result = & $powershell -NoProfile -ExecutionPolicy Bypass -File $installer -TestInstall 3>&1
+        $exitCode = $LASTEXITCODE
+        $result | Write-Host
+        if ($exitCode -or ($result -join "`n") -notlike '*NVIDIA GPU 加速工具安裝或驗證失敗*') { throw 'CUDA 安裝失敗後未切回 CPU' }
+        & $python -I -c 'import torch, torchaudio; assert torch.version.cuda is None; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1'
+        if ($LASTEXITCODE) { throw '未恢復完整的 CPU 辨識套件' }
+    }
     & "$dir\runtime\Library\bin\ffmpeg.exe" -v error -f lavfi -i color=white:s=640x240:d=2 -c:v mpeg4 "$test\影片.mp4"
     if ($LASTEXITCODE) { throw '無法建立合成影片' }
     "1`n00:00:00,000 --> 00:00:01,000`nTest`n" | Set-Content "$test\字幕.srt" -Encoding utf8

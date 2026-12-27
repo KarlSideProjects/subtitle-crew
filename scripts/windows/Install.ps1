@@ -30,8 +30,37 @@ function Test-Runtime {
     if ($LASTEXITCODE -or $langs -notcontains 'eng') { throw '缺少英文 OCR 字庫' }
     & "$runtime\python.exe" -I -c 'import ssl, urllib.request, csv, concurrent.futures, subprocess'
     if ($LASTEXITCODE) { throw 'Python 無法啟動' }
-    & "$runtime\python.exe" -I -c "import torch, numpy; from torchaudio.functional import forced_align, merge_tokens; from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq; from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2ForConditionalGeneration; assert torch.version.cuda is None"
-    if ($LASTEXITCODE) { throw 'Cohere 語音辨識工具無法啟動' }
+    $variant = & "$runtime\python.exe" -I -c "import torch, torchaudio, numpy; from torchaudio.functional import forced_align, merge_tokens; from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq; from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2ForConditionalGeneration; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1; print('cu' + torch.version.cuda.replace('.', '') if torch.version.cuda else 'cpu')"
+    if ($LASTEXITCODE -or $variant -notin 'cpu','cu126','cu128') { throw 'Cohere 語音辨識工具無法啟動' }
+    return $variant
+}
+
+function Select-CudaVariant($adapters) {
+    # These driver and compute capability ranges match the pinned PyTorch 2.10 Windows wheels.
+    $variant = $null
+    foreach ($adapter in $adapters) {
+        if ($adapter -notmatch '^\s*(\d+\.\d+),\s*(\d+)\.\d+\s*$') { continue }
+        $driver = [version]$Matches[1]
+        $architecture = [int]$Matches[2]
+        if ($driver -ge [version]'572.61' -and $architecture -in 7,8,9,10,12) { return 'cu128' }
+        if ($driver -ge [version]'561.17' -and $architecture -in 5,6,7,8,9) { $variant = 'cu126' }
+    }
+    return $variant
+}
+
+function Get-CudaVariant {
+    if ($env:CUDA_VISIBLE_DEVICES -in '', '-1') { return }
+    $smi = @(
+        "$env:SystemRoot\System32\nvidia-smi.exe"
+        "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (!$smi) { return }
+    try {
+        $adapters = & $smi '--query-gpu=driver_version,compute_cap' '--format=csv,noheader,nounits'
+        if ($LASTEXITCODE -eq 0) { Select-CudaVariant $adapters }
+    } catch {
+        Write-Host '無法查詢 NVIDIA 顯示卡，將使用 CPU。'
+    }
 }
 
 if (Get-Process -Name subtitle-crew -ErrorAction SilentlyContinue) {
@@ -43,11 +72,12 @@ function Test-Link($path) {
 if ((Test-Link $homeDir) -or (Test-Link "$homeDir\scripts")) { throw '安裝目錄不可使用連結。' }
 New-Item -ItemType Directory -Force -Path "$homeDir\scripts" | Out-Null
 $ready = $false
+$installedVariant = $null
 if (Test-Path -LiteralPath "$runtime\python.exe") {
-    try { Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
+    try { $installedVariant = Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
 }
-if (!$ready) {
-    Write-Host '正在下載影片、字卡和語音辨識工具，首次約 462 MB。若中斷，請重新執行 Install.cmd。'
+$cuda = Get-CudaVariant
+if (!$ready -or ($cuda -and $cuda -ne $installedVariant)) {
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
     $drive = $null
     try {
@@ -72,44 +102,86 @@ if (!$ready) {
             }
             return $archive
         }
-        $zip = Get-VerifiedArchive 'https://api.nuget.org/v3-flatcontainer/7-zip.commandline/25.1.0/7-zip.commandline.25.1.0.nupkg' 'ff4901e41cecf902c2d49b06cc836a2cb170d09ab934dc9e5d2fc5bfed7878a9'
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$work\unpack")
-        $seven = "$work\unpack\tools\x64\7za.exe"
-        function Get-Bootstrap($url, $hash, $files) {
-            $archive = Get-VerifiedArchive $url $hash
-            Write-Host "正在解壓縮 $([IO.Path]::GetFileName($archive))"
-            & $seven x -y -bso0 "-o$work" $archive
-            if ($LASTEXITCODE) { throw "無法解開 $archive，退出碼 $LASTEXITCODE" }
-            $tar = $archive.Substring(0, $archive.Length - 4)
-            & $seven x -y -bso0 "-o$work" $tar @files
-            if ($LASTEXITCODE) { throw "無法解開 $tar，退出碼 $LASTEXITCODE" }
+        if (!$ready) {
+            Write-Host '正在下載影片、字卡和語音辨識工具，首次約 462 MB。若中斷，請重新執行 Install.cmd。'
+            $zip = Get-VerifiedArchive 'https://api.nuget.org/v3-flatcontainer/7-zip.commandline/25.1.0/7-zip.commandline.25.1.0.nupkg' 'ff4901e41cecf902c2d49b06cc836a2cb170d09ab934dc9e5d2fc5bfed7878a9'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$work\unpack")
+            $seven = "$work\unpack\tools\x64\7za.exe"
+            function Get-Bootstrap($url, $hash, $files) {
+                $archive = Get-VerifiedArchive $url $hash
+                Write-Host "正在解壓縮 $([IO.Path]::GetFileName($archive))"
+                & $seven x -y -bso0 "-o$work" $archive
+                if ($LASTEXITCODE) { throw "無法解開 $archive，退出碼 $LASTEXITCODE" }
+                $tar = $archive.Substring(0, $archive.Length - 4)
+                & $seven x -y -bso0 "-o$work" $tar @files
+                if ($LASTEXITCODE) { throw "無法解開 $tar，退出碼 $LASTEXITCODE" }
+            }
+            # micromamba itself imports the VC runtime, even before it installs packages.
+            Get-Bootstrap 'https://repo.anaconda.com/pkgs/main/win-64/vc14_runtime-14.44.35208-h4927774_12.tar.bz2' 'ceba0ddff4d4cd6cea03558cc5b2583bc679a83c39b2c86defcc022904cefa19' @(
+                'Library/bin/msvcp140.dll','Library/bin/msvcp140_atomic_wait.dll',
+                'Library/bin/vcruntime140.dll','Library/bin/vcruntime140_1.dll'
+            )
+            Get-Bootstrap 'https://conda.anaconda.org/conda-forge/win-64/micromamba-2.10.0-1.tar.bz2' '5f16d17c6f363188752199f35792427e5cd3fb273490858213468969091064c9' @('Library/bin/micromamba.exe')
+            $mamba = "$work\Library\bin\micromamba.exe"
+            Write-Host "正在檢查安裝工具…"
+            & $mamba --version
+            if ($LASTEXITCODE) { throw ("micromamba 無法啟動，退出碼 {0} (0x{0:X8})。" -f $LASTEXITCODE) }
+            Copy-Item -LiteralPath $lock -Destination "$work\runtime.lock"
+            $log = Join-Path $base 'install-error.log'
+            $options = "create --no-rc -y -p $drive\$id\runtime -f $work\runtime.lock"
+            $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
+            $result = $process.ExitCode
+            if ($result -ne 0) {
+                Get-Content -LiteralPath $log -Tail 10
+                throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。錯誤紀錄位於 {1}" -f $result, $log)
+            }
         }
-        # micromamba itself imports the VC runtime, even before it installs packages.
-        Get-Bootstrap 'https://repo.anaconda.com/pkgs/main/win-64/vc14_runtime-14.44.35208-h4927774_12.tar.bz2' 'ceba0ddff4d4cd6cea03558cc5b2583bc679a83c39b2c86defcc022904cefa19' @(
-            'Library/bin/msvcp140.dll','Library/bin/msvcp140_atomic_wait.dll',
-            'Library/bin/vcruntime140.dll','Library/bin/vcruntime140_1.dll'
-        )
-        Get-Bootstrap 'https://conda.anaconda.org/conda-forge/win-64/micromamba-2.10.0-1.tar.bz2' '5f16d17c6f363188752199f35792427e5cd3fb273490858213468969091064c9' @('Library/bin/micromamba.exe')
-        $mamba = "$work\Library\bin\micromamba.exe"
-        Write-Host "正在檢查安裝工具…"
-        & $mamba --version
-        if ($LASTEXITCODE) { throw ("micromamba 無法啟動，退出碼 {0} (0x{0:X8})。" -f $LASTEXITCODE) }
-        Copy-Item -LiteralPath $lock -Destination "$work\runtime.lock"
-        $log = Join-Path $base 'install-error.log'
-        $options = "create --no-rc -y -p $drive\$id\runtime -f $work\runtime.lock"
-        $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
-        $result = $process.ExitCode
-        if ($result -ne 0) {
-            Get-Content -LiteralPath $log -Tail 10
-            throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。錯誤紀錄位於 {1}" -f $result, $log)
-        }
-        Copy-Item -LiteralPath $asrLock -Destination "$work\asr-wheels.lock"
         $python = "$drive\$id\runtime\python.exe"
-        Write-Host '正在安裝 Cohere Transcribe 2.0 的本機 CPU 依賴…'
-        & $python -I -X utf8 -m pip --isolated --disable-pip-version-check install --progress-bar off --no-warn-script-location --no-index --only-binary=:all: --no-deps --require-hashes --force-reinstall --cache-dir "$drive\cache\pip" -r "$work\asr-wheels.lock"
-        if ($LASTEXITCODE) { throw '語音辨識依賴安裝失敗，請檢查網路及磁碟空間後重新執行 Install.cmd。' }
-        Test-Runtime
+        function Install-Wheels($requirements, $cache) {
+            & $python -I -X utf8 -m pip --isolated --disable-pip-version-check install --progress-bar off --no-warn-script-location --no-index --only-binary=:all: --no-deps --require-hashes --force-reinstall @cache -r $requirements
+            if ($LASTEXITCODE) { throw '語音辨識依賴安裝失敗，請檢查網路及磁碟空間後重新執行 Install.cmd。' }
+        }
+        $cpuCache = @('--cache-dir', "$drive\cache\pip")
+        if (!$ready) {
+            Copy-Item -LiteralPath $asrLock -Destination "$work\asr-wheels.lock"
+            Write-Host '正在安裝 Cohere Transcribe 2.0 的本機 CPU 依賴…'
+            Install-Wheels "$work\asr-wheels.lock" $cpuCache
+            $installedVariant = Test-Runtime
+        }
+        if ($cuda -and $cuda -ne $installedVariant) {
+            $size = if ($cuda -eq 'cu128') { '2.87 GB' } else { '2.59 GB' }
+            Write-Host "偵測到相容的 NVIDIA GPU，正在下載加速工具（約 $size）…"
+            try {
+                Copy-Item -LiteralPath "$PSScriptRoot\asr-$cuda.lock" -Destination "$work\asr-cuda.lock"
+                Install-Wheels "$work\asr-cuda.lock" @('--no-cache-dir')
+                if ((Test-Runtime) -ne $cuda) { throw 'CUDA 套件版本不符' }
+                $probe = @'
+import torch
+for index in range(torch.cuda.device_count()):
+    try:
+        x = torch.ones((4, 4), device=f'cuda:{index}')
+        if (x @ x).sum().item() == 64:
+            raise SystemExit(0)
+    except RuntimeError:
+        continue
+raise SystemExit(1)
+'@
+                & $python -I -c $probe
+                if ($LASTEXITCODE) { throw 'NVIDIA GPU 運算驗證失敗' }
+                Write-Host 'NVIDIA GPU 加速已就緒。'
+            } catch {
+                Write-Warning "NVIDIA GPU 加速工具安裝或驗證失敗。GPU 無法使用時將切換到 CPU。$($_.Exception.Message)"
+                $previousReady = $false
+                try { $previousReady = (Test-Runtime) -eq $installedVariant } catch {}
+                if (!$previousReady) {
+                    Get-Content -LiteralPath $asrLock | Where-Object { $_ -match '/whl/cpu/' } |
+                        Set-Content -LiteralPath "$work\asr-cpu.lock" -Encoding ASCII
+                    Install-Wheels "$work\asr-cpu.lock" $cpuCache
+                    if ((Test-Runtime) -ne 'cpu') { throw 'CPU 語音辨識工具無法還原' }
+                }
+            }
+        }
     } finally {
         if ($drive) { & "$env:SystemRoot\System32\subst.exe" $drive /D }
         Remove-Item -LiteralPath $temp.FullName -Recurse -Force

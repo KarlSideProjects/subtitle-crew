@@ -1,0 +1,3 @@
+# Cohere Transcribe 2.0 CUDA builds, CPython 3.13 x64.
+https://download-r2.pytorch.org/whl/cu126/torch-2.10.0%2Bcu126-cp313-cp313-win_amd64.whl#sha256=91e21e7ad572bf0136e5b7f192714f120c8abde8e128f1a0759f158951643822
+https://download-r2.pytorch.org/whl/cu126/torchaudio-2.10.0%2Bcu126-cp313-cp313-win_amd64.whl#sha256=c8f3847fbfbd63f32295c1095030aecf8db15c492fbc13fb2a33502710b85b96

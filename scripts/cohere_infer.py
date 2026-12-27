@@ -1,5 +1,6 @@
 """Run a locally cached Cohere Transcribe 2 model on 16 kHz mono PCM."""
 
+import gc
 import math
 import re
 import wave
@@ -93,36 +94,79 @@ def timestamp(seconds):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
 
 
-def transcribe(model_dir, wav, srt, language=None):
+def select_cuda(torch):
+    if not torch.cuda.is_available():
+        return False
+    count = torch.cuda.device_count()
+    if count > 1:
+        for index in range(count):
+            try:
+                sample = torch.ones((4, 4), device=f"cuda:{index}")
+                if (sample @ sample).sum().item() == 64:
+                    torch.cuda.set_device(index)
+                    return True
+            except (RuntimeError, AssertionError):
+                continue
+        raise RuntimeError("沒有 NVIDIA GPU 通過 CUDA 運算檢查")
+    return count == 1
+
+
+def transcribe_on_device(model_dir, audio, srt, language, device, progress):
     import numpy as np
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
-    language = model_language(language)
+    dtype = (
+        torch.bfloat16
+        if device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
+        else torch.float32
+    )
+    processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        model_dir, local_files_only=True, use_safetensors=True, dtype=dtype,
+    ).to(device)
+    model.eval()
+    if device == "cuda":
+        progress("cuda")
+    cue_count = 0
+    with torch.inference_mode(), srt.open("w", encoding="utf-8", newline="\n") as output:
+        for offset, samples in pcm_chunks(audio, np):
+            inputs = processor.apply_transcription_request(samples, language=language).to(device, dtype=dtype)
+            generated = model.generate(**inputs, return_alignment_logits=True)
+            text = processor.decode(generated.sequences, skip_special_tokens=True)
+            if not any(item.strip() for item in text):
+                continue
+            alignment = processor.align_word_timestamps(
+                text, generated.alignment_logits, inputs["attention_mask"], language=language,
+                audio_chunk_index=inputs["audio_chunk_index"],
+            )[0]
+            for start, end, cue in subtitle_cues(alignment, offset, len(samples) / RATE):
+                cue_count += 1
+                output.write(f"{cue_count}\n{timestamp(start)} --> {timestamp(end)}\n{cue}\n\n")
+    return cue_count
 
+
+def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None):
+    import torch
+
+    language = model_language(language)
     with wave.open(str(wav), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (RATE, 1, 2):
             raise ValueError("語音辨識需要 16 kHz 單聲道 PCM WAV")
-        processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(
-            model_dir, local_files_only=True, use_safetensors=True, dtype=dtype,
-        ).to(device)
-        model.eval()
-        cue_count = 0
-        with torch.inference_mode(), srt.open("w", encoding="utf-8", newline="\n") as output:
-            for offset, samples in pcm_chunks(audio, np):
-                inputs = processor.apply_transcription_request(samples, language=language).to(device, dtype=dtype)
-                generated = model.generate(**inputs, return_alignment_logits=True)
-                text = processor.decode(generated.sequences, skip_special_tokens=True)
-                if not any(item.strip() for item in text):
-                    continue
-                alignment = processor.align_word_timestamps(
-                    text, generated.alignment_logits, inputs["attention_mask"], language=language,
-                    audio_chunk_index=inputs["audio_chunk_index"],
-                )[0]
-                for start, end, cue in subtitle_cues(alignment, offset, len(samples) / RATE):
-                    cue_count += 1
-                    output.write(f"{cue_count}\n{timestamp(start)} --> {timestamp(end)}\n{cue}\n\n")
-        return cue_count
+        retry_cpu = False
+        try:
+            if select_cuda(torch):
+                return transcribe_on_device(model_dir, audio, srt, language, "cuda", progress)
+        except (RuntimeError, AssertionError):
+            retry_cpu = True
+        progress("cpu-fallback" if retry_cpu else "cpu")
+        if retry_cpu:
+            # The CUDA traceback must be released before reclaiming the model's memory.
+            gc.collect()
+            try:
+                torch.cuda.empty_cache()
+            except (RuntimeError, AssertionError):
+                pass
+            srt.unlink(missing_ok=True)
+            audio.rewind()
+        return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress)

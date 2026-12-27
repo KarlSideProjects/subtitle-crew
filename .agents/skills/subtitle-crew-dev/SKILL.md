@@ -13,7 +13,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 命令從儲存庫根目錄執行。跨領域須合併閱讀。下文「驗收」指 [docs/驗收.md](../../../docs/驗收.md)。
 
-- **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。只有完全沒有內嵌字幕才列音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。合成資料在 `target/gui-runs/` 驗證，失敗保留原專案，不得靜默改用第一軌或上傳影音。
+- **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。只有完全沒有內嵌字幕才列音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。有 NVIDIA GPU 時，分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 驗證，失敗保留原專案，不得靜默改用第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。使用者未主動查詢，不得送出檔名。
 - **缺譯、續跑、跨片或片介比較**　讀[跨片對照](references/跨片對照.md)和 README「評分與版本選擇」。
 - **第十一版、抽樣、調參、早停、平行驗收**　讀[校訂驗收](references/校訂驗收.md)和對應驗收段落。

@@ -24,6 +24,10 @@ GitHub Actions 在 Windows Server 2022 驗收。發佈時直接下載該版 ZIP 
 
 ## 本機語音辨識
 
-安裝器使用內附 Python 和 pip，從 PyPI、PyTorch 的 CDN 取得 `asr-wheels.lock` 列出的 Windows x64 CPU 套件。各套件固定網址和 SHA-256，與 `runtime.lock` 共同決定安裝目錄。更新相依套件時核對 PyTorch、torchaudio 版本相同，再確認可載入 Cohere 模型類別及字詞對齊工具。
+安裝器使用內附 Python 和 pip，從 PyPI、PyTorch 的 CDN 取得 `asr-wheels.lock` 列出的 Windows x64 CPU 套件。CPU 清單與 `runtime.lock` 共同決定安裝目錄，舊版可原地升級。更新相依套件時核對 PyTorch、torchaudio 版本相同，再確認可載入 Cohere 模型類別及字詞對齊工具。
+
+安裝時以 NVIDIA 驅動提供的 `nvidia-smi.exe` 讀取驅動版本和 GPU 運算能力，再由 `Select-CudaVariant` 選擇 `asr-cu126.lock`（約 2.59 GB）或 `asr-cu128.lock`（約 2.87 GB）。只下載其中一組 PyTorch 與 torchaudio，所有套件都固定網址及 SHA-256。安裝後實測 CUDA 矩陣運算，失敗時檢查並還原 CPU 版。沒有相容顯卡的全新安裝只下載 CPU 版。驅動更新或下載中斷可再執行 Install.cmd。
+
+在 NVIDIA 實機驗收時，確認安裝器通過運算檢查，選取合成影片第二軌後畫面顯示 NVIDIA GPU。關閉程式，設 `$env:CUDA_VISIBLE_DEVICES='-1'` 後從同一個 PowerShell 啟動主程式，應改顯示 CPU，字幕仍對應第二軌。一般 Windows CI 只測 CPU 安裝和模擬硬體判斷。
 
 使用者選擇音軌時才會下載 [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。權重、分詞器與設定的版本、大小及 SHA-256 見 `scripts/cohere-model.json`。快取在 `%LOCALAPPDATA%\SubtitleCrew\asr\cohere-transcribe-2.0`，跨版本重用。下載中斷會保留 `.part`，下次要求續傳。驗證成功後才改為正式檔名。每次辨識的 WAV 和 SRT 使用獨立暫存目錄，工作結束時清理。Windows 自動驗收不下載模型。

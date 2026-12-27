@@ -376,7 +376,7 @@ ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f la
     -c:v mpeg4 -c:a pcm_s16le "$SMOKE_TMP/雙音軌.mkv"
 cat > "$SMOKE_TMP/bin/cohere-test-cli" <<'COHERE'
 #!/usr/bin/env python3
-import pathlib, struct, sys, wave
+import os, pathlib, struct, sys, time, wave
 if sys.argv[1:] == ["prepare", "jpn"]:
     sys.exit(0)
 assert sys.argv[1:] == ["transcribe", "jpn"]
@@ -384,6 +384,11 @@ with wave.open("audio.wav") as wav:
     assert (wav.getframerate(), wav.getnchannels()) == (16000, 1)
     samples = struct.unpack("<16000h", wav.readframes(16000))
 assert 879 <= sum(a < 0 <= b for a, b in zip(samples, samples[1:])) <= 881
+pathlib.Path("asr-device.txt").write_text("cuda")
+log = pathlib.Path(os.environ["SMOKE_LOG"])
+(log / "cuda-ready").touch()
+while not (log / "cuda-captured").exists():
+    time.sleep(.1)
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
 COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"

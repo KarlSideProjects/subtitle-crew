@@ -14,6 +14,9 @@ use subtitle_crew::{model::Cue, srt};
 const CANCELLED: &str = "已取消語音辨識";
 const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
 const DOWNLOAD: &str = "Cohere 模型下載或校驗失敗，請檢查網路和磁碟空間後重選音軌";
+const GPU: &str = "正在用 NVIDIA GPU 辨識所選音軌";
+const CPU: &str = "正在用 CPU 辨識所選音軌";
+const CPU_FALLBACK: &str = "NVIDIA GPU 無法完成辨識，改用 CPU 重試";
 
 fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -81,7 +84,12 @@ fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, Stri
     Ok(cmd)
 }
 
-fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String> {
+fn run(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    error: &str,
+    mut poll: impl FnMut(),
+) -> Result<(), String> {
     check(cancel)?;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -95,7 +103,9 @@ fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String
             let _ = child.wait();
             return Err(CANCELLED.into());
         }
-        if let Some(status) = child.try_wait().map_err(|_| error)? {
+        let status = child.try_wait().map_err(|_| error)?;
+        poll();
+        if let Some(status) = status {
             if status.code() == Some(2) {
                 return Err("找不到 Cohere 辨識套件，請重新安裝語音工具".into());
             }
@@ -109,12 +119,34 @@ fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String
     }
 }
 
-fn recognize(work: &Path, mut cli: Command, cancel: &AtomicBool) -> Result<Vec<Cue>, String> {
+fn recognize(
+    work: &Path,
+    mut cli: Command,
+    cancel: &AtomicBool,
+    progress: &Sender<&'static str>,
+) -> Result<Vec<Cue>, String> {
     cli.current_dir(work);
+    let device_file = work.join("asr-device.txt");
+    let mut previous = None;
     run(
         &mut cli,
         cancel,
         "Cohere 語音辨識失敗，請確認記憶體充足及音軌可播放，或改用外掛 SRT",
+        || {
+            let Ok(device) = fs::read_to_string(&device_file) else {
+                return;
+            };
+            let status = match device.trim() {
+                "cuda" => GPU,
+                "cpu" => CPU,
+                "cpu-fallback" => CPU_FALLBACK,
+                _ => return,
+            };
+            if previous != Some(status) {
+                previous = Some(status);
+                let _ = progress.send(status);
+            }
+        },
     )?;
     check(cancel)?;
     let text = fs::read_to_string(work.join("speech.srt")).map_err(|_| "語音辨識未產生字幕檔")?;
@@ -151,16 +183,23 @@ pub fn transcribe(
         &mut recognizer(work.path(), "prepare", language)?,
         cancel,
         DOWNLOAD,
+        || {},
     )?;
     drop(lock);
     let _ = progress.send("擷取所選音軌");
     let mut audio = video::audio_command(path, track, &work.path().join("audio.wav"))?;
-    run(&mut audio, cancel, "無法擷取所選音軌，請檢查影片及暫存空間")?;
-    let _ = progress.send("正在本機辨識所選音軌，產生原文字幕");
+    run(
+        &mut audio,
+        cancel,
+        "無法擷取所選音軌，請檢查影片及暫存空間",
+        || {},
+    )?;
+    let _ = progress.send("正在準備本機語音辨識");
     recognize(
         work.path(),
         recognizer(work.path(), "transcribe", language)?,
         cancel,
+        progress,
     )
 }
 
@@ -175,8 +214,17 @@ mod tests {
         let path = Path::new(&input);
         assert!(video::tracks(path).unwrap().is_empty());
         let tracks = video::audio_tracks(path).unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx).unwrap();
+        let device = match rx.try_iter().last() {
+            Some(GPU) => "cuda",
+            Some(CPU | CPU_FALLBACK) => "cpu",
+            progress => panic!("缺少辨識裝置進度，最後收到 {progress:?}"),
+        };
+        println!("Cohere 辨識裝置為 {device}");
+        if let Ok(expected) = std::env::var("COHERE_EXPECT_DEVICE") {
+            assert_eq!(device, expected);
+        }
         let text = srt::export(&cues, false).to_lowercase();
         assert!(
             text.contains("train") && text.contains("water") && !text.contains("orange"),
@@ -194,10 +242,11 @@ mod tests {
     fn local_recognizer_preserves_srt_times_and_rejects_empty_or_failed_results() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
         let simulate = |script: &str| {
             let mut cmd = Command::new("sh");
             cmd.args(["-ec", script, "mock"]);
-            recognize(dir.path(), cmd, &cancel)
+            recognize(dir.path(), cmd, &cancel, &tx)
         };
         let cues =
             simulate(r#"printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#)
@@ -209,6 +258,10 @@ mod tests {
         assert!(simulate("exit 1").is_err());
         assert!(simulate(": >speech.srt").is_err());
         assert!(simulate("echo invalid >speech.srt").is_err());
+        assert!(simulate("echo invalid >asr-device.txt").is_err());
+        assert!(rx.try_iter().next().is_none());
+        assert!(simulate("echo cpu-fallback >asr-device.txt; sleep 0.35").is_err());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [CPU_FALLBACK]);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(200));

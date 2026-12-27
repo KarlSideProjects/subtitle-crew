@@ -30,11 +30,22 @@ try {
     foreach ($name in 'torch','torchaudio','numpy','transformers') {
         if (!($wheels -match "/$name-[0-9]")) { throw "語音辨識缺少 $name" }
     }
+    $cudaLocks = foreach ($cuda in 'cu126','cu128') {
+        $path = "$PSScriptRoot/asr-$cuda.lock"
+        $pinned = @(Get-Content $path | Where-Object { $_ -notmatch '^#' })
+        foreach ($name in 'torch','torchaudio') {
+            if ($pinned.Count -ne 2 -or !($pinned -cmatch "^https://download-r2\.pytorch\.org/whl/$cuda/${name}-2\.10\.0%2B$cuda-cp313-cp313-win_amd64\.whl#sha256=[a-f0-9]{64}$")) {
+                throw "CUDA 語音辨識依賴 $cuda/$name 的來源或雜湊無效。"
+            }
+        }
+        $path
+    }
     $null = [scriptblock]::Create((Get-Content "$PSScriptRoot/Install.ps1" -Raw))
     $stage = New-Item -ItemType Directory -Path "target/$([guid]::NewGuid())"
     try {
         New-Item -ItemType Directory -Path "$stage/scripts" | Out-Null
         Copy-Item $binary, 'assets/logo.ico', 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock", "$PSScriptRoot/asr-wheels.lock" -Destination $stage
+        Copy-Item $cudaLocks -Destination $stage
         Copy-Item scripts/screen_cards.py, scripts/cohere_asr.py, scripts/cohere_infer.py, scripts/cohere-model.json -Destination "$stage/scripts"
         $zip = Join-Path (Resolve-Path target) 'SubtitleCrew-Windows-x64.zip'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
