@@ -1,0 +1,363 @@
+use reqwest::{blocking::Client, redirect::Policy};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const LATEST: &str = "https://api.github.com/repos/KarlSideProjects/subtitle-crew/releases/latest";
+const DOWNLOAD: &str = "https://github.com/KarlSideProjects/subtitle-crew/releases/download";
+const METADATA_LIMIT: u64 = 1024 * 1024;
+const PACKAGE_LIMIT: u64 = 256 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug)]
+pub(crate) struct Release {
+    pub tag: String,
+    pub digest: String,
+    filename: &'static str,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+fn version(value: &str) -> Option<[u64; 3]> {
+    let mut parts = value.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if !part.bytes().all(|byte| byte.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+fn installed_package() -> Option<&'static str> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("SubtitleCrew")
+            .canonicalize()
+            .ok()?;
+        let prefix = exe.strip_prefix(base).ok()?.parent()?.to_str()?;
+        (prefix.len() == 12
+            && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && exe
+                .file_name()?
+                .to_str()?
+                .eq_ignore_ascii_case("subtitle-crew.exe"))
+        .then_some("SubtitleCrew-Windows-x64.zip")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if exe == Path::new("/usr/lib/subtitle-crew/subtitle-crew") {
+            return Some("SubtitleCrew-Linux-x64.deb");
+        }
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+        let expected = data
+            .canonicalize()
+            .ok()?
+            .join("SubtitleCrew/target/release/subtitle-crew");
+        (exe == expected).then_some("SubtitleCrew-Linux-x64.tar.gz")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+pub(crate) fn installed() -> bool {
+    installed_package().is_some()
+}
+
+fn client(redirect: Policy) -> Result<Client, String> {
+    Client::builder()
+        .https_only(true)
+        .redirect(redirect)
+        .user_agent(concat!("SubtitleCrew/", env!("CARGO_PKG_VERSION")))
+        .timeout(READ_TIMEOUT)
+        .build()
+        .map_err(|_| "無法建立更新連線".into())
+}
+
+fn latest_release(filename: &'static str, current: [u64; 3]) -> Result<Option<Release>, String> {
+    let start = Instant::now();
+    let response = client(Policy::none())?
+        .get(LATEST)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|_| "連不上 GitHub，請稍後再試")?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub 無法提供版本資料（{}）", response.status()));
+    }
+    let mut bytes = Vec::new();
+    copy_body(response, &mut bytes, METADATA_LIMIT, start, READ_TIMEOUT)?;
+    let metadata = serde_json::from_slice(&bytes).map_err(|_| "GitHub 版本資料的格式有誤")?;
+    release_from_metadata(metadata, filename, current)
+}
+
+fn release_from_metadata(
+    metadata: Metadata,
+    filename: &'static str,
+    current: [u64; 3],
+) -> Result<Option<Release>, String> {
+    if metadata.draft || metadata.prerelease {
+        return Ok(None);
+    }
+    let latest = metadata
+        .tag_name
+        .strip_prefix('v')
+        .and_then(version)
+        .ok_or("GitHub 的版本標籤格式有誤")?;
+    if latest <= current {
+        return Ok(None);
+    }
+    let asset = metadata
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == filename)
+        .ok_or("新版缺少適用於此安裝方式的更新檔")?;
+    if !(1..=PACKAGE_LIMIT).contains(&asset.size) {
+        return Err("GitHub 提供的更新檔大小不合規格".into());
+    }
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("GitHub 未提供有效的更新檔 SHA-256 校驗值")?;
+    Ok(Some(Release {
+        tag: metadata.tag_name,
+        digest: digest.to_ascii_lowercase(),
+        filename,
+        size: asset.size,
+    }))
+}
+
+pub(crate) fn check() -> Result<Option<Release>, String> {
+    let Some(filename) = installed_package() else {
+        return Ok(None);
+    };
+    let current = version(env!("CARGO_PKG_VERSION")).ok_or("目前的版本格式有誤")?;
+    latest_release(filename, current)
+}
+
+fn copy_body(
+    input: impl Read,
+    mut output: impl Write,
+    limit: u64,
+    start: Instant,
+    timeout: Duration,
+) -> Result<(u64, Sha256), String> {
+    let mut input = input.take(limit + 1);
+    let mut buffer = [0; 64 * 1024];
+    let mut total = 0;
+    let mut hash = Sha256::new();
+    loop {
+        if start.elapsed() >= timeout {
+            return Err("更新下載逾時".into());
+        }
+        let count = input.read(&mut buffer).map_err(|_| "讀取更新資料時中斷")?;
+        if count == 0 {
+            return Ok((total, hash));
+        }
+        total += count as u64;
+        if total > limit {
+            return Err("更新資料超過大小限制".into());
+        }
+        output
+            .write_all(&buffer[..count])
+            .map_err(|error| format!("無法儲存更新資料（{error}）"))?;
+        hash.update(&buffer[..count]);
+    }
+}
+
+fn save_verified(
+    input: impl Read,
+    destination: &Path,
+    size: u64,
+    digest: &str,
+    start: Instant,
+) -> Result<(), String> {
+    let dir = destination.parent().ok_or("更新檔缺少儲存目錄")?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|error| format!("無法建立暫存更新檔（{error}）"))?;
+    let (actual, hash) = copy_body(input, &mut file, size, start, DOWNLOAD_TIMEOUT)?;
+    if actual != size {
+        return Err("更新檔大小與 GitHub 公布的不符".into());
+    }
+    let actual_digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual_digest != digest {
+        return Err("更新檔的 SHA-256 校驗失敗".into());
+    }
+    file.persist_noclobber(destination)
+        .map_err(|error| format!("無法儲存已驗證的更新檔（{}）", error.error))?;
+    Ok(())
+}
+
+impl Release {
+    pub fn download(&self, dir: &Path) -> Result<PathBuf, String> {
+        if self.tag.strip_prefix('v').and_then(version).is_none() {
+            return Err("更新版本格式有誤".into());
+        }
+        let start = Instant::now();
+        let response = client(Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() <= 3
+                && url.scheme() == "https"
+                && url.host_str() == Some("release-assets.githubusercontent.com")
+                && url.port().is_none()
+            {
+                attempt.follow()
+            } else {
+                attempt.error("更新檔下載位置不符")
+            }
+        }))?
+        .get(format!("{DOWNLOAD}/{}/{}", self.tag, self.filename))
+        .send()
+        .map_err(|_| "連不上 GitHub 更新檔，請稍後再試")?;
+        if !response.status().is_success() {
+            return Err(format!("GitHub 無法提供更新檔（{}）", response.status()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length != self.size)
+        {
+            return Err("更新檔大小與 GitHub 公布的不符".into());
+        }
+        let destination = dir.join(self.filename);
+        save_verified(response, &destination, self.size, &self.digest, start)?;
+        Ok(destination)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_release() -> Release {
+    Release {
+        tag: "v1.2.3".into(),
+        digest: "0".repeat(64),
+        filename: "SubtitleCrew-Linux-x64.deb",
+        size: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEB: &str = "SubtitleCrew-Linux-x64.deb";
+
+    #[test]
+    fn update_compares_three_numeric_parts() {
+        assert!(version("0.1.10") > version("0.1.9"));
+        for invalid in ["0.01.2", "0.1", "0.1.2.3", "0.1.2-rc1", "0.1.+2", "0.1."] {
+            assert_eq!(version(invalid), None);
+        }
+    }
+
+    #[test]
+    fn update_requires_digest_for_matching_newer_stable_asset() {
+        let metadata = |tag: &str, prerelease, size, digest: Option<&str>| Metadata {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            assets: vec![Asset {
+                name: DEB.into(),
+                size,
+                digest: digest.map(str::to_owned),
+            }],
+        };
+        let valid_digest = format!("sha256:{}", "AB".repeat(32));
+        let parse = |metadata| release_from_metadata(metadata, DEB, [0, 1, 9]);
+        let release = parse(metadata("v0.1.10", false, 3, Some(&valid_digest)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.digest, "ab".repeat(32));
+        assert!(parse(metadata("v0.1.9", false, 3, None)).unwrap().is_none());
+        assert!(parse(metadata("v0.1.10", true, 3, None)).unwrap().is_none());
+        assert!(parse(metadata("v0.1.10", false, 3, None)).is_err());
+        assert!(parse(metadata("v0.1.10", false, 3, Some("sha256:12"))).is_err());
+        assert!(parse(metadata(
+            "v0.1.10",
+            false,
+            PACKAGE_LIMIT + 1,
+            Some(&valid_digest)
+        ))
+        .is_err());
+        let mut missing = metadata("v0.1.10", false, 3, Some(&valid_digest));
+        missing.assets[0].name.push_str(".sha256");
+        assert!(parse(missing).is_err());
+    }
+
+    #[test]
+    fn update_only_publishes_complete_verified_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(DEB);
+        let contents = b"abc";
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let save =
+            |input: &[u8], digest| save_verified(input, &destination, 3, digest, Instant::now());
+        for (input, digest) in [
+            (b"ab".as_slice(), digest),
+            (b"abcd".as_slice(), digest),
+            (b"abc".as_slice(), "wrong"),
+        ] {
+            assert!(save(input, digest).is_err());
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        save(contents, digest).unwrap();
+        assert!(save(contents, digest).is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), contents);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "需要連線到 GitHub"]
+    fn update_github_release_asset() {
+        if std::env::var("SUBTITLE_CREW_TEST_GITHUB_UPDATE").as_deref() != Ok("1") {
+            return;
+        }
+        for name in [
+            DEB,
+            "SubtitleCrew-Linux-x64.tar.gz",
+            "SubtitleCrew-Windows-x64.zip",
+        ] {
+            let release = latest_release(name, [0, 0, 0]).unwrap().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = release.download(dir.path()).unwrap();
+            assert_eq!(path.metadata().unwrap().len(), release.size);
+        }
+    }
+}

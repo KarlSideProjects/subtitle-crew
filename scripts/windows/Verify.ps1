@@ -44,7 +44,60 @@ try {
         (Select-CudaVariant @('595.00, 6.1')) -ne 'cu126' -or
         (Select-CudaVariant @('561.17, 8.9')) -ne 'cu126' -or
         (Select-CudaVariant @('572.61, 6.1','572.61, 12.0')) -ne 'cu128') { throw 'NVIDIA 套件選擇有誤' }
-    $powershell = "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe"
+    $powershell = (Get-Item -LiteralPath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe").FullName
+    $updateMarker = Join-Path $test.FullName '更新完成'
+    $updateSource = New-Item -ItemType Directory -Path "$test/update-source"
+    $updateFixture = Join-Path $test.FullName 'update-fixture.zip'
+    $previousTemp = $env:TMP
+    $env:TMP = $test.FullName
+    $holding = Start-Process -FilePath $powershell -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 90' -PassThru
+    try {
+        @'
+param([switch]$TestInstall)
+if (!$TestInstall) { exit 8 }
+Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
+'@ | Set-Content -LiteralPath "$updateSource/Install.ps1" -Encoding Unicode
+        Compress-Archive -LiteralPath "$updateSource/Install.ps1" -DestinationPath $updateFixture
+        foreach ($case in '雜湊錯誤','等候退出','安裝失敗') {
+            if ($case -eq '安裝失敗') {
+                'exit 7' | Set-Content -LiteralPath "$updateSource/Install.ps1"
+                Compress-Archive -LiteralPath "$updateSource/Install.ps1" -DestinationPath $updateFixture -Force
+            }
+            $work = New-Item -ItemType Directory -Path "$test/subtitle-crew-update-$([guid]::NewGuid().ToString('N'))"
+            $updateZip = Join-Path $work.FullName 'SubtitleCrew-Windows-x64.zip'
+            Copy-Item -LiteralPath $updateFixture -Destination $updateZip
+            Copy-Item -LiteralPath "$PSScriptRoot/Update.ps1" -Destination $work.FullName
+            $hash = if ($case -eq '雜湊錯誤') { '0' * 64 } else { (Get-FileHash -LiteralPath $updateZip).Hash.ToLowerInvariant() }
+            $pidToWait = if ($case -eq '等候退出') { $holding.Id } else { 2147483647 }
+            $updateArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $work.FullName +
+                '\Update.ps1" ' + $pidToWait + ' "' + $updateZip + '" ' + $hash + ' "' + $powershell + '" -TestInstall'
+            $updating = Start-Process -FilePath $powershell -ArgumentList $updateArgs -PassThru
+            $null = $updating.Handle
+            try {
+                if ($case -eq '等候退出') {
+                    if ($updating.WaitForExit(1500) -or (Test-Path -LiteralPath $updateMarker)) {
+                        throw '更新未等候舊程式結束。'
+                    }
+                    $holding.Kill()
+                    $holding.WaitForExit()
+                }
+                if (!$updating.WaitForExit(30000)) { throw '更新未在時限內結束。' }
+                $updated = $case -eq '等候退出'
+                if (($updating.ExitCode -eq 0) -ne $updated -or
+                    (Test-Path -LiteralPath $updateMarker) -ne $updated -or
+                    (Test-Path -LiteralPath $work.FullName)) {
+                    throw "Windows 更新驗收失敗（$case）。"
+                }
+                if ($updated) { Remove-Item -LiteralPath $updateMarker }
+            } finally {
+                if (!$updating.HasExited) { $updating.Kill(); $updating.WaitForExit() }
+            }
+        }
+        Write-Host 'Windows 更新等候、雜湊拒收、安裝失敗與暫存清理通過。'
+    } finally {
+        $env:TMP = $previousTemp
+        if (!$holding.HasExited) { $holding.Kill(); $holding.WaitForExit() }
+    }
     $old = "$test\SubtitleCrew\0123456789AB"
     New-Item -ItemType Directory -Path "$old\scripts" -Force | Out-Null
     Set-Content "$old\subtitle-crew.exe" 'old'

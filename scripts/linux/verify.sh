@@ -36,6 +36,7 @@ deb=SubtitleCrew-Linux-x64.deb
 test "$(dpkg-deb -f "target/$deb" Package)" = subtitle-crew
 test "$(dpkg-deb -f "target/$deb" Architecture)" = amd64
 test "$(dpkg-deb -f "target/$deb" Version)" = "$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)"
+dpkg-deb -f "target/$deb" Depends | grep -Eq '(^|, )pkexec(,|$)'
 dpkg-deb -x "target/$deb" "$scratch/deb"
 usr="$scratch/deb/usr"
 entry=share/applications/org.karlsideprojects.SubtitleCrew.desktop
@@ -103,6 +104,103 @@ bash "$package/Install.sh" --skip-system-tools "${asr[@]}"
 test -f "$XDG_CACHE_HOME/SubtitleCrew/preserve"
 test -f "$app/preserve"
 if (( ${#asr[@]} == 0 )); then test -x "$app/asr/bin/python3"; fi
+
+# 使用實際壓縮包的 Install.sh，套件管理員與重啟改用本機替身。
+(
+    export UPDATE_TEST="$scratch/update-test"
+    mkdir -p -- "$UPDATE_TEST/bin" "$UPDATE_TEST/SubtitleCrew-Linux-x64"
+    export PATH="$UPDATE_TEST/bin:$PATH"
+    cat >"$UPDATE_TEST/bin/pkexec" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $# == 5 && $1 == /usr/bin/apt-get && $2 == install && $3 == -y &&
+   $4 == --no-remove && -f $5 && $5 == *.deb ]] || exit 2
+test -f "$UPDATE_TEST/old-exited"
+touch "$UPDATE_TEST/apt"
+[[ ${UPDATE_APT_ERROR:-0} == 0 ]]
+MOCK
+    cat >"$UPDATE_TEST/bin/zenity" <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >"$UPDATE_TEST/dialog"
+MOCK
+    cat >"$UPDATE_TEST/restart" <<'MOCK'
+#!/bin/bash
+touch "$UPDATE_TEST/restarted"
+MOCK
+    printf '#!/bin/bash\nprintf "installed\\n"\n' >"$UPDATE_TEST/bin/dpkg-query"
+    chmod +x "$UPDATE_TEST/bin/"* "$UPDATE_TEST/restart"
+    old_exe="$UPDATE_TEST/usr/lib/subtitle-crew/subtitle-crew"
+    install -Dm755 -- /bin/false "$old_exe"
+    install -Dm755 -- "$UPDATE_TEST/restart" "$UPDATE_TEST/usr/bin/subtitle-crew"
+
+    prepare_update() {
+        update_dir=$(mktemp -d "$UPDATE_TEST/subtitle-crew-update-XXXXXXXX")
+        update_file="$update_dir/SubtitleCrew-Linux-x64.$1"
+        cp -- scripts/linux/update.sh "$update_dir/update.sh"
+    }
+
+    prepare_update deb
+    printf '合成安裝檔\n' >"$update_file"
+    hash=$(sha256sum <"$update_file")
+    printf '保留\n' >"$UPDATE_TEST/preserve"
+    (sleep .5; touch "$UPDATE_TEST/old-exited") &
+    old=$!
+    timeout 10s bash "$update_dir/update.sh" "$old" "$update_file" "${hash%% *}" "$old_exe"
+    wait "$old"
+    test -f "$UPDATE_TEST/apt"
+    test -f "$UPDATE_TEST/restarted"
+    test ! -e "$update_dir"
+
+    for failure in hash apt; do
+        rm -f -- "$UPDATE_TEST/restarted" "$UPDATE_TEST/apt"
+        prepare_update deb
+        printf '安裝檔\n' >"$update_file"
+        hash=$(sha256sum <"$update_file")
+        if [[ $failure == hash ]]; then
+            printf '校驗後遭改寫\n' >>"$update_file"
+        fi
+        status=0
+        UPDATE_APT_ERROR=1 timeout 10s bash "$update_dir/update.sh" "$old" "$update_file" "${hash%% *}" "$old_exe" || status=$?
+        test "$status" = 1
+        test ! -e "$UPDATE_TEST/restarted"
+        test ! -e "$update_dir"
+        grep -q '重新開啟字幕小隊' "$UPDATE_TEST/dialog"
+        if [[ $failure == hash ]]; then
+            test ! -e "$UPDATE_TEST/apt"
+        else
+            test -f "$UPDATE_TEST/apt"
+        fi
+    done
+
+    prepare_update deb
+    ln -s -- "$UPDATE_TEST/preserve" "$update_file"
+    hash=$(sha256sum <"$update_file")
+    status=0
+    timeout 10s bash "$update_dir/update.sh" "$old" "$update_file" "${hash%% *}" "$old_exe" || status=$?
+    test "$status" = 1
+    test -L "$update_file"
+    test -f "$UPDATE_TEST/preserve"
+    grep -q '更新暫存資料夾無法確認' "$UPDATE_TEST/dialog"
+
+    prepare_update tar.gz
+    cp -a -- "$package/." "$UPDATE_TEST/SubtitleCrew-Linux-x64"
+    install -m755 -- /bin/true "$UPDATE_TEST/SubtitleCrew-Linux-x64/target/release/subtitle-crew"
+    install -m755 -- "$UPDATE_TEST/restart" "$UPDATE_TEST/SubtitleCrew-Linux-x64/start.sh"
+    tar -czf "$update_file" -C "$UPDATE_TEST" SubtitleCrew-Linux-x64
+    hash=$(sha256sum <"$update_file")
+    mkdir -p "$app/asr"
+    touch "$app/asr/preserve"
+    timeout 10s bash "$update_dir/update.sh" "$old" "$update_file" "${hash%% *}" "$app/target/release/subtitle-crew"
+    test -f "$UPDATE_TEST/restarted"
+    cmp /bin/true "$app/target/release/subtitle-crew"
+    test -f "$app/asr/preserve"
+    test -f "$app/preserve"
+    test -f "$UPDATE_TEST/preserve"
+    test ! -e "$update_dir"
+    install -m755 -- "$executable" "$app/target/release/subtitle-crew"
+    install -m755 -- "$package/start.sh" "$app/start.sh"
+)
+printf '%s\n' 'Linux 更新通過套件安裝模擬、校驗失敗、授權失敗、暫存路徑防護與清理及壓縮版重新安裝。'
 
 for icd in /usr/share/vulkan/icd.d/lvp*.json; do
     if [[ -f $icd ]]; then export VK_DRIVER_FILES="$icd"; break; fi

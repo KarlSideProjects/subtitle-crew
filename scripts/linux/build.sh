@@ -55,7 +55,7 @@ Section: video
 Priority: optional
 Architecture: amd64
 Maintainer: KarlSideProjects
-Depends: bash, ca-certificates, libc6 (>= 2.39), libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, mesa-vulkan-drivers, ffmpeg, zenity, tesseract-ocr, tesseract-ocr-eng, fonts-noto-cjk, python3-venv, util-linux
+Depends: bash, ca-certificates, libc6 (>= 2.39), libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, mesa-vulkan-drivers, ffmpeg, zenity, pkexec, tesseract-ocr, tesseract-ocr-eng, fonts-noto-cjk, python3-venv, util-linux
 Homepage: https://github.com/KarlSideProjects/subtitle-crew
 Description: Subtitle Crew desktop subtitle workflow
  Open subtitles, transcribe video audio and review translations.

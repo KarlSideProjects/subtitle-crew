@@ -291,6 +291,7 @@ impl Studio {
                             .h_full()
                             .on_mouse_down(gpui::MouseButton::Left, drag_window),
                     )
+                    .when(self.no_file, |row| row.child(self.update_control(cx)))
                     .child(div().mr_5().child(self.close_button(cx)))
                     .child(
                         div()

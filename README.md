@@ -96,13 +96,19 @@
 
 ## 啟動
 
+### 自動檢查更新
+
+從 v0.1.13 起，安裝版啟動後會在背景向 GitHub 查詢最新正式版。檢查不會送出字幕、檔名或模型設定。首頁右上方會顯示目前版本，也能按「重新檢查」。離線時可以照常使用。
+
+看到新版時按「立即更新並重啟」。程式會下載對應安裝包、比對 SHA-256，通過後才關閉並安裝。Linux 系統版請依提示授權。開啟專案時不會中斷工作，請先儲存並重新開啟程式回到首頁。舊版需先手動安裝一次新版，原始碼執行不會自動更新。
+
 ### Windows 一鍵安裝
 
 [下載 Windows x64 安裝包](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Windows-x64.zip) · [SHA-256 校驗檔](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Windows-x64.zip.sha256)
 
 使用 x64 Windows 10 2004 以上版本或 Windows 11，需支援 Direct3D 11 的顯示驅動。解壓縮整份 `SubtitleCrew-Windows-x64.zip`，雙擊 **Install.cmd**。第一次請保持連線，安裝完成會打開字幕小隊，之後用桌面捷徑啟動。若下載中斷或工具遺失，關閉程式後重跑同一檔案。
 
-更新時請先關閉字幕小隊，解壓縮新版後雙擊 **Install.cmd**。安裝器會檢查工具，先移除舊版程式，再安裝新版並更新桌面圖示。專案與可用的工具會保留，不用先手動刪除安裝目錄。
+手動更新時請先關閉字幕小隊，解壓縮新版後雙擊 **Install.cmd**。安裝器會檢查工具，先移除舊版程式，再安裝新版並更新桌面圖示。專案與可用的工具會保留，不用先手動刪除安裝目錄。
 
 安裝器會檢查顯卡並從外部來源下載相容的加速套件。更新顯卡驅動後請重跑 **Install.cmd**。
 

@@ -17,6 +17,8 @@ mod gui_journey;
 mod gui_pages;
 mod gui_review;
 mod gui_settings;
+mod gui_update;
+mod update;
 mod video;
 
 use gpui::{
@@ -164,6 +166,7 @@ struct Studio {
     focus: FocusHandle,
     dependency_status: Option<String>,
     dependency_running: bool,
+    updater: gui_update::State,
     model_checks: usize,
     project: Project,
     selected: usize,
@@ -3112,6 +3115,16 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.updater, gui_update::State::Downloading) {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0xfaf3e7))
+                .font_family(UI_FONT)
+                .child("正在下載並驗證新版，完成後會自動重啟…");
+        }
         if self.audio_import.is_some() {
             if !self.focus.contains_focused(window, cx) {
                 window.focus(&self.focus, cx);
@@ -4591,6 +4604,7 @@ fn main() {
                     let mut studio = Studio {
                         focus,
                         dependency_status: None,
+                        updater: gui_update::State::Hidden,
                         flow: Flow::default(),
                         journey: if cfg!(test)
                             && std::env::var_os("SUBTRANS_JOURNEY_SMOKE").is_none()
@@ -4710,6 +4724,7 @@ fn main() {
                         studio.detect_local_model(cx);
                     }
                     studio.check_dependencies(cx);
+                    studio.check_updates(cx);
                     studio
                 })
             },
