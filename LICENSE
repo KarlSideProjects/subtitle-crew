@@ -1,21 +1,29 @@
-MIT License
+字幕小隊非商用授權條款
 
 Copyright (c) 2026 KarlSideProjects
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+一、適用範圍
+本條款適用於隨附本條款發行、由 KarlSideProjects 享有著作權的字幕小隊
+原始碼、執行檔、腳本、文件及美術素材（以下合稱「本軟體」）。
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+二、允許的使用
+在遵守本條款的前提下，著作權人免費授權任何人僅為非商業目的使用、
+重製、修改及散布本軟體的全部或部分。散布原版或修改版時，須保留
+著作權聲明與本條款全文，並清楚標示所作的修改。不得另行授予他人
+將本軟體用於商業目的的權利。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+三、禁止商用
+未事先取得著作權人的書面許可，不得將本軟體或其修改版用於取得
+商業利益或報酬的活動，包括販售、出租、提供收費字幕或翻譯服務、
+製作營利影音內容、支援企業營利業務，或整合至商業產品或服務。
+即使未對本軟體本身收費，仍適用本限制。
+
+四、其他權利
+第三方元件、模型及素材各依其原授權。本條款不改變使用者對輸入
+或輸出內容原有的權利，也不限制法律明定無須授權的利用行為。
+先前依其他授權取得的版本仍依該版本的授權條款使用。
+
+五、免責聲明
+本軟體按現狀提供。在法律允許的範圍內，著作權人不提供任何明示
+或默示的擔保，包括適售性、特定用途適用性及不侵權的擔保，亦不對
+使用或無法使用本軟體所致的損害負責。

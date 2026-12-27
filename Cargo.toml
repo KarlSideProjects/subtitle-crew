@@ -1,8 +1,8 @@
 [package]
 name = "subtitle-crew"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/KarlSideProjects/subtitle-crew"
 
 [features]
