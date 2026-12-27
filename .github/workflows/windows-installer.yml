@@ -1,8 +1,8 @@
 name: Windows installer
 on:
   push:
-    branches: [main, fix/windows-installer]
-    paths: ['scripts/windows/**', 'scripts/screen_cards.py', '.github/workflows/windows-installer.yml']
+    branches: [main, fix/windows-icon]
+    paths: ['assets/logo.ico', 'scripts/windows/**', 'scripts/screen_cards.py', '.github/workflows/windows-installer.yml']
 permissions:
   contents: read
 jobs:

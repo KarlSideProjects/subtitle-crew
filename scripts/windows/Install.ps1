@@ -103,22 +103,79 @@ if (!$ready) {
     }
 }
 Write-Host '正在安裝字幕小隊與桌面捷徑…'
-Copy-Item -LiteralPath "$runtime\vcruntime140.dll" -Destination $homeDir -Force
-Copy-Item -LiteralPath "$PSScriptRoot\scripts\screen_cards.py" -Destination "$homeDir\scripts" -Force
-Copy-Item -LiteralPath "$PSScriptRoot\subtitle-crew.exe" -Destination $exe -Force
-Copy-Item -LiteralPath "$PSScriptRoot\LICENSE" -Destination $homeDir -Force
+# IShellLinkW preserves paths outside the Windows system code page.
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+class ShellLink {}
+[ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+interface IShellLinkW {
+    void GetPath(); void GetIDList(); void SetIDList(); void GetDescription(); void SetDescription();
+    void GetWorkingDirectory();
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+    void GetArguments(); void SetArguments(); void GetHotkey(); void SetHotkey();
+    void GetShowCmd(); void SetShowCmd(); void GetIconLocation();
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+    void SetRelativePath(); void Resolve();
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+}
+public static class CrewLink {
+    public static void Save(string link, string exe, string icon) {
+        var shortcut = (IShellLinkW)new ShellLink();
+        shortcut.SetPath(exe);
+        shortcut.SetWorkingDirectory(Path.GetDirectoryName(exe));
+        shortcut.SetIconLocation(icon, 0);
+        ((IPersistFile)shortcut).Save(link, true);
+    }
+}
+'@
+
 $desktop = if ($TestInstall) { $base } else { [Environment]::GetFolderPath('DesktopDirectory') }
-$target = "%LOCALAPPDATA%\SubtitleCrew\$id\subtitle-crew.exe"
+$shortcut = Join-Path $desktop '字幕小隊.lnk'
+$files = @('subtitle-crew.exe', 'scripts\screen_cards.py', 'LICENSE', 'logo.ico', 'vcruntime140.dll')
+foreach ($file in $files) {
+    $source = if ($file -eq 'vcruntime140.dll') { $runtime } else { $PSScriptRoot }
+    if (!(Test-Path -LiteralPath "$source\$file" -PathType Leaf)) { throw "安裝包缺少 $file，請重新解壓縮。" }
+}
+
+# Keep only installer-owned files in the rollback directory. Never move projects or caches.
+$backup = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
+$moved = @{}
+$installed = @()
 try {
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\字幕小隊.lnk")
-    $link.TargetPath = $target
-    $link.WorkingDirectory = "%LOCALAPPDATA%\SubtitleCrew\$id"
-    $link.Save()
-    if (!(Test-Path -LiteralPath "$desktop\字幕小隊.lnk")) { throw '未建立捷徑' }
+    foreach ($dir in Get-ChildItem -LiteralPath $base -Directory) {
+        if ($dir.Name -notmatch '^[0-9a-f]{12}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($dir.FullName -ne $homeDir -and !(Test-Path -LiteralPath "$dir\subtitle-crew.exe")) { continue }
+        foreach ($file in $files) {
+            $old = Join-Path $dir.FullName $file
+            if (Test-Path -LiteralPath $old -PathType Leaf) {
+                $saved = Join-Path $backup.FullName ([guid]::NewGuid().ToString())
+                [IO.File]::Move($old, $saved)
+                $moved[$old] = $saved
+            }
+        }
+    }
+    if ($moved.Count) { Write-Host '已移除舊版程式，保留專案與共用工具。' }
+    foreach ($file in $files) {
+        $source = if ($file -eq 'vcruntime140.dll') { $runtime } else { $PSScriptRoot }
+        [IO.File]::Copy("$source\$file", "$homeDir\$file")
+        $installed += "$homeDir\$file"
+    }
+    [CrewLink]::Save($shortcut, $exe, "$homeDir\logo.ico")
 } catch {
-    # WScript.Shell can reject paths outside the system code page.
-    Write-Host '系統無法建立捷徑，改用桌面的「字幕小隊.cmd」啟動。'
-    @('@echo off', ('start "" /D "%LOCALAPPDATA%\SubtitleCrew\' + $id + '" "' + $target + '"')) |
-        Set-Content -LiteralPath "$desktop\字幕小隊.cmd" -Encoding ASCII
+    foreach ($file in $installed) { [IO.File]::Delete($file) }
+    foreach ($old in $moved.Keys) { [IO.File]::Move($moved[$old], $old) }
+    throw
+}
+Remove-Item -LiteralPath $backup.FullName -Recurse -Force
+$legacy = Join-Path $desktop '字幕小隊.cmd'
+if (Test-Path -LiteralPath $legacy -PathType Leaf) {
+    $content = Get-Content -LiteralPath $legacy -Raw
+    if ($content -match '^@echo off\r?\nstart "" /D "%LOCALAPPDATA%\\SubtitleCrew\\([0-9a-f]{12})" "%LOCALAPPDATA%\\SubtitleCrew\\\1\\subtitle-crew\.exe"\r?\n?$') {
+        Remove-Item -LiteralPath $legacy
+    }
 }
 if (!$TestInstall) { Start-Process -FilePath $exe -WorkingDirectory $homeDir }

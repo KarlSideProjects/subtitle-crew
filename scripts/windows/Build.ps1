@@ -27,7 +27,7 @@ try {
     $stage = New-Item -ItemType Directory -Path "target/$([guid]::NewGuid())"
     try {
         New-Item -ItemType Directory -Path "$stage/scripts" | Out-Null
-        Copy-Item $binary, 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock" -Destination $stage
+        Copy-Item $binary, 'assets/logo.ico', 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock" -Destination $stage
         Copy-Item scripts/screen_cards.py -Destination "$stage/scripts"
         $zip = Join-Path (Resolve-Path target) 'SubtitleCrew-Windows-x64.zip'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
