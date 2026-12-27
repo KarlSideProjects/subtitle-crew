@@ -26,8 +26,10 @@ try {
         $id = (Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12)
         $dir = "$test\SubtitleCrew\$id"
         $exe = "$dir\subtitle-crew.exe"
-        if ((Test-Path $legacy) -or (Test-Path "$old\subtitle-crew.exe") -or (Test-Path "$old\scripts\screen_cards.py") -or
-            (Get-Content "$old\project.json") -ne 'keep') { throw '舊版清理或專案保留失敗' }
+        foreach ($obsolete in $legacy, "$old\subtitle-crew.exe", "$old\scripts\screen_cards.py") {
+            if (Test-Path -LiteralPath $obsolete) { throw "未移除 $obsolete" }
+        }
+        if ((Get-Content "$old\project.json") -ne 'keep') { throw '專案保留失敗' }
         $folder = (New-Object -ComObject Shell.Application).Namespace("$test\SubtitleCrew")
         $item = $folder.ParseName('字幕小隊.lnk').GetLink
         if ($item.Path -ne $exe) { throw '捷徑目標有誤' }

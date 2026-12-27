@@ -147,8 +147,8 @@ $moved = @{}
 $installed = @()
 try {
     foreach ($dir in Get-ChildItem -LiteralPath $base -Directory) {
-        if ($dir.Name -notmatch '^[0-9a-f]{12}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-        if ($dir.FullName -ne $homeDir -and !(Test-Path -LiteralPath "$dir\subtitle-crew.exe")) { continue }
+        if ($dir.Name -notmatch '^[0-9a-f]{12}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if ($dir.FullName -ne $homeDir -and !(Test-Path -LiteralPath "$($dir.FullName)\subtitle-crew.exe" -PathType Leaf)) { continue }
         foreach ($file in $files) {
             $old = Join-Path $dir.FullName $file
             if (Test-Path -LiteralPath $old -PathType Leaf) {
