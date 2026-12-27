@@ -199,75 +199,6 @@ pub(super) fn details(p: &Project) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn fresh_clears_source_language_after_project_roundtrip() {
-        let mut project = Project::default();
-        project.settings.advanced.source_language = Some("jpn".into());
-        let saved = serde_json::to_string(&project).unwrap();
-        let restored: Project = serde_json::from_str(&saved).unwrap();
-        assert_eq!(
-            restored.settings.advanced.source_language.as_deref(),
-            Some("jpn")
-        );
-        assert_eq!(
-            fresh(restored.settings, false).advanced.source_language,
-            None
-        );
-    }
-
-    #[test]
-    fn confirmation_counts_exact_candidates_and_keeps_single_quiet() {
-        let mut p = Project::default();
-        p.glossary.pending = vec![
-            g::term("Pine".into(), "松".into()),
-            g::term("Sky".into(), "天".into()),
-        ];
-        for (source, preferred) in [
-            ("Pine", "松"),
-            ("Pine", "松"),
-            ("Pine", "松林\nSky = 壞"),
-            ("Pines", "其他"),
-            ("Sky", "天"),
-        ] {
-            p.glossary.found.push(g::Candidate {
-                source: source.into(),
-                preferred: preferred.into(),
-                kind: String::new(),
-                ambiguous: false,
-            });
-        }
-        let text = confirmation_text(&p);
-        assert!(text.contains("# 松：2 次"));
-        assert!(text.contains("# 松林 Sky = 壞：1 次"));
-        assert!(!text.contains("# 其他"));
-        assert!(!text.contains("# 天："));
-        apply_rows(&mut p, &text).unwrap();
-        assert_eq!(p.settings.advanced.terms.len(), 2);
-    }
-    #[test]
-    fn edits_are_atomic_and_skips_are_explicit() {
-        let mut p = Project::default();
-        p.glossary.pending = vec![
-            g::term("Pine".into(), "松".into()),
-            g::term("Sky".into(), "天".into()),
-        ];
-        assert!(apply_rows(&mut p, "Pine = 松林\nSky = <invalid>").is_err());
-        assert!(p.settings.advanced.terms.is_empty());
-        assert_eq!(p.glossary.pending.len(), 2);
-        apply_rows(&mut p, "# example\nPine = 松林").unwrap();
-        assert_eq!(p.settings.advanced.terms[0].preferred, "松林");
-        assert_eq!(p.glossary.skipped, ["Sky"]);
-        assert!(p.glossary.pending.is_empty());
-        activate(&mut p);
-        assert!(fresh(p.settings.clone(), true).advanced.terms.is_empty());
-        p.settings.advanced.review_v9 = false;
-        assert!(fresh(p.settings, true).advanced.terms.is_empty());
-    }
-}
-
 #[derive(Default)]
 pub(super) struct SeriesPanel {
     pub active: bool,
@@ -500,5 +431,74 @@ impl Studio {
                                     ))
                             }))
                     }))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fresh_clears_source_language_after_project_roundtrip() {
+        let mut project = Project::default();
+        project.settings.advanced.source_language = Some("jpn".into());
+        let saved = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.settings.advanced.source_language.as_deref(),
+            Some("jpn")
+        );
+        assert_eq!(
+            fresh(restored.settings, false).advanced.source_language,
+            None
+        );
+    }
+
+    #[test]
+    fn confirmation_counts_exact_candidates_and_keeps_single_quiet() {
+        let mut p = Project::default();
+        p.glossary.pending = vec![
+            g::term("Pine".into(), "松".into()),
+            g::term("Sky".into(), "天".into()),
+        ];
+        for (source, preferred) in [
+            ("Pine", "松"),
+            ("Pine", "松"),
+            ("Pine", "松林\nSky = 壞"),
+            ("Pines", "其他"),
+            ("Sky", "天"),
+        ] {
+            p.glossary.found.push(g::Candidate {
+                source: source.into(),
+                preferred: preferred.into(),
+                kind: String::new(),
+                ambiguous: false,
+            });
+        }
+        let text = confirmation_text(&p);
+        assert!(text.contains("# 松：2 次"));
+        assert!(text.contains("# 松林 Sky = 壞：1 次"));
+        assert!(!text.contains("# 其他"));
+        assert!(!text.contains("# 天："));
+        apply_rows(&mut p, &text).unwrap();
+        assert_eq!(p.settings.advanced.terms.len(), 2);
+    }
+    #[test]
+    fn edits_are_atomic_and_skips_are_explicit() {
+        let mut p = Project::default();
+        p.glossary.pending = vec![
+            g::term("Pine".into(), "松".into()),
+            g::term("Sky".into(), "天".into()),
+        ];
+        assert!(apply_rows(&mut p, "Pine = 松林\nSky = <invalid>").is_err());
+        assert!(p.settings.advanced.terms.is_empty());
+        assert_eq!(p.glossary.pending.len(), 2);
+        apply_rows(&mut p, "# example\nPine = 松林").unwrap();
+        assert_eq!(p.settings.advanced.terms[0].preferred, "松林");
+        assert_eq!(p.glossary.skipped, ["Sky"]);
+        assert!(p.glossary.pending.is_empty());
+        activate(&mut p);
+        assert!(fresh(p.settings.clone(), true).advanced.terms.is_empty());
+        p.settings.advanced.review_v9 = false;
+        assert!(fresh(p.settings, true).advanced.terms.is_empty());
     }
 }

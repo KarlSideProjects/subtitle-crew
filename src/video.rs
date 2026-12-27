@@ -567,6 +567,7 @@ mod tests {
             .args(["-metadata:s:a:1", "title=測試音軌"])
             .args(["-disposition:a:0", "default", "-disposition:a:1", "0"])
             .args(["-c:v", "mpeg4", "-c:a", "pcm_s16le"])
+            .args(["-output_ts_offset", "2"])
             .arg(&video)
             .output()
             .unwrap();
