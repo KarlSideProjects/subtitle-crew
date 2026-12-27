@@ -117,7 +117,7 @@ impl AudioImport {
                         *total as f64 / 1_000_000.
                     )
                 };
-                panel = panel.child(audio_progress(*done, *total, status));
+                panel = panel.child(transfer_progress(*done, *total, status));
             }
             Some(asr::Live::Extract { done, total }) => {
                 let status = format!("已擷取音訊 · {}", audio_time(*done));
@@ -126,7 +126,7 @@ impl AudioImport {
                 } else if done >= total {
                     panel.child(div().text_sm().child(format!("{status}　正在整理音檔")))
                 } else {
-                    panel.child(audio_progress(
+                    panel.child(transfer_progress(
                         *done,
                         *total,
                         format!("{status} / {}", audio_time(*total)),
@@ -140,7 +140,7 @@ impl AudioImport {
                 latest,
             }) => {
                 if *total > 0 {
-                    panel = panel.child(audio_progress(
+                    panel = panel.child(transfer_progress(
                         *done,
                         *total,
                         format!(
@@ -225,7 +225,7 @@ fn extraction_progress_only_updates_the_current_step() {
     assert!(!audio.update_live(event));
 }
 
-fn audio_progress(done: u64, total: u64, status: String) -> Div {
+pub(super) fn transfer_progress(done: u64, total: u64, status: String) -> Div {
     let ratio = (done.min(total) as f64 / total as f64) as f32;
     div()
         .flex()

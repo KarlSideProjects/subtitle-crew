@@ -11,6 +11,7 @@ const LATEST: &str = "https://api.github.com/repos/KarlSideProjects/subtitle-cre
 const DOWNLOAD: &str = "https://github.com/KarlSideProjects/subtitle-crew/releases/download";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 256 * 1024 * 1024;
+const NOTES_LIMIT: usize = 4_000;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -18,8 +19,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) struct Release {
     pub tag: String,
     pub digest: String,
+    pub notes: String,
+    pub size: u64,
     filename: &'static str,
-    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,7 @@ struct Metadata {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -119,9 +122,47 @@ fn latest_release(filename: &'static str, current: [u64; 3]) -> Result<Option<Re
         return Err(format!("GitHub 無法提供版本資料（{}）", response.status()));
     }
     let mut bytes = Vec::new();
-    copy_body(response, &mut bytes, METADATA_LIMIT, start, READ_TIMEOUT)?;
+    copy_body(
+        response,
+        &mut bytes,
+        METADATA_LIMIT,
+        start,
+        READ_TIMEOUT,
+        |_| {},
+    )?;
     let metadata = serde_json::from_slice(&bytes).map_err(|_| "GitHub 版本資料的格式有誤")?;
     release_from_metadata(metadata, filename, current)
+}
+
+fn release_notes(body: Option<&str>) -> String {
+    // shortcut: 支援發佈說明常用的 Markdown，需要完整語法時改用事件式解析器
+    let tags = regex::Regex::new(r"(?s)<!--.*?(?:-->|\z)|</?[A-Za-z][^>\r\n]*>").unwrap();
+    let links = regex::Regex::new(r"!?\[([^\]\r\n]*)\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)").unwrap();
+    let headings = regex::Regex::new(r"(?m)^[ \t]*#{1,6}[ \t]+").unwrap();
+    let bullets = regex::Regex::new(r"(?m)^[ \t]*[-*+][ \t]+").unwrap();
+    let body = tags.replace_all(body.unwrap_or_default(), "");
+    let body = links.replace_all(&body, "$1");
+    let body = headings.replace_all(&body, "");
+    let body = bullets.replace_all(&body, "• ");
+    let plain: String = body
+        .replace("**", "")
+        .replace("__", "")
+        .chars()
+        .filter(|&ch| {
+            ch == '\n'
+                || !(ch.is_control()
+                    || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect();
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return "此版本沒有提供更新說明。".into();
+    }
+    let mut boundaries = plain.char_indices().skip(NOTES_LIMIT - 1);
+    if let (Some((end, _)), Some(_)) = (boundaries.next(), boundaries.next()) {
+        return format!("{}…", plain[..end].trim_end());
+    }
+    plain.into()
 }
 
 fn release_from_metadata(
@@ -157,6 +198,7 @@ fn release_from_metadata(
     Ok(Some(Release {
         tag: metadata.tag_name,
         digest: digest.to_ascii_lowercase(),
+        notes: release_notes(metadata.body.as_deref()),
         filename,
         size: asset.size,
     }))
@@ -176,6 +218,7 @@ fn copy_body(
     limit: u64,
     start: Instant,
     timeout: Duration,
+    mut progress: impl FnMut(u64),
 ) -> Result<(u64, Sha256), String> {
     let mut input = input.take(limit + 1);
     let mut buffer = [0; 64 * 1024];
@@ -196,6 +239,7 @@ fn copy_body(
         output
             .write_all(&buffer[..count])
             .map_err(|error| format!("無法儲存更新資料（{error}）"))?;
+        progress(total);
         hash.update(&buffer[..count]);
     }
 }
@@ -206,11 +250,12 @@ fn save_verified(
     size: u64,
     digest: &str,
     start: Instant,
+    progress: impl FnMut(u64),
 ) -> Result<(), String> {
     let dir = destination.parent().ok_or("更新檔缺少儲存目錄")?;
     let mut file = tempfile::NamedTempFile::new_in(dir)
         .map_err(|error| format!("無法建立暫存更新檔（{error}）"))?;
-    let (actual, hash) = copy_body(input, &mut file, size, start, DOWNLOAD_TIMEOUT)?;
+    let (actual, hash) = copy_body(input, &mut file, size, start, DOWNLOAD_TIMEOUT, progress)?;
     if actual != size {
         return Err("更新檔大小與 GitHub 公布的不符".into());
     }
@@ -228,7 +273,7 @@ fn save_verified(
 }
 
 impl Release {
-    pub fn download(&self, dir: &Path) -> Result<PathBuf, String> {
+    pub fn download(&self, dir: &Path, progress: impl FnMut(u64)) -> Result<PathBuf, String> {
         if self.tag.strip_prefix('v').and_then(version).is_none() {
             return Err("更新版本格式有誤".into());
         }
@@ -258,7 +303,14 @@ impl Release {
             return Err("更新檔大小與 GitHub 公布的不符".into());
         }
         let destination = dir.join(self.filename);
-        save_verified(response, &destination, self.size, &self.digest, start)?;
+        save_verified(
+            response,
+            &destination,
+            self.size,
+            &self.digest,
+            start,
+            progress,
+        )?;
         Ok(destination)
     }
 }
@@ -268,8 +320,9 @@ pub(crate) fn sample_release() -> Release {
     Release {
         tag: "v1.2.3".into(),
         digest: "0".repeat(64),
+        notes: "更新內容\n\n• 改善字幕工作台的操作提示，開啟專案後可以在同一個畫面確認目前處理到哪一步、還有哪些字幕需要人工檢查，以及完成確認後要從哪裡匯出字幕。\n• 調整小視窗的版面，讓換行後的說明和按鈕都有足夠的空間。\n\n問題修正\n\n• 修正重新開啟專案時可能出現的進度顯示問題。".into(),
         filename: "SubtitleCrew-Linux-x64.deb",
-        size: 1,
+        size: 32 * 1024 * 1024,
     }
 }
 
@@ -278,6 +331,24 @@ mod tests {
     use super::*;
 
     const DEB: &str = "SubtitleCrew-Linux-x64.deb";
+
+    #[test]
+    fn update_notes_are_plain_text_and_bounded() {
+        assert_eq!(
+            release_notes(Some(
+                "### 新功能\r\n\r\n* **工作台**與[說明](https://example.invalid/說明(1))\n+ <b>可讀的文字</b>\u{202e}\0 <!-- 隱藏文字 -->\n1. 保留順序"
+            )),
+            "新功能\n\n• 工作台與說明\n• 可讀的文字 \n1. 保留順序"
+        );
+        for body in [None, Some(" \r\n<!-- 說明模板 -->\n")] {
+            assert_eq!(release_notes(body), "此版本沒有提供更新說明。");
+        }
+        let long = "長".repeat(NOTES_LIMIT);
+        assert_eq!(release_notes(Some(&long)), long);
+        let truncated = release_notes(Some(&(long + "超過")));
+        assert_eq!(truncated.chars().count(), NOTES_LIMIT);
+        assert!(truncated.ends_with("長…"));
+    }
 
     #[test]
     fn update_compares_three_numeric_parts() {
@@ -293,6 +364,7 @@ mod tests {
             tag_name: tag.into(),
             draft: false,
             prerelease,
+            body: Some("### 更新說明".into()),
             assets: vec![Asset {
                 name: DEB.into(),
                 size,
@@ -305,6 +377,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(release.digest, "ab".repeat(32));
+        assert_eq!(release.notes, "更新說明");
         assert!(parse(metadata("v0.1.9", false, 3, None)).unwrap().is_none());
         assert!(parse(metadata("v0.1.10", true, 3, None)).unwrap().is_none());
         assert!(parse(metadata("v0.1.10", false, 3, None)).is_err());
@@ -327,8 +400,9 @@ mod tests {
         let destination = dir.path().join(DEB);
         let contents = b"abc";
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let save =
-            |input: &[u8], digest| save_verified(input, &destination, 3, digest, Instant::now());
+        let save = |input: &[u8], digest| {
+            save_verified(input, &destination, 3, digest, Instant::now(), |_| {})
+        };
         for (input, digest) in [
             (b"ab".as_slice(), digest),
             (b"abcd".as_slice(), digest),
@@ -344,6 +418,28 @@ mod tests {
     }
 
     #[test]
+    fn update_reports_written_bytes_before_sha256_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(DEB);
+        let contents = vec![b'a'; 64 * 1024 + 3];
+        let mut updates = Vec::new();
+        let result = save_verified(
+            contents.as_slice(),
+            &destination,
+            contents.len() as u64,
+            &"0".repeat(64),
+            Instant::now(),
+            |written| {
+                assert!(!destination.exists());
+                updates.push(written);
+            },
+        );
+        assert_eq!(updates, [64 * 1024, contents.len() as u64]);
+        assert_eq!(result.unwrap_err(), "更新檔的 SHA-256 校驗失敗");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
     #[ignore = "需要連線到 GitHub"]
     fn update_github_release_asset() {
         if std::env::var("SUBTITLE_CREW_TEST_GITHUB_UPDATE").as_deref() != Ok("1") {
@@ -356,7 +452,7 @@ mod tests {
         ] {
             let release = latest_release(name, [0, 0, 0]).unwrap().unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let path = release.download(dir.path()).unwrap();
+            let path = release.download(dir.path(), |_| {}).unwrap();
             assert_eq!(path.metadata().unwrap().len(), release.size);
         }
     }

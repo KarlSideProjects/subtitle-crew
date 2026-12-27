@@ -3115,15 +3115,8 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if matches!(self.updater, gui_update::State::Downloading) {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(0xfaf3e7))
-                .font_family(UI_FONT)
-                .child("正在下載並驗證新版，完成後會自動重啟…");
+        if let Some(page) = self.update_page(cx) {
+            return page;
         }
         if self.audio_import.is_some() {
             if !self.focus.contains_focused(window, cx) {

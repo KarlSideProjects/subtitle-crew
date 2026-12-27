@@ -7,7 +7,8 @@ pub(super) enum State {
     Current,
     Failed,
     Available(Release),
-    Downloading,
+    Preview(Release, Option<String>),
+    Downloading(Release, u64),
 }
 
 impl Studio {
@@ -17,7 +18,8 @@ impl Studio {
             self.updater = State::Available(update::sample_release());
             return;
         }
-        if !update::installed() || matches!(self.updater, State::Checking | State::Downloading) {
+        if !update::installed() || matches!(self.updater, State::Checking | State::Downloading(..))
+        {
             return;
         }
         self.updater = State::Checking;
@@ -48,21 +50,25 @@ impl Studio {
             .text_sm()
             .text_color(rgb(0x6b584e));
         let label = match &self.updater {
-            State::Hidden | State::Downloading => return div(),
+            State::Hidden | State::Preview(..) | State::Downloading(..) => return div(),
             State::Checking => return row.child("正在檢查更新…"),
             State::Available(release) => {
-                return row.child(format!("v{version} → {}", release.tag)).child(
-                    div()
-                        .id("install_update")
-                        .cursor_pointer()
-                        .rounded_lg()
-                        .px_3()
-                        .py_2()
-                        .bg(rgb(0xad452a))
-                        .text_color(rgb(0xffffff))
-                        .child("立即更新並重啟")
-                        .on_click(cx.listener(|this, _, _, cx| this.download_update(cx))),
-                )
+                return row
+                    .child(format!("v{version} → {}", release.tag))
+                    .child(
+                        div()
+                            .id("update_notes")
+                            .cursor_pointer()
+                            .text_color(rgb(0xad452a))
+                            .child("更新內容")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let State::Available(release) = &this.updater {
+                                    this.updater = State::Preview(release.clone(), None);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(self.install_button(cx));
             }
             State::Current => format!("v{version} 已是最新版"),
             State::Failed => "無法檢查更新".into(),
@@ -74,6 +80,137 @@ impl Studio {
                 .text_color(rgb(0xad452a))
                 .child("重新檢查")
                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx))),
+        )
+    }
+
+    fn install_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("install_update")
+            .cursor_pointer()
+            .rounded_lg()
+            .px_3()
+            .py_2()
+            .bg(rgb(0xad452a))
+            .text_color(rgb(0xffffff))
+            .text_sm()
+            .child("立即更新並重啟")
+            .on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))
+    }
+
+    pub(super) fn update_page(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (release, footer) = match &self.updater {
+            State::Preview(release, error) => {
+                let buttons = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("update_back")
+                            .cursor_pointer()
+                            .text_sm()
+                            .py_2()
+                            .child("← 回到首頁")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let State::Preview(release, _) = &this.updater {
+                                    this.updater = State::Available(release.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(self.install_button(cx));
+                let footer = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(error.clone(), |panel, msg| {
+                        panel.child(div().text_sm().text_color(rgb(0xad452a)).child(msg))
+                    })
+                    .child(buttons);
+                (release, footer)
+            }
+            State::Downloading(release, done) => {
+                let label = if *done == release.size {
+                    "下載完成，正在驗證更新檔"
+                } else {
+                    "正在下載"
+                };
+                let status = format!(
+                    "{label}　{:.1} / {:.1} MB",
+                    *done as f64 / 1e6,
+                    release.size as f64 / 1e6
+                );
+                let footer = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(gui_files::transfer_progress(*done, release.size, status))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x6b584e))
+                            .child("驗證通過後會自動安裝並重新啟動。"),
+                    );
+                (release, footer)
+            }
+            _ => return None,
+        };
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .bg(rgb(0xfaf3e7))
+                .text_color(rgb(0x432d26))
+                .font_family(UI_FONT)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(720.))
+                        .h_full()
+                        .max_h(px(530.))
+                        .flex()
+                        .flex_col()
+                        .p_6()
+                        .gap_4()
+                        .bg(rgb(0xfffdf9))
+                        .rounded_2xl()
+                        .border_1()
+                        .border_color(rgb(0xead9c8))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(gui_journey::crew_logo())
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child("更新內容"),
+                                ),
+                        )
+                        .child(div().text_sm().text_color(rgb(0x6b584e)).child(format!(
+                            "字幕小隊 v{} → {}　·　{:.1} MB",
+                            env!("CARGO_PKG_VERSION"),
+                            release.tag,
+                            release.size as f64 / 1e6
+                        )))
+                        .child(
+                            div()
+                                .id("release_notes")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .rounded_lg()
+                                .bg(rgb(0xfaf3e7))
+                                .p_4()
+                                .child(release.notes.clone()),
+                        )
+                        .child(footer),
+                ),
         )
     }
 
@@ -90,36 +227,66 @@ impl Studio {
     }
 
     fn download_update(&mut self, cx: &mut Context<Self>) {
-        let State::Available(release) = &self.updater else {
+        let (State::Available(release) | State::Preview(release, _)) = &self.updater else {
             return;
         };
+        let release = release.clone();
         if !self.update_safe() {
-            self.status = "請先等目前的工作結束，再按更新。".into();
+            self.updater = State::Preview(release, Some("請先等目前的工作結束，再按更新。".into()));
             cx.notify();
             return;
         }
-        let release = release.clone();
-        self.updater = State::Downloading;
+        self.updater = State::Downloading(release.clone(), 0);
         cx.notify();
+        let (tx, rx) = std::sync::mpsc::channel();
         let task = cx.background_executor().spawn(async move {
-            let result = stage(&release);
+            let result = stage(&release, move |bytes| {
+                let _ = tx.send(bytes);
+            });
             (release, result)
         });
         cx.spawn(async move |this, cx| {
+            // Coalesce network chunks so fast downloads cannot flood the UI.
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                match rx.try_recv() {
+                    Ok(bytes) => {
+                        let latest = rx.try_iter().last().unwrap_or(bytes);
+                        if this
+                            .update(cx, |this, cx| {
+                                if let State::Downloading(_, done) = &mut this.updater {
+                                    *done = latest;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(_) => {}
+                }
+            }
             let (release, result) = task.await;
             this.update(cx, |this, cx| {
-                this.updater = State::Available(release.clone());
                 if !this.update_safe() {
+                    this.updater = State::Available(release);
                     this.status = "工作狀態已變更，暫停更新。".into();
-                } else if let Ok((dir, file)) = result {
-                    if launch(dir, &file, &release.digest).is_ok() {
-                        cx.quit();
-                        return;
-                    }
-                    this.status = "無法啟動更新程式，請稍後重試。".into();
                 } else {
-                    this.status =
-                        "下載或驗證失敗，已保留目前版本。請檢查網路與磁碟空間後重試。".into();
+                    let error = match result {
+                        Ok((dir, file)) => {
+                            if launch(dir, &file, &release.digest).is_ok() {
+                                cx.quit();
+                                return;
+                            }
+                            "無法啟動更新程式，請稍後重試。".into()
+                        }
+                        Err(message) => format!("{message}。已保留目前版本，可重新下載。"),
+                    };
+                    this.updater = State::Preview(release, Some(error));
                 }
                 cx.notify();
             })
@@ -129,7 +296,10 @@ impl Studio {
     }
 }
 
-fn stage(release: &Release) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+fn stage(
+    release: &Release,
+    progress: impl FnMut(u64),
+) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
     if !update::installed() {
         return Err("未安裝".into());
     }
@@ -144,7 +314,7 @@ fn stage(release: &Release) -> Result<(tempfile::TempDir, std::path::PathBuf), S
     #[cfg(unix)]
     let temp = temp.canonicalize().map_err(|e| e.to_string())?;
     let dir = builder.tempdir_in(temp).map_err(|e| e.to_string())?;
-    let file = release.download(dir.path())?;
+    let file = release.download(dir.path(), progress)?;
     Ok((dir, file))
 }
 
