@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/gui-assertions.sh
+source scripts/gui-probe.sh
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if [[ ${1:-} == --inside ]]; then
     export PATH="$SMOKE_TMP/bin:$PATH"
@@ -11,7 +12,8 @@ if [[ ${1:-} == --inside ]]; then
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
     cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
     app=$!
-    trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" 2>/dev/null || true' EXIT
+    gui_probe_start "$SMOKE_LOG" "$SMOKE_LOG/app.log" "${0##*/}"
+    trap 'gui_probe_exit "$?"; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" 2>/dev/null || true' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     for n in {1..150}; do
@@ -23,18 +25,7 @@ if [[ ${1:-} == --inside ]]; then
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
     wait_event() {
-        local event=$1 count=${2:-1} deadline=$((SECONDS + 30))
-        local found
-        while :; do
-            found=$(gui_event_count "$SMOKE_LOG/app.log" "$event") || exit 1
-            (( found >= count )) && break
-            kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/app.log" >&2; exit 1; }
-            if (( SECONDS >= deadline )); then
-                printf 'Timed out waiting for %s (%s)\n' "$event" "$count" >&2
-                exit 1
-            fi
-            sleep .2
-        done
+        gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 30))"
     }
     sleep 2
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/home.png"
@@ -226,13 +217,12 @@ PYJSON
         while true; do
             local errors found
             errors=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_JOB_ERROR) || exit 1
-            (( errors == 0 )) || exit 1
-            found=$(gui_event_count "$SMOKE_LOG/app.log" "$1") || exit 1
+            (( errors == 0 )) || return 1
+            found=$(gui_event_count "$SMOKE_LOG/app.log" "$1") || return 1
             (( found == 0 )) || return 0
-            kill -0 "$app" 2>/dev/null || exit 1
-            if (( SECONDS > deadline )); then
-                printf 'Timed out waiting for %s\n' "$1" >&2
-                exit 1
+            if ! kill -0 "$app" 2>/dev/null || (( SECONDS > deadline )); then
+                gui_probe_wait "$1" 1 "$SECONDS"
+                return 1
             fi
             sleep .2
         done
@@ -287,7 +277,7 @@ PYJSON
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-semantic.png"
     exit
 fi
-unset VK_DRIVER_FILES
+unset VK_DRIVER_FILES GUI_SETTINGS_ONLY SUBTRANS_JOURNEY_LEGACY SMOKE_ASR_VIDEO SMOKE_ASR_OUTPUT
 for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do
     if [[ -r $icd ]]; then
         export VK_DRIVER_FILES="$icd"
@@ -358,7 +348,7 @@ target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
 for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done
 [[ $(cat "$SMOKE_TMP/port") =~ ^[0-9]+$ ]]
-if [[ ${1:-} != --journey-only ]]; then
+if [[ ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only ]]; then
     TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
         grep '^Timed out waiting for SMOKE_' "$SMOKE_LOG/session.log" >&2 || true
@@ -370,6 +360,10 @@ export PATH="$SMOKE_TMP/bin:$PATH"
 export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$SMOKE_TMP/port")/v1/chat/completions"
 unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
+if [[ ${1:-} == --settings-only ]]; then
+    GUI_SETTINGS_ONLY=1 TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
+    exit
+fi
 # Exercise the actual picker and FFmpeg, substituting only the recognizer.
 mkdir -p "$SMOKE_LOG/asr"
 ffmpeg -v error -f lavfi -i color=s=320x240:d=8 -f lavfi -i sine=f=330:d=8 -f lavfi -i sine=f=880:d=8 \
@@ -414,6 +408,7 @@ COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"
 SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
     timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
+[[ ${1:-} != --asr-only ]] || exit 0
 mkdir -p "$SMOKE_LOG/legacy"
 SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1
 rm -f "$SMOKE_TMP/journey-export.srt"

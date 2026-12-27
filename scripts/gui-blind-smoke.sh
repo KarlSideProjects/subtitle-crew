@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source scripts/gui-probe.sh
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if [[ ${1:-} == --inside ]]; then
@@ -8,7 +9,8 @@ if [[ ${1:-} == --inside ]]; then
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
     cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$BLIND_LOG/app.log" 2>&1 &
     app=$!
-    trap 'kill "$app" 2>/dev/null || true' EXIT
+    gui_probe_start "$BLIND_LOG" "$BLIND_LOG/app.log" "${0##*/}"
+    trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true' EXIT
     for n in {1..150}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n ${window:-} ]] && break
@@ -133,7 +135,6 @@ STEPS
     touch "$BLIND_LOG/save"
     tap 925 26
     wait "$app"
-    trap - EXIT
     python3 - "$BLIND_LOG/progress.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as saved:

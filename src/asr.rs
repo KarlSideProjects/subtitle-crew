@@ -424,13 +424,20 @@ mod tests {
         };
         assert_eq!(done, total);
         assert!(*count > 0 && !latest.trim().is_empty());
-        let device = match rx.try_iter().last() {
+        let final_progress = rx.try_iter().last();
+        let device = match final_progress {
             Some(NVIDIA) => "cuda",
             Some(AMD) => "rocm",
             Some(CPU | CPU_FALLBACK | AMD_FALLBACK) => "cpu",
             progress => panic!("缺少辨識裝置進度，最後收到 {progress:?}"),
         };
         println!("Cohere 辨識裝置為 {device}");
+        if std::env::var("COHERE_EXPECT_FALLBACK").as_deref() == Ok("1") {
+            assert!(
+                matches!(final_progress, Some(CPU_FALLBACK | AMD_FALLBACK)),
+                "本次使用 CPU，但沒有觀察到 GPU 失敗後重試",
+            );
+        }
         if let Ok(expected) = std::env::var("COHERE_EXPECT_DEVICE") {
             assert_eq!(device, expected);
         }

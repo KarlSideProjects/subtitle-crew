@@ -1,10 +1,16 @@
 name: Checks
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -16,11 +22,17 @@ jobs:
       - run: ./scripts/test-check.sh
       - id: check
         run: ./scripts/check.sh
-      - name: Show GUI diagnostics
-        if: failure() && steps.check.outcome == 'failure'
-        run: |
-          run_id='${{ steps.check.outputs.gui_run_id }}'
-          if [[ $run_id =~ ^run\.[a-zA-Z0-9]+$ && -d target/gui-runs/$run_id ]]; then
-            find "target/gui-runs/$run_id" -type f -name '*.log' -exec grep -ohE 'SMOKE_[A-Z0-9_]+' {} + | tail -n 100 || true
-          fi
+      - name: Collect synthetic GUI diagnostics
+        if: failure() && steps.check.outputs.gui_run_id != ''
+        env:
+          RUN_ID: ${{ steps.check.outputs.gui_run_id }}
+        run: ./scripts/gui-diagnostics.sh "$RUN_ID"
+      - name: Keep failure diagnostics for three days
+        if: failure() && steps.check.outputs.gui_run_id != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: gui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/gui-diagnostics/
+          retention-days: 3
+          if-no-files-found: error
       - run: cargo check --locked --offline --no-default-features --examples

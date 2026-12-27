@@ -3,6 +3,7 @@
 set -euo pipefail
 unset GITHUB_OUTPUT
 "$(dirname "$0")/test-gui-assertions.sh"
+"$(dirname "$0")/test-gui-diagnostics.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/.cargo/bin" "$tmp/.agents/skills/"{cue-writeback,subtitle-crew-dev/scripts}
@@ -21,10 +22,20 @@ printf '%s\n' '#!/bin/bash' 'exit "${SETUP:-0}"' > scripts/test-setup-subtrans.s
 chmod +x scripts/test-setup-subtrans.sh
 printf '%s\n' '#!/bin/bash' 'exit "${GUI_ASSERTIONS:-0}"' > scripts/test-gui-assertions.sh
 chmod +x scripts/test-gui-assertions.sh
-ln -s /bin/true .cargo/bin/cargo
+for name in gui-diagnostics release navigation gpu-matrix; do
+    printf '%s\n' '#!/bin/bash' 'exit "${EXTRA_CHECK:-0}"' > "scripts/test-$name.sh"
+    chmod +x "scripts/test-$name.sh"
+done
+cat > .cargo/bin/cargo <<'SH'
+#!/bin/bash
+printf 'cargo %s\n' "$*" >> calls
+SH
+chmod +x .cargo/bin/cargo
+printf '%s\n' '#!/bin/bash' 'printf "powershell %s\n" "$*" >> calls' > .cargo/bin/powershell.exe
+chmod +x .cargo/bin/powershell.exe
 ln -s /bin/true .cargo/bin/rustfmt
 echo 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
-printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'exit "$GUI"' > scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'exit "$GUI"' > scripts/gui-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
@@ -51,6 +62,35 @@ rm hybrid-ran repair-ran
 check_status 0 3 0 --no-gui
 [[ ! -e hybrid-ran && ! -e repair-ran ]] || { echo '--no-gui ran hybrid GUI' >&2; exit 1; }
 check_status 0 0 2 --bad
+check_status 0 0 2 --ui --settings
+
+mv target/gui-runs target/full-runs
+for mode in asr settings; do
+    : > calls
+    check_status 99 0 0 "--$mode"
+    if [[ $mode == asr ]]; then
+        expected=$(printf '%s\n' 'cargo test --locked --offline --bin subtitle-crew asr::tests' \
+            'cargo test --locked --offline --bin subtitle-crew video::tests' 'gui --asr-only')
+    else
+        expected=$(printf '%s\n' 'cargo test --locked --offline --lib tuning' \
+            'cargo test --locked --offline --bin subtitle-crew gui_settings::tests' 'gui --settings-only')
+    fi
+    [[ $(cat calls) == "$expected" ]]
+    rm -r target/gui-runs
+done
+
+: > calls
+check_status 99 0 0 --ui
+[[ $(cat calls) == 'gui ' && -e hybrid-ran && -e repair-ran ]]
+rm -r target/gui-runs
+
+: > calls
+OS=Windows_NT check_status 99 77 0 --windows
+[[ $(cat calls) == "$(printf '%s\n' \
+    'powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/Build.ps1' \
+    'powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/Verify.ps1 -SkipWindow')" ]]
+EXTRA_CHECK=13 check_status 0 0 13 --no-gui
+mv target/full-runs target/gui-runs
 status=0
 HOOK=9 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 [[ $status == 9 ]] || { echo "Expected hook failure 9, got $status" >&2; exit 1; }
@@ -83,6 +123,7 @@ wait "$second"
 after=$(find target/gui-runs -mindepth 1 -maxdepth 1 -type d | wc -l)
 [[ $((after - before)) == 2 ]]
 for run in target/gui-runs/run.*; do
+    grep -qE '^phase=gui-smoke elapsed=[0-9]+s status=[03]$' "$run/phases.txt"
     for suite in gui-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
         [[ -d $run/$suite ]] || { echo "Missing $suite in $run" >&2; exit 1; }
     done

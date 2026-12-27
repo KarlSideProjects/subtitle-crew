@@ -11,7 +11,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/Verify.p
 
 驗收前關閉字幕小隊，在可連網、有桌面的測試帳號執行。腳本以含中文和空白的臨時目錄隔離安裝及捷徑，驗證雜湊、模擬舊版移除、鎖住圖示檔導致更新失敗時還原程式、保留專案、捷徑目標與圖示、分別移除測試用 torchaudio 模組、FFprobe 後修復、再裝、合成影片取樣、英文 OCR 及主視窗回應。完成後清除測試目錄。另在實機雙擊 Install.cmd，確認桌面捷徑、中文路徑選檔、取消、儲存和重開。斷線時應停止並顯示原因，恢復連線後重跑。Linux 的 `./scripts/check.sh` 另驗證合成翻譯及 UI 流程。
 
-GitHub Actions 在 Windows Server 2022 驗收。發佈時直接下載該版 ZIP 和校驗檔測試。安裝腳本變更推送時，使用 v0.1.0 已發行且核對過雜湊的主程式，搭配本次安裝腳本與字卡腳本執行 `Verify.ps1 -SkipWindow`。這項測試不驗證桌面開窗，也不重新建置 Rust。
+GitHub Actions 在 Windows Server 2022 驗收。公開前從同一提交的草稿下載 ZIP 和校驗檔測試，執行 `Verify.ps1 -SkipWindow -FullAmd`。安裝腳本變更推送時，使用 v0.1.0 已發行且核對過雜湊的主程式，搭配本次安裝腳本與字卡腳本執行 `Verify.ps1 -SkipWindow`。這項測試不驗證桌面開窗，也不重新建置 Rust。
 
 安裝失敗時先看畫面上的步驟與退出碼。若是建立執行環境失敗，請查閱 `%LOCALAPPDATA%\SubtitleCrew\install-error.log` 最後幾行。重跑會更新紀錄，分享前請遮掉私人路徑和連線資訊。
 
@@ -32,6 +32,6 @@ GitHub Actions 在 Windows Server 2022 驗收。發佈時直接下載該版 ZIP 
 
 Windows 11 偵測到相容的 Radeon 或 Ryzen AI 和驅動時，會從 NuGet、PyPI 與 AMD 下載約 2.25 GB 的 Python 3.12 和 ROCm 7.2.1 元件，雜湊見 InstallAmd.ps1、asr-amd.lock 與 asr-wheels.lock。安裝器在獨立的 amd 目錄驗證 Cohere 模組、時間對齊和 GPU 矩陣運算，成功才建立 ready 標記。更新驅動後可重跑 Install.cmd。
 
-推送時 Windows CI 用 Verify.ps1 -SkipWindow -FullAmd 模擬相容顯卡，下載整套 AMD 元件，驗證匯入、時間對齊和無 GPU 時保留原環境。發行時改測套件安裝中斷的情境。實機請用合成影片選第二軌，確認顯示 AMD GPU，再關閉程式，設定 `$env:HIP_VISIBLE_DEVICES='-1'` 重開，確認仍能透過其他裝置完成同一軌辨識。
+推送時 Windows CI 用 Verify.ps1 -SkipWindow -FullAmd 模擬相容顯卡，下載整套 AMD 元件，驗證匯入、時間對齊和無 GPU 時保留原環境。不加 -FullAmd 時改測套件安裝中斷的情境。實機請用合成影片選第二軌，確認顯示 AMD GPU，再關閉程式，設定 `$env:HIP_VISIBLE_DEVICES='-1'` 重開，確認仍能透過其他裝置完成同一軌辨識。
 
 使用者選擇音軌時才會下載 [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。權重、分詞器與設定的版本、大小及 SHA-256 見 `scripts/cohere-model.json`。快取在 `%LOCALAPPDATA%\SubtitleCrew\asr\cohere-transcribe-2.0`，跨版本重用。下載中斷會保留 `.part`，下次要求續傳。驗證成功後才改為正式檔名。每次辨識的 WAV 和 SRT 使用獨立暫存目錄，工作結束時清理。Windows 自動驗收不下載模型。

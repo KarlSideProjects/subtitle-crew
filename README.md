@@ -114,7 +114,22 @@
 
 翻譯請在「翻譯設定」連接模型服務。翻譯模型權重、帳號和選配的第三方 `llm-subtrans` 未隨附。Windows 使用該外掛時，請以 `SUBTRANS_CMD` 指定相容的可信任 `.exe` 絕對路徑。原始碼建置、依賴更新與實機驗收見 [Windows 封裝](scripts/windows/README.md)。
 
-### Linux 啟動
+### Linux x64 一鍵安裝
+
+[下載 Linux 安裝包](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Linux-x64.tar.gz) · [SHA-256 校驗檔](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Linux-x64.tar.gz.sha256)
+
+適用 Ubuntu 24.04 和具備 glibc 2.39 以上、Vulkan 驅動的相容 Debian 系桌面。下載兩個檔案後在同一目錄執行下列指令。
+
+```bash
+sha256sum -c SubtitleCrew-Linux-x64.tar.gz.sha256 &&
+tar -xzf SubtitleCrew-Linux-x64.tar.gz &&
+cd SubtitleCrew-Linux-x64 &&
+./Install.sh
+```
+
+之後從應用程式選單開啟「字幕小隊」。安裝器會透過外部套件來源取得依賴。請參閱 [Linux 安裝與更新](scripts/linux/README.md)。
+
+### Linux 從原始碼啟動
 
 開發與驗收平台是 Linux 桌面。需要穩定版 Rust、[GPUI 的系統依賴](https://gpui.rs/docs/installation/)、可用的圖形驅動與 Zenity。建議安裝 Noto Sans CJK TC。Ubuntu 缺少 X11 鍵盤連結庫時，開發套件名稱是 `libxkbcommon-x11-dev`。
 
@@ -173,7 +188,7 @@ Rust 格式有差異時，腳本會在寫回測試和編譯前停止。執行 `c
 
 影片完全沒有內嵌字幕時，程式會列出各音軌的語言、名稱和預設標記。若原音、配音和導演講評分在不同音軌，請點選想聽寫的那一條。只有一條也要點選才會開始。這一步會產生帶時間碼的原文字幕。請先核對前幾句，再開始翻譯或另存原文。想換音軌時，請先儲存進度，再重新開啟影片。
 
-- Windows 安裝包會裝好語音辨識工具。Linux 可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。Linux 使用支援 CUDA 12.8 的 NVIDIA 顯卡時，可將上方網址的 `/cpu` 改為 `/cu128`。Linux 使用相容 AMD GPU 時，請安裝與驅動相符的 PyTorch 和 torchaudio ROCm 版。在同一環境啟動字幕小隊。
+- Windows 與 Linux 安裝包預設會裝好語音辨識工具。從原始碼啟動 Linux 版時可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。Linux 使用支援 CUDA 12.8 的 NVIDIA 顯卡時，可將上方網址的 `/cpu` 改為 `/cu128`。Linux 使用相容 AMD GPU 時，請安裝與驅動相符的 PyTorch 和 torchaudio ROCm 版。在同一環境啟動字幕小隊。
 - 選好音軌後，畫面會依序顯示準備模型、擷取音軌和辨識語音。擷取時可查看已處理的音訊長度和實際等待時間。讀不到總長時不顯示百分比。辨識時可預覽最新一句，完成後可直接下載原文 SRT。
 - 擷取完成後，程式會實際測試 GPU 運算，畫面會顯示檢測中、AMD GPU（ROCm）、NVIDIA GPU 或 CPU。若 GPU 顯存不足或加速失敗，會改試其他可用環境，最後用 CPU 從頭辨識同一條音軌。完成後在音軌旁可查看最後使用的裝置。這項加速只用於語音辨識，翻譯仍由你設定的模型服務執行。
 - 第一次選音軌會從 Hugging Face 下載約 4.3 GB 的 [Cohere Transcribe 2 完整模型](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)，檢查 SHA-256 後留在本機。下載中斷可重選音軌續傳。每小時音訊另需約 115 MB 暫存空間。語音辨識不會上傳影片或音訊，之後翻譯會使用你設定的模型服務。

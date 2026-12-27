@@ -1,41 +1,56 @@
-name: Windows installer
+name: Release packages
+run-name: Verify ${{ inputs.tag }} at ${{ github.sha }}
 on:
-  release:
-    types: [published]
-  push:
-    branches: [main, 'fix/windows-*']
-    paths: ['assets/logo.ico', 'scripts/windows/**', 'scripts/screen_cards.py', 'scripts/cohere*', '.github/workflows/windows-installer.yml']
-permissions:
-  contents: read
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release draft tag
+        type: string
+        required: true
+permissions: {}
 jobs:
-  install:
-    runs-on: windows-2022
+  verify:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            package: SubtitleCrew-Windows-x64.zip
+          - os: ubuntu-24.04
+            package: SubtitleCrew-Linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    # GitHub hides draft assets from read-only tokens.
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Download published Windows package
-        if: github.event_name == 'release'
-        shell: powershell
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download exact draft for this commit
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PACKAGE: ${{ matrix.package }}
         run: |
-          gh release download "$env:GITHUB_REF_NAME" --pattern 'SubtitleCrew-Windows-x64.zip*' --dir target
-          if ($LASTEXITCODE) { throw 'Missing Windows release' }
-      - name: Package installer with the reference Windows executable
-        if: github.event_name == 'push'
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft,targetCommitish --jq 'select(.isDraft) | .targetCommitish')" = "$GITHUB_SHA"
+          gh release download "$TAG" --pattern "$PACKAGE" --pattern "$PACKAGE.sha256" --dir target
+          cd target
+          sha256sum -c "$PACKAGE.sha256"
+      - name: Windows installation and fallback
+        if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
-          Invoke-WebRequest -UseBasicParsing 'https://github.com/KarlSideProjects/subtitle-crew/releases/download/v0.1.0/SubtitleCrew-Windows-x64.zip' -OutFile original.zip
-          if ((Get-FileHash original.zip).Hash -ne 'A81560B8B8717A4FB3EEDE8495007E61630B971C1572D18AB83271D583589C48') { throw 'Unexpected release hash' }
-          Expand-Archive original.zip target/x86_64-pc-windows-msvc/release
-          ./scripts/windows/Build.ps1 -CrossBuilt
-      - name: Test installer
-        shell: powershell
-        run: |
-          # Make native loader failures return their exit codes on the headless runner.
           Add-Type -Namespace Test -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
           [void][Test.Native]::SetErrorMode(0x8003)
-          $fullAmd = $env:GITHUB_EVENT_NAME -eq "push"
-          ./scripts/windows/Verify.ps1 -SkipWindow -FullAmd:$fullAmd
+          ./scripts/windows/Verify.ps1 -SkipWindow -FullAmd
+      - name: Linux installation and desktop startup
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth dbus-x11 x11-utils mesa-vulkan-drivers libvulkan1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libgcc-s1 ffmpeg zenity tesseract-ocr tesseract-ocr-eng fonts-noto-cjk python3-venv
+          ./scripts/linux/verify.sh --with-asr

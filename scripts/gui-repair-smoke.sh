@@ -2,18 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/gui-assertions.sh
+source scripts/gui-probe.sh
 if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_JOURNEY_SMOKE=1 GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11 GIO_USE_VFS=local
     unset WAYLAND_DISPLAY
     cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$CASE_DIR/app.log" 2>&1 & app=$!
-    trap 'kill "$app" 2>/dev/null || true' EXIT
+    gui_probe_start "$CASE_DIR" "$CASE_DIR/app.log" "${0##*/}"
+    trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true' EXIT
     wait_event() {
-        local event=$1 count=${2:-1} deadline=$((SECONDS+120))
-        until (( $(gui_event_count "$CASE_DIR/app.log" "$event") >= count )); do
-            kill -0 "$app" 2>/dev/null || { cat "$CASE_DIR/app.log" >&2; return 1; }
-            (( SECONDS < deadline )) || { echo "等待逾時：$event" >&2; return 1; }
-            sleep .2
-        done
+        gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 120))"
     }
     for n in {1..150}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -30,7 +27,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 200 623 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     sleep 2
-    screenshot() { ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
+    screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
     screenshot 1200x760 initial
     if [[ $CASE_KIND == success ]]; then
         wait_event 'SMOKE_SMART_OUTCOME 3 3 0'

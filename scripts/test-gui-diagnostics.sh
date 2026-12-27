@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+mkdir "$fixture/scripts"
+cp "$(dirname "$0")/"{gui-assertions.sh,gui-probe.sh,gui-diagnostics.sh} "$fixture/scripts/"
+cd "$fixture"
+run=run.Fixture401
+log="target/gui-runs/$run/gui-smoke/asr"
+mkdir -p "$log"
+printf 'SMOKE_ASR_PICKER 2\nprivate clue: sample-not-for-upload\n' > "$log/app.log"
+printf 'SMOKE_ASR_PICKER sample-not-for-upload\n' > "$log/request.log"
+cat > scripts/gui-fixture.sh <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+source scripts/gui-probe.sh
+source scripts/gui-assertions.sh
+log=$1
+app=$$
+if [[ -n ${DISPLAY:-} ]]; then
+    window=$(xwininfo -root | awk '/Window id:/ {print $4}')
+fi
+gui_probe_start "$log" "$log/app.log" "${0##*/}"
+trap 'gui_probe_exit "$?"' EXIT
+gui_probe_wait SMOKE_ASR_PICKER 1 "$SECONDS"
+gui_probe_capture audio-tracks
+gui_probe_wait SMOKE_ASR_SELECTED 1 "$SECONDS"
+SH
+status=0
+if command -v xvfb-run >/dev/null && command -v xwininfo >/dev/null && command -v ffmpeg >/dev/null; then
+    xvfb-run -a -s '-screen 0 640x480x24' bash scripts/gui-fixture.sh "$log" || status=$?
+    [[ -s $log/failure.png ]]
+else
+    env -u DISPLAY bash scripts/gui-fixture.sh "$log" || status=$?
+    printf '%s\n' 'SKIP: 診斷截圖自測缺少 Xvfb、xwininfo 或 FFmpeg'
+fi
+[[ $status == 1 ]]
+printf 'phase=gui-smoke elapsed=8s status=1\nprivate clue: sample-not-for-upload\n' > "target/gui-runs/$run/phases.txt"
+scripts/gui-diagnostics.sh "$run"
+grep -qx 'phase=gui-smoke elapsed=8s status=1' "target/gui-diagnostics/$run/phases.txt"
+if grep -R -q 'sample-not-for-upload' "target/gui-diagnostics/$run"; then exit 1; fi
+report="target/gui-diagnostics/$run/gui-smoke/asr"
+grep -qE '^event=SMOKE_ASR_SELECTED expected=1 observed=0 elapsed=[0-9]+s status=1$' "$report/trace.txt"
+grep -qE '^script=gui-fixture.sh line=[1-9][0-9]* elapsed=[0-9]+s status=1$' "$report/trace.txt"
+grep -qx 'SMOKE_ASR_PICKER' "$report/observed.txt"
+[[ ! -e $report/request.log && ! -e $report/app.log ]]
+if [[ -f $log/failure.png ]]; then cmp "$log/failure.png" "$report/failure.png"; fi
+ln -s "$run" target/gui-runs/run.Alias
+if scripts/gui-diagnostics.sh run.Alias || scripts/gui-diagnostics.sh ../../outside; then exit 1; fi

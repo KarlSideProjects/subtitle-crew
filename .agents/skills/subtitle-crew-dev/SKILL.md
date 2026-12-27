@@ -22,11 +22,34 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **寫回、鎖定、版本、歷史、專案存讀**　先讀[字幕寫回](../cue-writeback/SKILL.md)並執行驗證。禁止只改雜湊通過檢查。
 - **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證雙欄譯文預覽、批次通過與復原、查看爭議、儲存並 Pass 自動換句、全審後從終審、引導頁和工作台正式匯出 SRT、未全審另存草稿、強制通過二次確認、返回續審、Pass 自動換句、快捷鍵與撤回、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
+- **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
 - **測試、CI、Git 掛鉤**　讀 docs/版本管理.md 與驗收「每次改進的固定驗證」。改驗收腳本先跑 `./scripts/test-check.sh`，再核對路徑保護、格式、非法參數及完整流程。保存輸出與退出碼，修正後從頭重跑。
 
 改混合初翻或執行全片驗收時，依[同版實測與離線重驗](../../../docs/驗收.md#同版實測與離線重驗)查核建置紀錄、取消與交接、假成功和暫存快照。缺少版本證據或跨版本的結果只報離線重驗或分段補審，禁止併稱同版全片通過。
 
 全片長任務依[背景執行與品質清單](../../../docs/驗收.md#背景執行與品質清單)用 `film_job.py` 啟動，重連先查狀態。用 `film_manifest.py` 分開報告執行、版本、重播、語意、評讀與終審。用 `film_report.py` 匯出逐條表。修改 OpenCC 先跑 `test_opencc_context_sensitive_conversion`，另以同一專案實際匯出比對前後差異，核對評讀文字與最終草稿相符。
+
+## 發佈與功能導覽
+
+路徑以儲存庫根目錄為準。表格的 `#` 後面是程式符號。
+
+| 工作 | 入口 |
+| --- | --- |
+| 語音辨識、GPU 選擇和進度 | `src/asr.rs#transcribe` |
+| 擷取所選音軌 | `src/video.rs#audio_command` |
+| 選軌與語音進度介面 | `src/gui_files.rs#audio_import_page` |
+| 模型參數與請求 | `src/model.rs#ModelTuning` `src/provider.rs#complete_with_tuning` |
+| 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
+| Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
+| Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/verify.sh` |
+| 發行兩個平台 | `scripts/release.sh` |
+| 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
+| GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |
+| 程式碼索引檢查與更新 | `scripts/update-code-index.sh` |
+
+分項驗收用 `./scripts/check.sh` 加 `--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
+
+已獲完整模型實測授權時，可用 `./scripts/gpu-matrix.sh --cpu <CPU環境的bin> --cuda <CUDA環境的bin> --rocm <ROCm環境的bin> --amd-fallback <不相容AMD環境的bin>`，各硬體選項均可省略。套件、合成語音工具與驅動請先準備好。報告預設寫到 `target/GPU-matrix.md`，只含已驗證裝置與通過、失敗、未驗證狀態。個別測試的本機日誌留在 `target/gpu-matrix.*`。預期 ROCm 卻轉 CPU 時會判失敗，專用 fallback 測試才允許經檢查後轉 CPU。
 
 ## 補翻導覽
 
@@ -37,7 +60,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 手改最後一句後是否送審 | `src/gui_edit.rs` 的 `manual_review_after_save` 和 `save_editor`，接到 `src/gui_review.rs` 的 `start_full_review` |
 | 如何重現與排查 | `examples/mock.rs` 控制回覆，`scripts/gui-repair-smoke.sh` 操作視窗，`scripts/gui-assertions.sh` 核對事件。看[回歸案例](references/回歸案例.md#未翻句與審校失敗同時出現) |
 
-索引驗證用 `search_graph(project="subtitle-crew", name_pattern="^recoverable_translation_error$")`，應只命中本庫 `src/engine.rs`。缺索引時從本庫根目錄執行 `codebase-memory-mcp cli index_repository --repo_path "$PWD" --name subtitle-crew`。根目錄不符時先核對專案對應，保留其他專案。圖上缺漏的呼叫直接查來源。
+索引用 `./scripts/update-code-index.sh --check` 檢查。缺索引或來源過期時執行 `./scripts/update-code-index.sh`。本機已啟用 `.githooks` 時提交後會自動更新。索引根目錄與本庫不同時保留既有專案，圖上缺漏的呼叫直接查來源。
 
 先跑 `cargo test --locked --offline --lib smart_retries_only_failed_cue_after_progress`，再跑 `./scripts/gui-repair-smoke.sh`。審查時確認自動處理不要求多按一次，停下來時有可行的選擇，補齊前後都保有原本的品質檢查。
 

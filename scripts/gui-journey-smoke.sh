@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source scripts/gui-assertions.sh
+source scripts/gui-probe.sh
 export SUBTRANS_JOURNEY_SMOKE=1
 cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/journey.log" 2>&1 &
 app=$!
-trap 'kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
+gui_probe_start "$SMOKE_LOG" "$SMOKE_LOG/journey.log" "${0##*/}"
+trap 'gui_probe_exit "$?"; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
 wait_event() {
-    local event=$1 count=${2:-1} deadline=$((SECONDS + 40))
-    local found
-    while :; do
-        found=$(gui_event_count "$SMOKE_LOG/journey.log" "$event") || exit 1
-        (( found >= count )) && break
-        kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/journey.log" >&2; exit 1; }
-        if (( SECONDS >= deadline )); then printf 'Timed out waiting for %s\n' "$event" >&2; exit 1; fi
-        sleep .2
-    done
+    gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 40))"
 }
 for n in {1..150}; do
     window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -44,6 +38,7 @@ capture_frame() {
 }
 capture() {
     local name=$1
+    gui_probe_capture "$name"
     capture_frame "$name" 1200x760 ""
     xdotool windowsize "$window" 980 660
     capture_frame "$name" 980x660 -small
@@ -137,6 +132,7 @@ home_count=$(grep -cF 'SMOKE_JOURNEY home' "$SMOKE_LOG/journey.log")
 xdotool mousemove --window "$window" 1120 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS close'
 wait_event 'SMOKE_JOURNEY home' "$((home_count + 1))"
+[[ ${GUI_SETTINGS_ONLY:-} != 1 ]] || exit 0
 capture home-v11
 xdotool mousemove --window "$window" 200 538 click 1
 wait_event 'SMOKE_JOURNEY ready'

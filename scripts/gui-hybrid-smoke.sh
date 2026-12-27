@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/gui-assertions.sh
+source scripts/gui-probe.sh
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_HYBRID_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$HYBRID_PORT/v1/chat/completions"
@@ -9,17 +10,10 @@ if [[ ${1:-} == --inside ]]; then
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
     LD_PRELOAD="$HYBRID_TMP/redirect.so" cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$HYBRID_LOG/app.log" 2>&1 &
     app=$!
-    trap 'kill "$app" 2>/dev/null || true; if [[ -f "$HYBRID_TMP/child.pid" ]]; then kill -- -$(cat "$HYBRID_TMP/child.pid") 2>/dev/null || true; fi' EXIT
+    gui_probe_start "$HYBRID_LOG" "$HYBRID_LOG/app.log" "${0##*/}"
+    trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true; if [[ -f "$HYBRID_TMP/child.pid" ]]; then kill -- -$(cat "$HYBRID_TMP/child.pid") 2>/dev/null || true; fi' EXIT
     wait_event() {
-        local event=$1 deadline=$((SECONDS + 60))
-        local found
-        while :; do
-            found=$(gui_event_count "$HYBRID_LOG/app.log" "$event") || exit 1
-            (( found > 0 )) && break
-            kill -0 "$app" 2>/dev/null || { cat "$HYBRID_LOG/app.log" >&2; exit 1; }
-            (( SECONDS < deadline )) || { printf '等待事件逾時：%s\n' "$event" >&2; exit 1; }
-            sleep .2
-        done
+        gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 60))"
     }
     for n in {1..300}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -31,6 +25,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
     capture() {
         local name=$1
+        gui_probe_capture "$name"
         sleep 1
         ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$HYBRID_LOG/$name.png"
         xdotool windowsize "$window" 980 660
