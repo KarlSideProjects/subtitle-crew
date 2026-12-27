@@ -17,6 +17,6 @@ GitHub Actions 在 Windows Server 2022 使用 v0.1.0 已發行且核對過雜湊
 
 ## 依賴來源
 
-安裝工具使用的 Visual C++ 14.44 執行庫來自 `https://repo.anaconda.com/pkgs/main/`，micromamba 和程式依賴來自 `https://conda.anaconda.org/conda-forge/`。安裝器先核對臨時用 VC 執行庫和 micromamba 兩份壓縮檔的 SHA-256，再由 micromamba 依 `runtime.lock` 的固定網址及 SHA-256 建立環境。安裝期間用 `subst` 暫時指向本機安裝目錄，避免解壓縮程式讀錯中文路徑，結束時解除。快取保留在本機。清單更新會建立新目錄，驗證成功後才更新捷徑。
+安裝工具使用的 Visual C++ 14.44 執行庫來自 `https://repo.anaconda.com/pkgs/main/`，micromamba 和程式依賴來自 `https://conda.anaconda.org/conda-forge/`。安裝器從 NuGet 取得暫用的 7-Zip，先核對這三份壓縮檔的 SHA-256，再由 micromamba 依 `runtime.lock` 的固定網址及 SHA-256 建立環境。安裝期間用 `subst` 暫時指向本機安裝目錄，避免解壓縮程式讀錯中文路徑，結束時解除。快取保留在本機。清單更新會建立新目錄，驗證成功後才更新捷徑。
 
 更新清單時用 micromamba 對 conda-forge 的 win-64 平台解析 `python=3.13 tesseract=5.5.1 libcurl ffmpeg`，輸出含 SHA-256 的 explicit 清單。保留 libcurl，這版 Tesseract 啟動會用到它。換版後須重跑驗收，確認中文路徑可實際產生 TSV，不能只看版本或字庫列表。

@@ -108,8 +108,8 @@ Copy-Item -LiteralPath "$PSScriptRoot\scripts\screen_cards.py" -Destination "$ho
 Copy-Item -LiteralPath "$PSScriptRoot\subtitle-crew.exe" -Destination $exe -Force
 Copy-Item -LiteralPath "$PSScriptRoot\LICENSE" -Destination $homeDir -Force
 $desktop = if ($TestInstall) { $base } else { [Environment]::GetFolderPath('DesktopDirectory') }
-$link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop '字幕小隊.lnk'))
-$link.TargetPath = $exe
-$link.WorkingDirectory = $homeDir
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\字幕小隊.lnk")
+$link.TargetPath = "$exe"
+$link.WorkingDirectory = "$homeDir"
 $link.Save()
 if (!$TestInstall) { Start-Process -FilePath $exe -WorkingDirectory $homeDir }

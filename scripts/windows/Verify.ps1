@@ -12,7 +12,7 @@ $previous = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $test.FullName
     Expand-Archive -LiteralPath $zip -DestinationPath "$test/package"
-    $link = "$test/SubtitleCrew/字幕小隊.lnk"
+    $link = "$test\SubtitleCrew\字幕小隊.lnk"
     foreach ($step in '初次安裝','修復','重裝') {
         & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $link)) { throw "$step 失敗" }
