@@ -40,6 +40,10 @@ jobs:
           test "$(gh release view "$TAG" --json isDraft,targetCommitish --jq 'select(.isDraft) | .targetCommitish')" = "$GITHUB_SHA"
           gh release download "$TAG" --pattern "$PACKAGE" --pattern "$PACKAGE.sha256" --dir target
           cd target
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            gh release download "$TAG" --pattern "SubtitleCrew-Linux-x64.deb" --pattern "SubtitleCrew-Linux-x64.deb.sha256"
+            sha256sum --strict -c SubtitleCrew-Linux-x64.deb.sha256
+          fi
           sha256sum -c "$PACKAGE.sha256"
       - name: Windows installation and fallback
         if: runner.os == 'Windows'
@@ -52,5 +56,5 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth dbus-x11 x11-utils mesa-vulkan-drivers libvulkan1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libgcc-s1 ffmpeg zenity tesseract-ocr tesseract-ocr-eng fonts-noto-cjk python3-venv
-          ./scripts/linux/verify.sh --with-asr
+          sudo apt-get install -y ./target/SubtitleCrew-Linux-x64.deb xvfb xauth dbus-x11 x11-utils desktop-file-utils libglib2.0-bin
+          TEST_INSTALLED_DEB=1 ./scripts/linux/verify.sh --with-asr

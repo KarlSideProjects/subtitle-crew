@@ -41,7 +41,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 模型參數與請求 | `src/model.rs#ModelTuning` `src/provider.rs#complete_with_tuning` |
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
 | Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
-| Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/verify.sh` |
+| Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/deb-launch.sh` `scripts/linux/verify.sh` |
 | 發行兩個平台 | `scripts/release.sh` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |

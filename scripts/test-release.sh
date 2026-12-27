@@ -37,11 +37,12 @@ MOCK
 cat >bin/build <<'MOCK'
 #!/bin/bash
 cd target
-for p in SubtitleCrew-Linux-x64.tar.gz SubtitleCrew-Windows-x64.zip; do
+for p in SubtitleCrew-Linux-x64.tar.gz SubtitleCrew-Linux-x64.deb SubtitleCrew-Windows-x64.zip; do
     echo binary >"$p"
     sha256sum "$p" >"$p.sha256"
 done
 if [[ $CASE == hash ]]; then echo broken >>SubtitleCrew-Windows-x64.zip; fi
+if [[ $CASE == debhash ]]; then echo broken >>SubtitleCrew-Linux-x64.deb; fi
 MOCK
 chmod +x bin/*
 ln -s build bin/pwsh
@@ -49,7 +50,7 @@ ln -s ../../bin/build scripts/linux/build.sh
 for p in bin/cargo scripts/check.sh scripts/test-check.sh scripts/linux/verify.sh; do ln -s /bin/true "$p"; done
 echo 'echo report >target/GPU-matrix.md' >scripts/gpu-matrix.sh
 chmod +x scripts/gpu-matrix.sh
-for CASE in version hash ci packages success; do
+for CASE in version hash debhash ci packages success; do
     export CASE
     rm -f published draft actions
     version=v1.2.3

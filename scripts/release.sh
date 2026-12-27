@@ -34,8 +34,8 @@ cargo rustc --locked --offline --release --bin subtitle-crew -- "${linux_flags[@
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 cargo xwin build --locked --offline --release --target x86_64-pc-windows-msvc --bin subtitle-crew
 pwsh -NoProfile -File scripts/windows/Build.ps1 -CrossBuilt
-files=(SubtitleCrew-Windows-x64.zip{,.sha256} SubtitleCrew-Linux-x64.tar.gz{,.sha256} GPU-matrix.md)
-(cd target && sha256sum --strict -c SubtitleCrew-{Windows-x64.zip,Linux-x64.tar.gz}.sha256)
+files=(SubtitleCrew-Windows-x64.zip{,.sha256} SubtitleCrew-Linux-x64.tar.gz{,.sha256} SubtitleCrew-Linux-x64.deb{,.sha256} GPU-matrix.md)
+(cd target && sha256sum --strict -c SubtitleCrew-{Windows-x64.zip,Linux-x64.tar.gz,Linux-x64.deb}.sha256)
 check_source
 draft=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null || true)
 if [[ -n $draft ]]; then

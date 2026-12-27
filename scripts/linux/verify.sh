@@ -31,6 +31,63 @@ export SUBTITLE_CREW_ASR_DEVICE=cpu
 mkdir -pm 700 -- "$XDG_RUNTIME_DIR"
 app="$XDG_DATA_HOME/SubtitleCrew"
 desktop="$XDG_DATA_HOME/applications/subtitle-crew.desktop"
+deb=SubtitleCrew-Linux-x64.deb
+(cd target && sha256sum --strict -c "$deb.sha256")
+test "$(dpkg-deb -f "target/$deb" Package)" = subtitle-crew
+test "$(dpkg-deb -f "target/$deb" Architecture)" = amd64
+test "$(dpkg-deb -f "target/$deb" Version)" = "$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)"
+dpkg-deb -x "target/$deb" "$scratch/deb"
+usr="$scratch/deb/usr"
+entry=share/applications/org.karlsideprojects.SubtitleCrew.desktop
+cmp "$executable" "$usr/lib/subtitle-crew/subtitle-crew"
+cmp assets/logo.png "$usr/share/icons/hicolor/512x512/apps/subtitle-crew.png"
+grep -Fx 'Exec=/usr/bin/subtitle-crew %f' "$usr/$entry"
+grep -Fx 'Terminal=false' "$usr/$entry"
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$usr/$entry"; fi
+if [[ ${TEST_INSTALLED_DEB:-0} == 1 ]]; then
+    cmp "$usr/$entry" "/usr/$entry"
+    cmp "$usr/lib/subtitle-crew/launch" /usr/bin/subtitle-crew
+    timeout 900s dbus-run-session -- xvfb-run -a bash -s -- "/usr/$entry" "$app" <<'INNER'
+set -eu
+unset WAYLAND_DISPLAY
+export GDK_BACKEND=x11 XDG_SESSION_TYPE=x11
+gio launch "$1"
+until xwininfo -root -tree | grep -q '字幕小隊.*1200x760'; do
+    sleep 1
+done
+test -x "$2/asr/bin/python3"
+test -s "$2/asr-install.sha256"
+INNER
+fi
+
+# 在解包副本模擬斷線、略過、重試與再次啟動，避免碰到使用者的安裝。
+(
+    export XDG_DATA_HOME="$scratch/模擬 安裝"
+    export PATH="$usr/bin:$PATH"
+    lib="$usr/lib/subtitle-crew"
+    cat >"$lib/install-asr.sh" <<'MOCK'
+echo attempt >>"$1/attempts"
+[[ $(wc -l <"$1/attempts") -ge 3 ]] || exit 1
+mkdir -p "$1/asr/bin"
+ln -s /usr/bin/python3 "$1/asr/bin/python3"
+MOCK
+    cat >"$usr/bin/zenity" <<'MOCK'
+#!/bin/bash
+case $1 in
+    --progress) cat >/dev/null ;;
+    --question) [[ ${RETRY:-0} == 1 ]] ;;
+    *) exit 2 ;;
+esac
+MOCK
+    printf '#!/bin/bash\necho "$1" >>"$XDG_DATA_HOME/opened"\n' >"$lib/subtitle-crew"
+    chmod +x "$usr/bin/zenity"
+    timeout 10s "$usr/bin/subtitle-crew" 略過
+    test ! -e "$XDG_DATA_HOME/SubtitleCrew/asr-install.sha256"
+    RETRY=1 timeout 10s "$usr/bin/subtitle-crew" 重試
+    timeout 10s "$usr/bin/subtitle-crew" 再開
+    test "$(wc -l <"$XDG_DATA_HOME/SubtitleCrew/attempts")" = 3
+    diff <(printf '%s\n' 略過 重試 再開) "$XDG_DATA_HOME/opened"
+)
 bash "$package/Install.sh" --skip-system-tools "${asr[@]}"
 cmp "$package/target/release/subtitle-crew" "$app/target/release/subtitle-crew"
 cmp "$package/assets/logo.png" "$XDG_DATA_HOME/icons/hicolor/512x512/apps/subtitle-crew.png"

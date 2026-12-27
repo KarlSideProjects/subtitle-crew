@@ -116,18 +116,11 @@
 
 ### Linux x64 一鍵安裝
 
-[下載 Linux 安裝包](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Linux-x64.tar.gz) · [SHA-256 校驗檔](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Linux-x64.tar.gz.sha256)
+1. [下載 Linux 雙擊安裝版（.deb）](https://github.com/KarlSideProjects/subtitle-crew/releases/latest/download/SubtitleCrew-Linux-x64.deb)，適用於 Ubuntu 24.04 以上的 x64 桌面。
+2. 雙擊下載的檔案，在軟體中心按「安裝」，依系統提示輸入密碼。若開啟的是壓縮檔管理員，請按右鍵選「開啟方式」，改用「應用程式中心」或「軟體安裝」。
+3. 從應用程式選單開啟「字幕小隊（系統版）」。首次啟動會連網準備語音辨識工具，下載失敗可重試或先開啟程式。
 
-適用 Ubuntu 24.04 和具備 glibc 2.39 以上、Vulkan 驅動的相容 Debian 系桌面。下載兩個檔案後在同一目錄執行下列指令。
-
-```bash
-sha256sum -c SubtitleCrew-Linux-x64.tar.gz.sha256 &&
-tar -xzf SubtitleCrew-Linux-x64.tar.gz &&
-cd SubtitleCrew-Linux-x64 &&
-./Install.sh
-```
-
-之後從應用程式選單開啟「字幕小隊」。安裝器會透過外部套件來源取得依賴。請參閱 [Linux 安裝與更新](scripts/linux/README.md)。
+全程不需輸入指令。其他安裝方式與更新說明見 [Linux 安裝指南](scripts/linux/README.md)。
 
 ### Linux 從原始碼啟動
 
