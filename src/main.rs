@@ -2831,8 +2831,10 @@ impl Studio {
                     })
                     .ok();
                 }
-                if next == Err(std::sync::mpsc::TryRecvError::Disconnected) {
-                    break;
+                match next {
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(80))
@@ -3018,6 +3020,12 @@ impl Studio {
                             if matches!(action, "export" | "export_draft") {
                                 this.track_menu = false;
                                 this.draft_prompt = false;
+                            }
+                            #[cfg(test)]
+                            if matches!(action, "save" | "export_draft" | "original")
+                                && smoke_endpoint().is_some()
+                            {
+                                eprintln!("SMOKE_SAVED {action}");
                             }
                             if action == "export" {
                                 this.output_path = output_receiver.try_recv().ok();

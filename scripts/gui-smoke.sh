@@ -161,7 +161,7 @@ if [[ ${1:-} == --inside ]]; then
     wait_event 'SMOKE_FINAL_RESUME Passed 1'
     sleep .5
     xdotool mousemove --window "$window" 245 636 click 1
-    for n in {1..100}; do [[ -f "$SMOKE_TMP/review.json" ]] && break; sleep .2; done
+    wait_event 'SMOKE_SAVED save'
     python3 - "$SMOKE_TMP/review.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as file:
@@ -173,11 +173,12 @@ PY
     xdotool mousemove --window "$window" 125 146 click 1
     wait_event 'SMOKE_FINAL_FILTER pending 1'
     xdotool mousemove --window "$window" 345 636 click 1
-    for n in {1..100}; do [[ -f "$SMOKE_TMP/export.srt" ]] && break; sleep .2; done
+    wait_event 'SMOKE_SAVED export_draft'
     test -f "$SMOKE_TMP/export.srt"
     grep -q 'Edited translation revised' "$SMOKE_TMP/export.srt"
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/export.srt"
     xdotool mousemove --window "$window" 55 636 click 1
+    wait_event 'SMOKE_FINAL_BACK workbench' 2
     xdotool windowsize "$window" 980 660
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"
