@@ -104,7 +104,11 @@
 
 更新時請先關閉字幕小隊，解壓縮新版後雙擊 **Install.cmd**。安裝器會檢查工具，先移除舊版程式，再安裝新版並更新桌面圖示。專案與可用的工具會保留，不用先手動刪除安裝目錄。
 
-安裝器會自動檢查 NVIDIA 顯卡和驅動。符合條件時會從 PyTorch 官方 CDN 多下載約 2.59 或 2.87 GB 的 CUDA 加速套件，不用另裝 CUDA Toolkit。沒有相容顯卡、加速套件下載失敗或 CUDA 測試未通過時，會使用 CPU。更新顯卡驅動後可重跑 **Install.cmd**。
+安裝器會檢查顯卡並從外部來源下載相容的加速套件。更新顯卡驅動後請重跑 **Install.cmd**。
+
+- **AMD**　Windows 11 支援部分 [Radeon 顯卡](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.2.1/docs/compatibility/compatibilityrad/windows/windows_compatibility.html) 和 [Ryzen AI 內顯](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.2.1/docs/compatibility/compatibilityryz/windows/windows_compatibility.html)。請使用 [ROCm 7.2.1 相容驅動](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.2.1/docs/install/installrad/windows/install-pytorch.html)。相容的電腦會額外下載約 2.25 GB 的 AMD 元件，另裝在獨立目錄，與其他裝置共用語音模型。
+- **NVIDIA**　相容顯卡從 PyTorch 官方 CDN 下載約 2.59 或 2.87 GB 的 CUDA 加速套件，不用另裝 CUDA Toolkit。
+- **CPU**　沒有可用的 GPU 或加速套件安裝失敗時，仍可在本機聽寫。
 
 基本工具約 462 MB。使用語音辨識時建議預留 16 GB 系統記憶體和至少 8 GB 磁碟空間，安裝 GPU 版建議預留 20 GB 磁碟空間。工具包含 FFmpeg、FFprobe、FFplay、PyTorch、Python、Tesseract、英文辨識資料、Visual C++ 執行庫及相依套件。安裝在 `%LOCALAPPDATA%\SubtitleCrew`，不需要管理員權限。移除時先關閉程式，刪除桌面捷徑和安裝目錄即可，請保留自己另存的專案。
 
@@ -169,8 +173,8 @@ Rust 格式有差異時，腳本會在寫回測試和編譯前停止。執行 `c
 
 影片完全沒有內嵌字幕時，程式會列出各音軌的語言、名稱和預設標記。若原音、配音和導演講評分在不同音軌，請點選想聽寫的那一條。只有一條也要點選才會開始。這一步會產生帶時間碼的原文字幕。請先核對前幾句，再開始翻譯或另存原文。想換音軌時，請先儲存進度，再重新開啟影片。
 
-- Windows 安裝包會裝好語音辨識工具。Linux 可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。Linux 使用支援 CUDA 12.8 的 NVIDIA 顯卡時，可將上方網址的 `/cpu` 改為 `/cu128`。在同一環境啟動字幕小隊。
-- 進度會顯示 NVIDIA GPU 或 CPU。若 GPU 記憶體不足或加速失敗，會自動用 CPU 從頭辨識同一條音軌。這項加速只用於語音辨識，翻譯仍由你設定的模型服務執行。
+- Windows 安裝包會裝好語音辨識工具。Linux 可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。Linux 使用支援 CUDA 12.8 的 NVIDIA 顯卡時，可將上方網址的 `/cpu` 改為 `/cu128`。Linux 使用相容 AMD GPU 時，請安裝與驅動相符的 PyTorch 和 torchaudio ROCm 版。在同一環境啟動字幕小隊。
+- 選音軌後，程式會實際測試 GPU 運算，畫面會顯示檢測中、AMD GPU（ROCm）、NVIDIA GPU 或 CPU。若 GPU 顯存不足或加速失敗，會改試其他可用環境，最後用 CPU 從頭辨識同一條音軌。完成後在音軌旁可查看最後使用的裝置。這項加速只用於語音辨識，翻譯仍由你設定的模型服務執行。
 - 第一次選音軌會從 Hugging Face 下載約 4.3 GB 的 [Cohere Transcribe 2 完整模型](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)，檢查 SHA-256 後留在本機。下載中斷可重選音軌續傳。每小時音訊另需約 115 MB 暫存空間。語音辨識不會上傳影片或音訊，之後翻譯會使用你設定的模型服務。
 - 支援中文、英文、日文、韓文、越南文、阿拉伯文、德文、希臘文、西班牙文、法文、義大利文、荷蘭文、波蘭文和葡萄牙文。優先使用音軌的語言標記，沒有可用標記時由模型判斷。其他語言建議匯入 SRT。
 - 沒有音軌、只有圖片字幕或字幕格式不支援時，請改開外掛 SRT。辨識結果可能聽錯人名、漏聽或誤認背景音，請校對後再使用。

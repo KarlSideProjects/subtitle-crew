@@ -378,9 +378,7 @@ ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f la
 cat > "$SMOKE_TMP/bin/cohere-test-cli" <<'COHERE'
 #!/usr/bin/env python3
 import json, os, pathlib, struct, sys, time, wave
-def show(stage, done, total, **details):
-    snapshot = dict(stage=stage, done=done, total=total, **details)
-    pathlib.Path("asr-live.json").write_text(json.dumps(snapshot))
+def wait_capture(stage):
     captured = pathlib.Path(os.environ["SMOKE_LOG"]) / (stage + "-captured")
     for _ in range(300):
         if captured.exists():
@@ -388,16 +386,29 @@ def show(stage, done, total, **details):
         time.sleep(.1)
     raise TimeoutError(stage)
 
+def show(stage, done, total, **details):
+    snapshot = dict(stage=stage, done=done, total=total, **details)
+    pathlib.Path("asr-live.json").write_text(json.dumps(snapshot))
+
 if sys.argv[1:] == ["prepare", "jpn"]:
     show("download", 1750000000, 4300000000)
+    wait_capture("download")
     sys.exit(0)
 assert sys.argv[1:] == ["transcribe", "jpn"]
 with wave.open("audio.wav") as wav:
     assert (wav.getframerate(), wav.getnchannels()) == (16000, 1)
     samples = struct.unpack("<16000h", wav.readframes(16000))
 assert 879 <= sum(a < 0 <= b for a, b in zip(samples, samples[1:])) <= 881
-pathlib.Path("asr-device.txt").write_text("cuda")
+device = pathlib.Path("asr-device.txt")
+device.write_text("probe")
+wait_capture("probe")
+device.write_text("rocm")
 show("speech", 1200, 2000, cues=1, latest="Second audio track")
+wait_capture("speech")
+show("speech", 0, 2000, cues=0, latest="")
+device.write_text("cpu-fallback")
+wait_capture("fallback")
+show("speech", 2000, 2000, cues=1, latest="Second audio track")
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
 COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"

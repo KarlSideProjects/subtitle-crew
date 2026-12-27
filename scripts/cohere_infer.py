@@ -93,28 +93,30 @@ def timestamp(seconds):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
 
 
-def select_cuda(torch):
+def select_gpu(torch):
     if not torch.cuda.is_available():
-        return False
+        return None
     count = torch.cuda.device_count()
-    if count > 1:
-        for index in range(count):
-            try:
-                sample = torch.ones((4, 4), device=f"cuda:{index}")
-                if (sample @ sample).sum().item() == 64:
-                    torch.cuda.set_device(index)
-                    return True
-            except (RuntimeError, AssertionError):
-                continue
-        raise RuntimeError("沒有 NVIDIA GPU 通過 CUDA 運算檢查")
-    return count == 1
+    for index in range(count):
+        try:
+            sample = torch.ones((4, 4), device=f"cuda:{index}")
+            if (sample @ sample).sum().item() == 64:
+                torch.cuda.set_device(index)
+                return "rocm" if torch.version.hip else "cuda"
+        except (RuntimeError, AssertionError):
+            continue
+    if count:
+        raise RuntimeError("沒有 GPU 通過運算檢查")
+    return None
 
 
-def transcribe_on_device(model_dir, audio, srt, language, device, progress, live):
+def transcribe_on_device(model_dir, audio, srt, language, backend, progress, live):
     import numpy as np
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
+    # PyTorch exposes ROCm devices through the same API as CUDA.
+    device = "cpu" if backend == "cpu" else "cuda"
     dtype = (
         torch.bfloat16
         if device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
@@ -126,10 +128,11 @@ def transcribe_on_device(model_dir, audio, srt, language, device, progress, live
     ).to(device)
     model.eval()
     if device == "cuda":
-        progress("cuda")
+        progress(backend)
     cue_count = 0
     latest = ""
-    with torch.inference_mode(), srt.open("w", encoding="utf-8", newline="\n") as output:
+    partial = srt.with_suffix(".srt.part")
+    with torch.inference_mode(), partial.open("w", encoding="utf-8", newline="\n") as output:
         for offset, samples in pcm_chunks(audio, np):
             if samples.any():
                 inputs = processor.apply_transcription_request(samples, language=language).to(device, dtype=dtype)
@@ -144,12 +147,11 @@ def transcribe_on_device(model_dir, audio, srt, language, device, progress, live
                         cue_count += 1
                         output.write(f"{cue_count}\n{timestamp(start)} --> {timestamp(end)}\n{latest}\n\n")
             live(round(audio.tell() * 1000 / RATE), cue_count, latest)
+    partial.replace(srt)
     return cue_count
 
 
-def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None, live=lambda _: None):
-    import torch
-
+def transcribe(model_dir, wav, srt, language=None, *, mode="auto", progress=lambda _: None, live=lambda _: None):
     language = model_language(language)
     with wave.open(str(wav), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (RATE, 1, 2):
@@ -160,22 +162,34 @@ def transcribe(model_dir, wav, srt, language=None, *, progress=lambda _: None, l
             if total:
                 live({"stage": "speech", "done": done, "total": total, "cues": cues, "latest": latest})
 
+        srt.unlink(missing_ok=True)
         update(0, 0, "")
-        retry_cpu = False
+        if mode == "cpu":
+            progress("cpu-fallback")
+            return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress, update)
+
+        progress("probe")
+        import torch
+
         try:
-            if select_cuda(torch):
-                return transcribe_on_device(model_dir, audio, srt, language, "cuda", progress, update)
+            if backend := select_gpu(torch):
+                return transcribe_on_device(model_dir, audio, srt, language, backend, progress, update)
         except (RuntimeError, AssertionError):
-            retry_cpu = True
-        if retry_cpu:
-            update(0, 0, "")
-            # The CUDA traceback must be released before reclaiming the model's memory.
-            gc.collect()
-            try:
-                torch.cuda.empty_cache()
-            except (RuntimeError, AssertionError):
-                pass
-            srt.unlink(missing_ok=True)
-            audio.rewind()
-        progress("cpu-fallback" if retry_cpu else "cpu")
+            if mode == "gpu":
+                raise
+        else:
+            if mode == "gpu":
+                raise RuntimeError("找不到可用的 GPU")
+            progress("cpu")
+            return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress, update)
+
+        # The GPU traceback must be released before reclaiming the model's memory.
+        update(0, 0, "")
+        gc.collect()
+        try:
+            torch.cuda.empty_cache()
+        except (RuntimeError, AssertionError):
+            pass
+        audio.rewind()
+        progress("cpu-fallback")
         return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress, update)

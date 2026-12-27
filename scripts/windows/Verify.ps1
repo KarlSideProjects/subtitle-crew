@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$SkipWindow)
+param([switch]$SkipWindow, [switch]$FullAmd)
 $ErrorActionPreference = 'Stop'
 $zip = (Resolve-Path "$PSScriptRoot/../../target/SubtitleCrew-Windows-x64.zip").Path
 if ((Get-FileHash $zip).Hash -ne ((Get-Content "$zip.sha256") -split ' ')[0]) {
@@ -14,6 +14,23 @@ try {
     Expand-Archive -LiteralPath $zip -DestinationPath "$test/package"
     $installer = "$test/package/Install.ps1"
     $installerText = Get-Content -LiteralPath $installer -Raw
+    $amdHelper = "$test/package/InstallAmd.ps1"
+    . $amdHelper
+    $gpu = [PSCustomObject]@{
+        Name = 'AMD Radeon RX 9070 XT'
+        PNPDeviceID = 'PCI\VEN_1002&DEV_7550'
+        DriverVersion = '32.0.23027.2005'
+        ConfigManagerErrorCode = 0
+    }
+    if (!(Test-AmdCandidate 26100 1 @($gpu) @()) -or
+        (Test-AmdCandidate 19045 1 @($gpu) @()) -or
+        (Test-AmdCandidate 26100 3 @($gpu) @())) { throw 'AMD GPU 或 Windows 版本判斷有誤' }
+    $gpu.DriverVersion = '32.0.23025.1000'
+    if (Test-AmdCandidate 26100 1 @($gpu) @()) { throw '不應用舊驅動安裝 AMD ROCm' }
+    $gpu.DriverVersion = '32.0.23027.2005'
+    $gpu.Name = 'AMD Radeon(TM) 890M Graphics'
+    if (!(Test-AmdCandidate 26100 1 @($gpu) @('AMD Ryzen AI 9 HX 370 w/ Radeon 890M Graphics')) -or
+        (Test-AmdCandidate 26100 1 @($gpu) @('AMD Ryzen 7 7840HS'))) { throw 'AMD Ryzen AI GPU 判斷有誤' }
     $parseTokens = $null
     $parseErrors = $null
     $installerAst = [System.Management.Automation.Language.Parser]::ParseInput($installerText, [ref]$parseTokens, [ref]$parseErrors)
@@ -98,6 +115,36 @@ try {
         if ($exitCode -or ($result -join "`n") -notlike '*NVIDIA GPU 加速工具安裝或驗證失敗*') { throw 'CUDA 安裝失敗後未切回 CPU' }
         & $python -I -c 'import torch, torchaudio; assert torch.version.cuda is None; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1'
         if ($LASTEXITCODE) { throw '未恢復完整的 CPU 辨識套件' }
+    }
+    if (!(Test-Path -LiteralPath "$dir/amd/ready")) {
+        # Inject a candidate in the isolated package. Hosted Windows runners have no ROCm device.
+        $forcedAmd = $installerText.Replace('$amdPending = Get-AmdCandidate $build', '$amdPending = $true')
+        if ($forcedAmd -eq $installerText) { throw '未注入 AMD 測試設備' }
+        Set-Content -LiteralPath $installer -Value $forcedAmd -Encoding UTF8
+        if ($FullAmd) {
+            $helperText = Get-Content -LiteralPath $amdHelper -Raw
+            $probeText = $helperText.Replace('for index in range(torch.cuda.device_count()):',
+                "print('AMD_COHERE_IMPORTS_OK')`r`nfor index in range(torch.cuda.device_count()):")
+            if ($probeText -eq $helperText) { throw '未啟用 AMD 匯入驗收' }
+            Set-Content -LiteralPath $amdHelper -Value $probeText -Encoding UTF8
+        } else {
+            # Exercise the downloaded Python and its pip without fetching gigabytes on every CI run.
+            'invalid-requirement==invalid==version' |
+                Set-Content -LiteralPath "$test/package/asr-amd.lock" -Encoding ASCII
+        }
+        $cpuHash = (Get-FileHash -LiteralPath $python).Hash
+        $result = & $powershell -NoProfile -ExecutionPolicy Bypass -File $installer -TestInstall 3>&1
+        $exitCode = $LASTEXITCODE
+        $result | Write-Host
+        $output = $result -join "`n"
+        if ($exitCode -or $output -notlike '*AMD GPU 的 Python 3.12 執行環境已就緒*' -or
+            $output -notlike '*AMD ROCm 加速工具安裝或驗證失敗*' -or
+            (Test-Path -LiteralPath "$dir/amd/ready") -or (Get-FileHash -LiteralPath $python).Hash -ne $cpuHash) {
+            throw 'AMD 工具失敗時未保留原辨識環境'
+        }
+        if ($FullAmd -and $output -notlike '*AMD_COHERE_IMPORTS_OK*') { throw 'AMD ROCm 或 Cohere 匯入失敗' }
+        & $python -I -c 'import torch, torchaudio; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1'
+        if ($LASTEXITCODE) { throw 'AMD 安裝後原辨識工具無法啟動' }
     }
     & "$dir\runtime\Library\bin\ffmpeg.exe" -v error -f lavfi -i color=white:s=640x240:d=2 -c:v mpeg4 "$test\影片.mp4"
     if ($LASTEXITCODE) { throw '無法建立合成影片' }

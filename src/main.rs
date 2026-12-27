@@ -2806,6 +2806,10 @@ impl Studio {
                         for label in next.into_iter().chain(updates.try_iter()) {
                             if let Some(audio) = &mut this.audio_import {
                                 audio.advance(label);
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_ASR_DEVICE {label}");
+                                }
                             }
                             this.flow.log(label);
                             this.flow.dialog = Some((station, label));
@@ -2850,7 +2854,11 @@ impl Studio {
                 {
                     return;
                 }
-                this.flow.dialog = None;
+                let last_device = this
+                    .flow
+                    .dialog
+                    .take()
+                    .and_then(|(_, label)| asr::device_name(label));
                 let audio = this.audio_import.take();
                 let audio_cancelled = audio.is_some() && audio_cancel.load(Ordering::Relaxed);
                 if let Ok(Some(saved)) = saved_receiver.try_recv() {
@@ -2874,6 +2882,11 @@ impl Studio {
                         {
                             this.undo = Some(this.project.clone());
                             this.project = project;
+                            if let (Some(_), Some(device), Some(track)) =
+                                (&audio, last_device, &mut this.project.asr_track)
+                            {
+                                *track = format!("{device} · {track}");
+                            }
                             this.preview_cache.invalidate();
                             if matches!(action, "open" | "import" | "video" | "track") {
                                 this.original_path = original_receiver.try_recv().ok();

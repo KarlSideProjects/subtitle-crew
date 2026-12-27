@@ -68,9 +68,16 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event SMOKE_ASR_LIVE_DOWNLOAD
     capture audio-download
     touch "$SMOKE_LOG/download-captured"
+    wait_event 'SMOKE_ASR_DEVICE 正在測試可用的 GPU'
+    touch "$SMOKE_LOG/probe-captured"
+    wait_event 'SMOKE_ASR_DEVICE 正在用 AMD GPU'
     wait_event SMOKE_ASR_LIVE_SPEECH
-    capture audio-cuda
+    capture audio-rocm
     touch "$SMOKE_LOG/speech-captured"
+    wait_event 'SMOKE_ASR_DEVICE GPU 無法完成辨識，改用 CPU 重試'
+    wait_event SMOKE_ASR_LIVE_SPEECH 2
+    capture audio-fallback
+    touch "$SMOKE_LOG/fallback-captured"
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
     capture audio-ready

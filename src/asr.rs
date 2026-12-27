@@ -14,11 +14,29 @@ use subtitle_crew::{model::Cue, srt};
 const CANCELLED: &str = "已取消語音辨識";
 const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
 const DOWNLOAD: &str = "Cohere 模型下載或校驗失敗，請檢查網路和磁碟空間後重選音軌";
-const GPU: &str = "正在用 NVIDIA GPU 辨識所選音軌";
-const CPU: &str = "正在用 CPU 辨識所選音軌";
-const CPU_FALLBACK: &str = "NVIDIA GPU 無法完成辨識，改用 CPU 重試";
+const PROBE: &str = "正在測試可用的 GPU";
+const NVIDIA: &str = "正在用 NVIDIA GPU 辨識所選音軌";
+const AMD: &str = "正在用 AMD GPU（ROCm）辨識所選音軌";
+const CPU: &str = "沒有可用的 GPU，改用 CPU 辨識所選音軌";
+const CPU_FALLBACK: &str = "GPU 無法完成辨識，改用 CPU 重試";
+const AMD_RETRY: &str = "AMD GPU 無法完成辨識，正在切換辨識裝置";
+const AMD_FALLBACK: &str = "AMD GPU 無法完成辨識，改用 CPU 重試";
+const LIVE_FILE: &str = "asr-live.json";
+const DEVICE_FILE: &str = "asr-device.txt";
+const SRT_FILE: &str = "speech.srt";
 pub const EXTRACT: &str = "擷取所選音軌";
 pub const PREPARE_SPEECH: &str = "正在準備本機語音辨識";
+
+pub fn device_name(label: &str) -> Option<&'static str> {
+    match label {
+        NVIDIA => Some("NVIDIA GPU"),
+        AMD => Some("AMD GPU"),
+        CPU => Some("CPU"),
+        CPU_FALLBACK => Some("GPU 失敗後改用 CPU"),
+        AMD_FALLBACK => Some("AMD GPU 失敗後改用 CPU"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(tag = "stage", rename_all = "lowercase")]
@@ -36,7 +54,7 @@ pub enum Live {
 }
 
 fn live_updates<'a>(work: &Path, live: &'a Sender<Live>, speech: bool) -> impl FnMut() + 'a {
-    let path = work.join("asr-live.json");
+    let path = work.join(LIVE_FILE);
     let mut previous = None;
     move || {
         let Ok(bytes) = fs::read(&path) else {
@@ -91,10 +109,22 @@ fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, Stri
     let (mut cmd, script) = {
         let exe = std::env::current_exe().map_err(|_| SPACE)?;
         let root = exe.parent().ok_or(SPACE)?;
-        (
-            dependencies::command(root.join("runtime/python.exe")),
-            root.join("scripts/cohere_asr.py"),
-        )
+        let cmd = if action == "transcribe-gpu" {
+            let runtime = root.join("runtime");
+            let runtime_bin = runtime.join("Library").join("bin");
+            let amd = root.join("amd");
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(amd.clone()).chain(
+                std::env::split_paths(&inherited)
+                    .filter(|path| path != &runtime && path != &runtime_bin),
+            );
+            let mut cmd = dependencies::command(amd.join("python.exe"));
+            cmd.env("PATH", std::env::join_paths(paths).map_err(|_| SPACE)?);
+            cmd
+        } else {
+            dependencies::command(root.join("runtime/python.exe"))
+        };
+        (cmd, root.join("scripts/cohere_asr.py"))
     };
     #[cfg(not(windows))]
     let (mut cmd, script) = {
@@ -141,7 +171,11 @@ fn run(
             let _ = child.wait();
             return Err(CANCELLED.into());
         }
-        let status = child.try_wait().map_err(|_| error)?;
+        let status = child.try_wait().map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            error
+        })?;
         poll();
         if let Some(status) = status {
             if status.code() == Some(2) {
@@ -157,18 +191,19 @@ fn run(
     }
 }
 
-fn recognize(
+fn recognition_attempt(
     work: &Path,
     mut cli: Command,
     cancel: &AtomicBool,
     progress: &Sender<&'static str>,
     live: &Sender<Live>,
-) -> Result<Vec<Cue>, String> {
+    cpu_fallback: Option<&'static str>,
+) -> (Result<(), String>, Option<&'static str>) {
     cli.current_dir(work);
-    let device_file = work.join("asr-device.txt");
+    let device_file = work.join(DEVICE_FILE);
     let mut previous = None;
     let mut poll_live = live_updates(work, live, true);
-    run(
+    let result = run(
         &mut cli,
         cancel,
         "Cohere 語音辨識失敗，請確認記憶體充足及音軌可播放，或改用外掛 SRT",
@@ -178,9 +213,11 @@ fn recognize(
                 return;
             };
             let status = match device.trim() {
-                "cuda" => GPU,
-                "cpu" => CPU,
-                "cpu-fallback" => CPU_FALLBACK,
+                "probe" => PROBE,
+                "cuda" => NVIDIA,
+                "rocm" => AMD,
+                "cpu" => cpu_fallback.unwrap_or(CPU),
+                "cpu-fallback" => cpu_fallback.unwrap_or(CPU_FALLBACK),
                 _ => return,
             };
             if previous != Some(status) {
@@ -188,9 +225,81 @@ fn recognize(
                 let _ = progress.send(status);
             }
         },
-    )?;
+    );
+    (result, previous)
+}
+
+fn reset_recognition(work: &Path, live: &Sender<Live>) -> Result<(), String> {
+    let total =
+        fs::read(work.join(LIVE_FILE)).ok().and_then(|bytes| {
+            match serde_json::from_slice::<Live>(&bytes) {
+                Ok(Live::Speech { total, .. }) if total > 0 => Some(total),
+                _ => None,
+            }
+        });
+    if let Some(total) = total {
+        let _ = live.send(Live::Speech {
+            done: 0,
+            total,
+            cues: 0,
+            latest: String::new(),
+        });
+    }
+    for name in [
+        SRT_FILE,
+        "speech.srt.part",
+        DEVICE_FILE,
+        LIVE_FILE,
+        "asr-live.tmp",
+    ] {
+        match fs::remove_file(work.join(name)) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(SPACE.into()),
+        }
+    }
+    Ok(())
+}
+
+fn recognize(
+    work: &Path,
+    cli: Command,
+    amd: Option<Command>,
+    cpu: impl FnOnce() -> Result<Command, String>,
+    cancel: &AtomicBool,
+    progress: &Sender<&'static str>,
+    live: &Sender<Live>,
+) -> Result<Vec<Cue>, String> {
+    let mut fallback = None;
+    if let Some(amd) = amd {
+        let (result, _) = recognition_attempt(work, amd, cancel, progress, live, None);
+        check(cancel)?;
+        if result.is_ok() {
+            return recognized_cues(work);
+        }
+        reset_recognition(work, live)?;
+        let _ = progress.send(AMD_RETRY);
+        fallback = Some(AMD_FALLBACK);
+    }
+    let (result, device) = recognition_attempt(work, cli, cancel, progress, live, fallback);
     check(cancel)?;
-    let text = fs::read_to_string(work.join("speech.srt")).map_err(|_| "語音辨識未產生字幕檔")?;
+    if result.is_err() && matches!(device, Some(PROBE | NVIDIA | AMD)) {
+        reset_recognition(work, live)?;
+        let fallback = if device == Some(AMD) {
+            AMD_FALLBACK
+        } else {
+            CPU_FALLBACK
+        };
+        recognition_attempt(work, cpu()?, cancel, progress, live, Some(fallback)).0?;
+    } else {
+        result?;
+    }
+    check(cancel)?;
+    recognized_cues(work)
+}
+
+fn recognized_cues(work: &Path) -> Result<Vec<Cue>, String> {
+    let text = fs::read_to_string(work.join(SRT_FILE)).map_err(|_| "語音辨識未產生字幕檔")?;
     let mut cues = srt::parse(&text).map_err(|_| "語音辨識產生的字幕格式有誤")?;
     for cue in &mut cues {
         cue.original = cue.original.trim().to_owned();
@@ -237,9 +346,22 @@ pub fn transcribe(
         || {},
     )?;
     let _ = progress.send(PREPARE_SPEECH);
+    #[cfg(windows)]
+    let amd = {
+        let exe = std::env::current_exe().map_err(|_| SPACE)?;
+        let root = exe.parent().ok_or(SPACE)?;
+        root.join("amd/ready")
+            .is_file()
+            .then(|| recognizer(work.path(), "transcribe-gpu", language))
+            .transpose()?
+    };
+    #[cfg(not(windows))]
+    let amd = None;
     recognize(
         work.path(),
         recognizer(work.path(), "transcribe", language)?,
+        amd,
+        || recognizer(work.path(), "transcribe-cpu", language),
         cancel,
         progress,
         live,
@@ -249,6 +371,13 @@ pub fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-ec", script, "mock"]);
+        cmd
+    }
 
     #[test]
     #[ignore = "需先授權使用完整 Cohere 模型與合成語音"]
@@ -272,8 +401,9 @@ mod tests {
         assert_eq!(done, total);
         assert!(count > 0 && !latest.trim().is_empty());
         let device = match rx.try_iter().last() {
-            Some(GPU) => "cuda",
-            Some(CPU | CPU_FALLBACK) => "cpu",
+            Some(NVIDIA) => "cuda",
+            Some(AMD) => "rocm",
+            Some(CPU | CPU_FALLBACK | AMD_FALLBACK) => "cpu",
             progress => panic!("缺少辨識裝置進度，最後收到 {progress:?}"),
         };
         println!("Cohere 辨識裝置為 {device}");
@@ -300,9 +430,15 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (live, _live_rx) = std::sync::mpsc::channel();
         let simulate = |script: &str| {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-ec", script, "mock"]);
-            recognize(dir.path(), cmd, &cancel, &tx, &live)
+            recognize(
+                dir.path(),
+                shell(script),
+                None,
+                || panic!("未進入 GPU"),
+                &cancel,
+                &tx,
+                &live,
+            )
         };
         let cues =
             simulate(r#"printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#)
@@ -325,6 +461,108 @@ mod tests {
             });
             assert_eq!(simulate("exec sleep 10").unwrap_err(), CANCELLED);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amd_native_failure_restarts_with_clean_files_and_reports_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (live, live_rx) = std::sync::mpsc::channel();
+        let amd = shell(
+            r#"
+            echo rocm > asr-device.txt
+            echo old > speech.srt
+            echo part > speech.srt.part
+            printf '{"stage":"speech","done":500,"total":2000,"cues":1,"latest":"old"}' > asr-live.json
+            echo part > asr-live.tmp
+            kill -KILL $$
+        "#,
+        );
+        let base = shell(
+            r#"
+            for name in asr-device.txt asr-live.json asr-live.tmp speech.srt speech.srt.part; do
+                test ! -e "$name"
+            done
+            echo cpu > asr-device.txt
+            printf '1\n00:00:01,200 --> 00:00:02,500\n fresh \n\n' > speech.srt
+        "#,
+        );
+        let cues = recognize(
+            dir.path(),
+            base,
+            Some(amd),
+            || panic!("已使用 CPU"),
+            &AtomicBool::new(false),
+            &tx,
+            &live,
+        )
+        .unwrap();
+        assert_eq!(cues[0].original, "fresh");
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [AMD, AMD_RETRY, AMD_FALLBACK]
+        );
+        assert_eq!(
+            live_rx.try_iter().last(),
+            Some(Live::Speech {
+                done: 0,
+                total: 2000,
+                cues: 0,
+                latest: String::new()
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_native_gpu_failure_once_with_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (live, _) = std::sync::mpsc::channel();
+        let cues = recognize(
+            dir.path(), shell("echo probe > asr-device.txt; kill -KILL $$"), None,
+            || Ok(shell(r#"echo cpu > asr-device.txt; printf '1\n00:00:00,000 --> 00:00:01,000\n Hello \n\n' > speech.srt"#)),
+            &AtomicBool::new(false), &tx, &live,
+        ).unwrap();
+        assert_eq!(cues[0].original, "Hello");
+        assert_eq!(rx.try_iter().next(), Some(PROBE));
+        assert_eq!(rx.try_iter().last(), Some(CPU_FALLBACK));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amd_no_dialogue_or_cancel_does_not_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (live, _) = std::sync::mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let run = |script| {
+            recognize(
+                dir.path(),
+                shell("echo cpu > asr-device.txt; exit 1"),
+                Some(shell(script)),
+                || panic!("不應重試"),
+                &cancel,
+                &tx,
+                &live,
+            )
+        };
+        assert!(run("echo rocm > asr-device.txt; : > speech.srt")
+            .unwrap_err()
+            .contains("未辨識出對白"));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [AMD]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(
+                run("echo rocm > asr-device.txt; exec sleep 10").unwrap_err(),
+                CANCELLED
+            );
+        });
+        assert!(rx.try_iter().all(|label| label == AMD));
     }
 
     #[test]

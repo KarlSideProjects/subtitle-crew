@@ -106,13 +106,14 @@ if __name__ == "__main__":
     live = live_reporter()
     if action == "prepare":
         prepare(root, live)
-    elif action == "transcribe":
+    elif action in {"transcribe", "transcribe-gpu", "transcribe-cpu"}:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from cohere_infer import transcribe
         transcribe(
             root, Path("audio.wav"), Path("speech.srt"), language or None,
+            mode=action.removeprefix("transcribe").lstrip("-") or "auto",
             progress=lambda device: Path("asr-device.txt").write_text(device, encoding="ascii"),
             live=live,
         )

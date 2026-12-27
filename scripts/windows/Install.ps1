@@ -2,12 +2,15 @@
 param([switch]$TestInstall)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber) -as [int] -lt 19041) {
+$build = (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber) -as [int]
+if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or $build -lt 19041) {
     throw '需要 x64 Windows 10 2004 以上版本或 Windows 11。'
 }
 $base = Join-Path $env:LOCALAPPDATA 'SubtitleCrew'
 $lock = Join-Path $PSScriptRoot 'runtime.lock'
 $asrLock = Join-Path $PSScriptRoot 'asr-wheels.lock'
+$amdLock = Join-Path $PSScriptRoot 'asr-amd.lock'
+. "$PSScriptRoot\InstallAmd.ps1"
 $fingerprint = (Get-FileHash -LiteralPath $lock).Hash + (Get-FileHash -LiteralPath $asrLock).Hash
 $id = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($fingerprint)))).Hash.Substring(0,12)
 $homeDir = Join-Path $base $id
@@ -77,7 +80,22 @@ if (Test-Path -LiteralPath "$runtime\python.exe") {
     try { $installedVariant = Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
 }
 $cuda = Get-CudaVariant
-if (!$ready -or ($cuda -and $cuda -ne $installedVariant)) {
+$amdPending = Get-AmdCandidate $build
+if ($amdPending) {
+    try {
+        $amdFingerprint = (Get-FileHash -LiteralPath $amdLock).Hash
+        if (Test-Link "$homeDir\amd") { throw 'AMD 工具目錄不可使用連結' }
+        $marker = "$homeDir\amd\ready"
+        if ((Test-Path -LiteralPath $marker -PathType Leaf) -and (Get-Content -LiteralPath $marker) -eq $amdFingerprint) {
+            Test-AmdRuntime "$homeDir\amd"
+            $amdPending = $false
+        }
+    } catch {
+        Write-Host '將重新檢查 AMD ROCm 工具。'
+    }
+}
+$cudaPending = $cuda -and $cuda -ne $installedVariant
+if (!$ready -or $cudaPending -or $amdPending) {
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
     $drive = $null
     try {
@@ -182,9 +200,24 @@ raise SystemExit(1)
                 }
             }
         }
+        if ($amdPending) {
+            try { Install-AmdRuntime } catch {
+                Write-Warning "AMD ROCm 加速工具安裝或驗證失敗，將沿用現有語音辨識工具。$($_.Exception.Message)"
+            }
+        }
+    } catch {
+        if (!$drive -and $ready -and !$cudaPending) {
+            Write-Warning "無法為 AMD 加速工具配置暫時磁碟代號，將沿用現有語音辨識工具。$($_.Exception.Message)"
+        } else { throw }
     } finally {
-        if ($drive) { & "$env:SystemRoot\System32\subst.exe" $drive /D }
-        Remove-Item -LiteralPath $temp.FullName -Recurse -Force
+        try {
+            $cleanup = if ($drive) { "$drive\$($temp.Name)" } else { $temp.FullName }
+            Remove-Item -LiteralPath $cleanup -Recurse -Force
+        } catch {
+            Write-Warning "暫存工具無法完全清除。$($_.Exception.Message)"
+        } finally {
+            if ($drive) { & "$env:SystemRoot\System32\subst.exe" $drive /D }
+        }
     }
 }
 Write-Host '正在安裝字幕小隊與桌面捷徑…'

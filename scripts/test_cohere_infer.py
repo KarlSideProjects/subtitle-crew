@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from cohere_asr import download, live_reporter, prepare
 from cohere_infer import (
-    RATE, model_language, select_cuda, subtitle_cues, timestamp, transcribe, transcribe_on_device,
+    RATE, model_language, select_gpu, subtitle_cues, timestamp, transcribe, transcribe_on_device,
 )
 
 
@@ -138,14 +138,18 @@ class CohereInferenceTests(unittest.TestCase):
             with patch.dict("sys.modules", modules), self.assertRaisesRegex(ValueError, "16 kHz"):
                 transcribe(root, wav, root / "sub.srt")
 
-    def test_cuda_selection_and_cpu_retry(self):
-        for scenario, devices, events in [
-            ("no GPU", ["cpu"], ["cpu"]),
-            ("GPU works", ["cuda"], ["cuda"]),
-            ("probe fails", ["cpu"], ["cpu-fallback"]),
-            ("GPU fails mid-audio", ["cuda", "cpu"], ["cuda", "cpu-fallback"]),
+    def test_gpu_selection_and_cpu_retry(self):
+        for scenario, mode, devices, events in [
+            ("no GPU", "auto", ["cpu"], ["probe", "cpu"]),
+            ("NVIDIA", "auto", ["cuda"], ["probe", "cuda"]),
+            ("AMD", "gpu", ["rocm"], ["probe", "rocm"]),
+            ("probe fails", "auto", ["cpu"], ["probe", "cpu-fallback"]),
+            ("GPU fails mid-audio", "auto", ["cuda", "cpu"], ["probe", "cuda", "cpu-fallback"]),
+            ("GPU fails mid-audio", "gpu", ["cuda"], ["probe", "cuda"]),
+            ("no GPU", "gpu", [], ["probe"]),
+            ("forced CPU", "cpu", ["cpu"], ["cpu-fallback"]),
         ]:
-            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(scenario=scenario, mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 wav, srt = root / "audio.wav", root / "sub.srt"
                 audio_data = b"\x01\x00" * 32
@@ -158,19 +162,26 @@ class CohereInferenceTests(unittest.TestCase):
                 if scenario == "probe fails":
                     cuda.is_available.side_effect = RuntimeError("CUDA driver unavailable")
                     cuda.empty_cache.side_effect = RuntimeError("CUDA driver unavailable")
+                sample = MagicMock()
+                sample.__matmul__.return_value.sum.return_value.item.return_value = 64
+                torch = Mock(
+                    cuda=cuda, ones=Mock(return_value=sample),
+                    version=SimpleNamespace(hip="7.2" if scenario == "AMD" else None),
+                )
                 actual_devices = []
                 actual_events = []
                 live_events = []
+                srt.write_text("stale", encoding="utf-8")
 
                 def infer(_model_dir, audio, output, language, device, progress, live):
                     actual_devices.append(device)
                     self.assertEqual(language, "en")
                     self.assertEqual(audio.readframes(32), audio_data)
                     self.assertFalse(output.exists())
-                    if device == "cuda":
+                    if device != "cpu":
                         progress(device)
                         if scenario == "GPU fails mid-audio":
-                            output.write_text("incomplete", encoding="utf-8")
+                            output.with_suffix(".srt.part").write_text("incomplete", encoding="utf-8")
                             live(1, 1, "partial")
                             raise RuntimeError("CUDA out of memory")
                     output.write_text(device, encoding="utf-8")
@@ -178,63 +189,83 @@ class CohereInferenceTests(unittest.TestCase):
                     return 1
 
                 with (
-                    patch.dict("sys.modules", {"torch": SimpleNamespace(cuda=cuda)}),
+                    patch.dict("sys.modules", {"torch": torch}),
                     patch("cohere_infer.transcribe_on_device", side_effect=infer),
                 ):
-                    self.assertEqual(
-                        transcribe(root, wav, srt, "eng", progress=actual_events.append, live=live_events.append), 1,
-                    )
+                    fails = mode == "gpu" and scenario != "AMD"
+                    with self.assertRaises(RuntimeError) if fails else nullcontext():
+                        self.assertEqual(transcribe(
+                            root, wav, srt, "eng", mode=mode, progress=actual_events.append, live=live_events.append,
+                        ), 1)
                 self.assertEqual(actual_devices, devices)
                 self.assertEqual(actual_events, events)
-                self.assertEqual(srt.read_text("utf-8"), devices[-1])
-                self.assertEqual(cuda.empty_cache.call_count, int("cpu-fallback" in events))
+                if fails:
+                    self.assertFalse(srt.exists())
+                else:
+                    self.assertEqual(srt.read_text("utf-8"), devices[-1])
+                retry = mode == "auto" and "cpu-fallback" in events
+                self.assertEqual(cuda.empty_cache.call_count, int(retry))
+                if mode == "cpu":
+                    cuda.is_available.assert_not_called()
+                if scenario == "AMD":
+                    torch.ones.assert_called_once_with((4, 4), device="cuda:0")
                 snapshots = [(0, 0, "")]
                 if scenario == "GPU fails mid-audio":
                     snapshots.append((1, 1, "partial"))
-                if "cpu-fallback" in events:
+                if retry:
                     snapshots.append((0, 0, ""))
-                snapshots.append((2, 1, "complete"))
+                if not fails:
+                    snapshots.append((2, 1, "complete"))
                 self.assertEqual(live_events, [
                     {"stage": "speech", "done": done, "total": 2, "cues": cues, "latest": latest}
                     for done, cues, latest in snapshots
                 ])
 
-    def test_selects_first_gpu_that_passes_cuda_math(self):
+    def test_selects_first_gpu_that_passes_matrix_multiplication(self):
         torch = Mock()
+        torch.version.hip = None
         torch.cuda.is_available.return_value = True
         torch.cuda.device_count.return_value = 3
         bad_math, good_math = MagicMock(), MagicMock()
         bad_math.__matmul__.return_value.sum.return_value.item.return_value = 0
         good_math.__matmul__.return_value.sum.return_value.item.return_value = 64
         torch.ones.side_effect = [RuntimeError("unsupported device"), bad_math, good_math]
-        self.assertTrue(select_cuda(torch))
+        self.assertEqual(select_gpu(torch), "cuda")
         self.assertEqual(torch.ones.call_args_list, [
             call((4, 4), device=f"cuda:{index}") for index in range(3)
         ])
         torch.cuda.set_device.assert_called_once_with(2)
         torch.cuda.set_device.reset_mock()
         torch.ones.side_effect = RuntimeError("unsupported device")
-        with self.assertRaisesRegex(RuntimeError, "CUDA"):
-            select_cuda(torch)
+        with self.assertRaisesRegex(RuntimeError, "GPU"):
+            select_gpu(torch)
         torch.cuda.set_device.assert_not_called()
 
-    def test_cpu_inference_does_not_reselect_cuda(self):
-        torch = Mock(float32=object(), inference_mode=nullcontext)
-        torch.cuda.is_available.return_value = True
-        transformers = Mock()
-        modules = {"numpy": Mock(), "torch": torch, "transformers": transformers}
-        with tempfile.TemporaryDirectory() as directory, patch.dict("sys.modules", modules):
-            root = Path(directory)
-            audio = Mock()
-            audio.tell.return_value = audio.getnframes.return_value = 0
-            events = []
-            self.assertEqual(
-                transcribe_on_device(root, audio, root / "sub.srt", None, "cpu", events.append, Mock()), 0,
-            )
-            model_loader = transformers.AutoModelForSpeechSeq2Seq.from_pretrained
-            self.assertIs(model_loader.call_args.kwargs["dtype"], torch.float32)
-            model_loader.return_value.to.assert_called_once_with("cpu")
-            self.assertEqual(events, [])
+    def test_selected_backend_controls_device_and_empty_srt_is_successful(self):
+        for backend, device, events in [("cpu", "cpu", []), ("rocm", "cuda", ["rocm"])]:
+            torch = Mock(float32=object(), bfloat16=object(), inference_mode=nullcontext)
+            torch.cuda.is_available.return_value = True
+            torch.cuda.is_bf16_supported.return_value = True
+            transformers = Mock()
+            modules = {"numpy": Mock(), "torch": torch, "transformers": transformers}
+            with (
+                self.subTest(backend=backend), tempfile.TemporaryDirectory() as directory,
+                patch.dict("sys.modules", modules),
+            ):
+                root = Path(directory)
+                audio = Mock()
+                audio.tell.return_value = audio.getnframes.return_value = 0
+                actual_events = []
+                output = root / "sub.srt"
+                self.assertEqual(
+                    transcribe_on_device(root, audio, output, None, backend, actual_events.append, Mock()), 0,
+                )
+                model_loader = transformers.AutoModelForSpeechSeq2Seq.from_pretrained
+                self.assertIs(model_loader.call_args.kwargs["dtype"], torch.float32 if device == "cpu" else torch.bfloat16)
+                model_loader.return_value.to.assert_called_once_with(device)
+                self.assertEqual(actual_events, events)
+                self.assertEqual(output.read_bytes(), b"")
+                self.assertFalse(output.with_suffix(".srt.part").exists())
 
     def test_speech_progress_includes_empty_results_and_silence(self):
         torch = Mock(float32=object(), inference_mode=nullcontext)

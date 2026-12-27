@@ -28,6 +28,10 @@ GitHub Actions 在 Windows Server 2022 驗收。發佈時直接下載該版 ZIP 
 
 安裝時以 NVIDIA 驅動提供的 `nvidia-smi.exe` 讀取驅動版本和 GPU 運算能力，再由 `Select-CudaVariant` 選擇 `asr-cu126.lock`（約 2.59 GB）或 `asr-cu128.lock`（約 2.87 GB）。只下載其中一組 PyTorch 與 torchaudio，所有套件都固定網址及 SHA-256。安裝後實測 CUDA 矩陣運算，失敗時檢查並還原 CPU 版。沒有相容顯卡的全新安裝只下載 CPU 版。驅動更新或下載中斷可再執行 Install.cmd。
 
-在 NVIDIA 實機驗收時，確認安裝器通過運算檢查，選取合成影片第二軌後畫面顯示 NVIDIA GPU。關閉程式，設 `$env:CUDA_VISIBLE_DEVICES='-1'` 後從同一個 PowerShell 啟動主程式，應改顯示 CPU，字幕仍對應第二軌。一般 Windows CI 只測 CPU 安裝和模擬硬體判斷。
+在 NVIDIA 實機驗收時，確認安裝器通過運算檢查，選取合成影片第二軌後畫面顯示 NVIDIA GPU。關閉程式，設 `$env:CUDA_VISIBLE_DEVICES='-1'` 後從同一個 PowerShell 啟動主程式，應改顯示 CPU，字幕仍對應第二軌。
+
+Windows 11 偵測到相容的 Radeon 或 Ryzen AI 和驅動時，會從 NuGet、PyPI 與 AMD 下載約 2.25 GB 的 Python 3.12 和 ROCm 7.2.1 元件，雜湊見 InstallAmd.ps1、asr-amd.lock 與 asr-wheels.lock。安裝器在獨立的 amd 目錄驗證 Cohere 模組、時間對齊和 GPU 矩陣運算，成功才建立 ready 標記。更新驅動後可重跑 Install.cmd。
+
+推送時 Windows CI 用 Verify.ps1 -SkipWindow -FullAmd 模擬相容顯卡，下載整套 AMD 元件，驗證匯入、時間對齊和無 GPU 時保留原環境。發行時改測套件安裝中斷的情境。實機請用合成影片選第二軌，確認顯示 AMD GPU，再關閉程式，設定 `$env:HIP_VISIBLE_DEVICES='-1'` 重開，確認仍能透過其他裝置完成同一軌辨識。
 
 使用者選擇音軌時才會下載 [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。權重、分詞器與設定的版本、大小及 SHA-256 見 `scripts/cohere-model.json`。快取在 `%LOCALAPPDATA%\SubtitleCrew\asr\cohere-transcribe-2.0`，跨版本重用。下載中斷會保留 `.part`，下次要求續傳。驗證成功後才改為正式檔名。每次辨識的 WAV 和 SRT 使用獨立暫存目錄，工作結束時清理。Windows 自動驗收不下載模型。

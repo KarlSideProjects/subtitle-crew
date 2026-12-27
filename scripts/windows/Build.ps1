@@ -40,12 +40,30 @@ try {
         }
         $path
     }
+    $amdLock = "$PSScriptRoot/asr-amd.lock"
+    $amdPackages = @(Get-Content $amdLock | Where-Object { $_ -notmatch '^#' })
+    foreach ($pattern in @(
+        'rocm-7\.2\.1\.tar\.gz'
+        'rocm_sdk_core-7\.2\.1-py3-none-win_amd64\.whl'
+        'rocm_sdk_devel-7\.2\.1-py3-none-win_amd64\.whl'
+        'rocm_sdk_libraries_custom-7\.2\.1-py3-none-win_amd64\.whl'
+        'torch-2\.9\.1%2Brocm7\.2\.1-cp312-cp312-win_amd64\.whl'
+        'torchaudio-2\.9\.1%2Brocm7\.2\.1-cp312-cp312-win_amd64\.whl'
+    )) {
+        if (!($amdPackages -cmatch "^https://repo\.radeon\.com/rocm/windows/rocm-rel-7\.2\.1/$pattern#sha256=[a-f0-9]{64}$")) {
+            throw 'AMD ROCm 清單缺少已驗證的官方套件。'
+        }
+    }
+    if ($amdPackages | Where-Object {
+        $_ -cnotmatch '^https://(?:repo\.radeon\.com/rocm/windows/rocm-rel-7\.2\.1/[\w.%+-]+\.(?:whl|tar\.gz)|files\.pythonhosted\.org/packages/[a-f0-9/]+/[\w.%-]+-cp312-cp312-win_amd64\.whl)#sha256=[a-f0-9]{64}$'
+    }) { throw 'AMD ROCm 清單包含未驗證的來源或雜湊。' }
     $null = [scriptblock]::Create((Get-Content "$PSScriptRoot/Install.ps1" -Raw))
+    $null = [scriptblock]::Create((Get-Content "$PSScriptRoot/InstallAmd.ps1" -Raw))
     $stage = New-Item -ItemType Directory -Path "target/$([guid]::NewGuid())"
     try {
         New-Item -ItemType Directory -Path "$stage/scripts" | Out-Null
         Copy-Item $binary, 'assets/logo.ico', 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock", "$PSScriptRoot/asr-wheels.lock" -Destination $stage
-        Copy-Item $cudaLocks -Destination $stage
+        Copy-Item ($cudaLocks + $amdLock + "$PSScriptRoot/InstallAmd.ps1") -Destination $stage
         Copy-Item scripts/screen_cards.py, scripts/cohere_asr.py, scripts/cohere_infer.py, scripts/cohere-model.json -Destination "$stage/scripts"
         $zip = Join-Path (Resolve-Path target) 'SubtitleCrew-Windows-x64.zip'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
