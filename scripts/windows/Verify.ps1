@@ -23,7 +23,8 @@ try {
     foreach ($step in '初次安裝','修復語音辨識工具','修復影片工具','重裝') {
         & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
         if ($LASTEXITCODE) { throw "$step 失敗" }
-        $id = (Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12)
+        $fingerprint = (Get-FileHash "$test/package/runtime.lock").Hash + (Get-FileHash "$test/package/asr-wheels.lock").Hash
+        $id = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($fingerprint)))).Hash.Substring(0,12)
         $dir = "$test\SubtitleCrew\$id"
         $exe = "$dir\subtitle-crew.exe"
         foreach ($obsolete in $legacy, "$old\subtitle-crew.exe", "$old\scripts\screen_cards.py") {
@@ -40,6 +41,11 @@ try {
         if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$test/package/subtitle-crew.exe").Hash) {
             throw '捷徑目標與本次建置不符。'
         }
+        foreach ($file in 'cohere_asr.py','cohere_infer.py','cohere-model.json') {
+            if ((Get-FileHash "$dir/scripts/$file").Hash -ne (Get-FileHash "$test/package/scripts/$file").Hash) {
+                throw "安裝後 $file 內容不符"
+            }
+        }
         if ($step -eq '初次安裝') {
             # Force a failure after replacing the executable. The previous copy must return.
             Set-Content -LiteralPath $exe -Value 'previous'
@@ -50,7 +56,7 @@ try {
                 ) -Wait -PassThru -RedirectStandardError "$test\expected-error.log"
                 if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous') { throw '安裝失敗未還原舊版' }
             } finally { $handle.Dispose() }
-            Remove-Item -LiteralPath "$dir/runtime/Library/bin/whisper-cli.exe"
+            Remove-Item -LiteralPath "$dir/runtime/Lib/site-packages/torchaudio/functional/__init__.py"
         }
         if ($step -eq '修復語音辨識工具') {
             Remove-Item -LiteralPath "$dir/runtime/Library/bin/ffprobe.exe"

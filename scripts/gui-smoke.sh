@@ -374,18 +374,19 @@ mkdir -p "$SMOKE_LOG/asr"
 ffmpeg -v error -f lavfi -i color=s=320x240:d=2 -f lavfi -i sine=f=330:d=2 -f lavfi -i sine=f=880:d=2 \
     -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
     -c:v mpeg4 -c:a pcm_s16le "$SMOKE_TMP/雙音軌.mkv"
-cat > "$SMOKE_TMP/bin/whisper-cli" <<'WHISPER'
+cat > "$SMOKE_TMP/bin/cohere-test-cli" <<'COHERE'
 #!/usr/bin/env python3
 import pathlib, struct, sys, wave
-if sys.argv[1:] == ["--help"]:
+if sys.argv[1:] == ["prepare", "jpn"]:
     sys.exit(0)
+assert sys.argv[1:] == ["transcribe", "jpn"]
 with wave.open("audio.wav") as wav:
     assert (wav.getframerate(), wav.getnchannels()) == (16000, 1)
     samples = struct.unpack("<16000h", wav.readframes(16000))
 assert 879 <= sum(a < 0 <= b for a, b in zip(samples, samples[1:])) <= 881
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
-WHISPER
-chmod +x "$SMOKE_TMP/bin/whisper-cli"
+COHERE
+chmod +x "$SMOKE_TMP/bin/cohere-test-cli"
 SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
     timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 mkdir -p "$SMOKE_LOG/legacy"

@@ -4,7 +4,7 @@ on:
     types: [published]
   push:
     branches: [main, 'fix/windows-*']
-    paths: ['assets/logo.ico', 'scripts/windows/**', 'scripts/screen_cards.py', '.github/workflows/windows-installer.yml']
+    paths: ['assets/logo.ico', 'scripts/windows/**', 'scripts/screen_cards.py', 'scripts/cohere*', '.github/workflows/windows-installer.yml']
 permissions:
   contents: read
 jobs:

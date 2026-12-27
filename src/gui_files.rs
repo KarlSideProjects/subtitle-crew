@@ -168,7 +168,7 @@ impl Studio {
                                     .when(choosing, |panel| {
                                         panel
                                             .child("這部影片沒有內嵌字幕。點選音軌後，就會在這台電腦產生字幕。")
-                                            .child(div().text_sm().child("首次會下載約 148 MB 的 Whisper 多語模型。影片和音訊留在本機。"))
+                                            .child(div().text_sm().child("首次下載 Cohere Transcribe 2 約 4.3 GB。支援中、英、日等 14 種語言，影音留在本機。"))
                                             .child(tracks)
                                     })
                                     .when_some(audio.selected.clone(), |panel, selected| panel.child(selected))

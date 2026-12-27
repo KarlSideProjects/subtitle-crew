@@ -7,7 +7,9 @@ if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or (Ge
 }
 $base = Join-Path $env:LOCALAPPDATA 'SubtitleCrew'
 $lock = Join-Path $PSScriptRoot 'runtime.lock'
-$id = (Get-FileHash -LiteralPath $lock).Hash.Substring(0,12)
+$asrLock = Join-Path $PSScriptRoot 'asr-wheels.lock'
+$fingerprint = (Get-FileHash -LiteralPath $lock).Hash + (Get-FileHash -LiteralPath $asrLock).Hash
+$id = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($fingerprint)))).Hash.Substring(0,12)
 $homeDir = Join-Path $base $id
 $runtime = Join-Path $homeDir 'runtime'
 $bin = Join-Path $runtime 'Library\bin'
@@ -22,14 +24,14 @@ function Test-Runtime {
         & "$bin\$tool.exe" -version | Out-Null
         if ($LASTEXITCODE) { throw "$tool 無法啟動" }
     }
-    & "$bin\whisper-cli.exe" --version | Out-Null
-    if ($LASTEXITCODE) { throw 'Whisper 語音辨識工具無法啟動' }
     Push-Location -LiteralPath $runtime
     try { $langs = & "$bin\tesseract.exe" --list-langs }
     finally { Pop-Location }
     if ($LASTEXITCODE -or $langs -notcontains 'eng') { throw '缺少英文 OCR 字庫' }
     & "$runtime\python.exe" -I -c 'import ssl, urllib.request, csv, concurrent.futures, subprocess'
     if ($LASTEXITCODE) { throw 'Python 無法啟動' }
+    & "$runtime\python.exe" -I -c "import torch, numpy; from torchaudio.functional import forced_align, merge_tokens; from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq; from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2ForConditionalGeneration; assert torch.version.cuda is None"
+    if ($LASTEXITCODE) { throw 'Cohere 語音辨識工具無法啟動' }
 }
 
 if (Get-Process -Name subtitle-crew -ErrorAction SilentlyContinue) {
@@ -45,7 +47,7 @@ if (Test-Path -LiteralPath "$runtime\python.exe") {
     try { Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
 }
 if (!$ready) {
-    Write-Host '正在從 conda-forge 下載影片、字卡和語音辨識工具，首次約 296 MB。若中斷，請重新執行 Install.cmd。'
+    Write-Host '正在下載影片、字卡和語音辨識工具，首次約 462 MB。若中斷，請重新執行 Install.cmd。'
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
     $drive = $null
     try {
@@ -102,6 +104,11 @@ if (!$ready) {
             Get-Content -LiteralPath $log -Tail 10
             throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。錯誤紀錄位於 {1}" -f $result, $log)
         }
+        Copy-Item -LiteralPath $asrLock -Destination "$work\asr-wheels.lock"
+        $python = "$drive\$id\runtime\python.exe"
+        Write-Host '正在安裝 Cohere Transcribe 2.0 的本機 CPU 依賴…'
+        & $python -I -X utf8 -m pip --isolated --disable-pip-version-check install --progress-bar off --no-warn-script-location --no-index --only-binary=:all: --no-deps --require-hashes --force-reinstall --cache-dir "$drive\cache\pip" -r "$work\asr-wheels.lock"
+        if ($LASTEXITCODE) { throw '語音辨識依賴安裝失敗，請檢查網路及磁碟空間後重新執行 Install.cmd。' }
         Test-Runtime
     } finally {
         if ($drive) { & "$env:SystemRoot\System32\subst.exe" $drive /D }
@@ -141,7 +148,7 @@ public static class CrewLink {
 
 $desktop = if ($TestInstall) { $base } else { [Environment]::GetFolderPath('DesktopDirectory') }
 $shortcut = Join-Path $desktop '字幕小隊.lnk'
-$files = @('subtitle-crew.exe', 'scripts\screen_cards.py', 'LICENSE', 'logo.ico', 'vcruntime140.dll')
+$files = @('subtitle-crew.exe', 'scripts\screen_cards.py', 'scripts\cohere_asr.py', 'scripts\cohere_infer.py', 'scripts\cohere-model.json', 'LICENSE', 'logo.ico', 'vcruntime140.dll')
 foreach ($file in $files) {
     $source = if ($file -eq 'vcruntime140.dll') { $runtime } else { $PSScriptRoot }
     if (!(Test-Path -LiteralPath "$source\$file" -PathType Leaf)) { throw "安裝包缺少 $file，請重新解壓縮。" }

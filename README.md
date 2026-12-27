@@ -104,7 +104,7 @@
 
 更新時請先關閉字幕小隊，解壓縮新版後雙擊 **Install.cmd**。安裝器會檢查工具，先移除舊版程式，再安裝新版並更新桌面圖示。專案與可用的工具會保留，不用先手動刪除安裝目錄。
 
-安裝器從 conda-forge 等來源下載約 296 MB，建議預留 2 GB。包含 FFmpeg、FFprobe、FFplay、Whisper.cpp、Python、Tesseract、英文辨識資料、Visual C++ 執行庫及相依套件。安裝在 `%LOCALAPPDATA%\SubtitleCrew`，不需要管理員權限。移除時先關閉程式，刪除桌面捷徑和安裝目錄即可，請保留自己另存的專案。
+安裝器從 conda-forge 等來源下載約 462 MB，若要語音辨識，建議預留至少 8 GB 磁碟空間和 16 GB 系統記憶體。包含 FFmpeg、FFprobe、FFplay、PyTorch CPU 版、Python、Tesseract、英文辨識資料、Visual C++ 執行庫及相依套件。安裝在 `%LOCALAPPDATA%\SubtitleCrew`，不需要管理員權限。移除時先關閉程式，刪除桌面捷徑和安裝目錄即可，請保留自己另存的專案。
 
 翻譯請在「翻譯設定」連接模型服務。翻譯模型權重、帳號和選配的第三方 `llm-subtrans` 未隨附。Windows 使用該外掛時，請以 `SUBTRANS_CMD` 指定相容的可信任 `.exe` 絕對路徑。原始碼建置、依賴更新與實機驗收見 [Windows 封裝](scripts/windows/README.md)。
 
@@ -167,8 +167,9 @@ Rust 格式有差異時，腳本會在寫回測試和編譯前停止。執行 `c
 
 影片完全沒有內嵌字幕時，程式會列出各音軌的語言、名稱和預設標記。若原音、配音和導演講評分在不同音軌，請點選想聽寫的那一條。只有一條也要點選才會開始。這一步會產生帶時間碼的原文字幕。請先核對前幾句，再開始翻譯或另存原文。想換音軌時，請先儲存進度，再重新開啟影片。
 
-- Windows 安裝包會裝好語音辨識工具。Linux 請先安裝 whisper.cpp，確認終端機能執行 `whisper-cli --help`。
-- 第一次選音軌會從 Hugging Face 下載約 148 MB 的 Whisper Base 多語模型，檢查 SHA-256 後留在本機。每小時音訊另需約 115 MB 暫存空間。語音辨識不會上傳影片或音訊，之後翻譯會使用你設定的模型服務。
+- Windows 安裝包會裝好語音辨識工具。Linux 可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。在同一環境啟動字幕小隊。
+- 第一次選音軌會從 Hugging Face 下載約 4.3 GB 的 [Cohere Transcribe 2 完整模型](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)，檢查 SHA-256 後留在本機。下載中斷可重選音軌續傳。每小時音訊另需約 115 MB 暫存空間。語音辨識不會上傳影片或音訊，之後翻譯會使用你設定的模型服務。
+- 支援中文、英文、日文、韓文、越南文、阿拉伯文、德文、希臘文、西班牙文、法文、義大利文、荷蘭文、波蘭文和葡萄牙文。優先使用音軌的語言標記，沒有可用標記時由模型判斷。其他語言建議匯入 SRT。
 - 沒有音軌、只有圖片字幕或字幕格式不支援時，請改開外掛 SRT。辨識結果可能聽錯人名、漏聽或誤認背景音，請校對後再使用。
 
 ### 畫面字卡

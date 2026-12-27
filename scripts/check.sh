@@ -26,6 +26,7 @@ done
 python3 -B .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 python3 -B scripts/test_benchmark.py
 python3 -B scripts/test_screen_cards.py
+python3 -B scripts/test_cohere_infer.py
 python3 -B scripts/test_film_manifest.py
 python3 -B scripts/test_film_job.py
 python3 -B scripts/test_film_report.py

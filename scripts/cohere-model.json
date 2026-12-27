@@ -1,0 +1,55 @@
+{
+  "revision": "e7a14c47621a0b2f905fe22e42f601ac0e218201",
+  "files": [
+    {
+      "path": "alignment_tokenizer/tokenizer.json",
+      "size": 1639617,
+      "sha256": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+    },
+    {
+      "path": "alignment_tokenizer/tokenizer_config.json",
+      "size": 269,
+      "sha256": "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68"
+    },
+    {
+      "path": "chat_template.jinja",
+      "size": 1921,
+      "sha256": "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c"
+    },
+    {
+      "path": "config.json",
+      "size": 1938,
+      "sha256": "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 250,
+      "sha256": "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 4294823566,
+      "sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+    },
+    {
+      "path": "processor_config.json",
+      "size": 1187,
+      "sha256": "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 4086,
+      "sha256": "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 1816684,
+      "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 4238,
+      "sha256": "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3"
+    }
+  ]
+}

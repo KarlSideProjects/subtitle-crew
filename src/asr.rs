@@ -1,8 +1,6 @@
 use crate::{dependencies, video};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -13,13 +11,9 @@ use std::{
 };
 use subtitle_crew::{model::Cue, srt};
 
-const MODEL: &str = "ggml-base.bin";
-const URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin";
-const SIZE: u64 = 147_951_465;
-const HASH: &str = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe";
 const CANCELLED: &str = "已取消語音辨識";
 const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
-const DOWNLOAD: &str = "Whisper 模型下載失敗，請檢查網路後重新選擇音軌";
+const DOWNLOAD: &str = "Cohere 模型下載或校驗失敗，請檢查網路和磁碟空間後重選音軌";
 
 fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -32,7 +26,7 @@ fn cache_dir() -> Result<PathBuf, String> {
     let dir = base
         .filter(|p| p.is_absolute())
         .ok_or(SPACE)?
-        .join("SubtitleCrew/asr");
+        .join("SubtitleCrew/asr/cohere-transcribe-2.0");
     fs::create_dir_all(&dir).map_err(|_| SPACE)?;
     Ok(dir)
 }
@@ -45,76 +39,46 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn verified(
-    mut src: impl Read,
-    mut dst: impl Write,
-    size: u64,
-    hash: &str,
-    cancel: &AtomicBool,
-) -> Result<bool, String> {
-    let mut left = size;
-    let mut sha = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        check(cancel)?;
-        let n = src.read(&mut buf).map_err(|_| DOWNLOAD)?;
-        if n == 0 {
-            break;
-        }
-        let Some(rest) = left.checked_sub(n as u64) else {
-            return Ok(false);
-        };
-        left = rest;
-        sha.update(&buf[..n]);
-        dst.write_all(&buf[..n]).map_err(|_| SPACE)?;
-    }
-    Ok(left == 0
-        && sha
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            == hash)
-}
-
-fn ensure_model(
-    cache: &Path,
-    work: &Path,
-    cancel: &AtomicBool,
-    progress: &Sender<&'static str>,
-) -> Result<(), String> {
+fn recognizer(work: &Path, action: &str, language: &str) -> Result<Command, String> {
     #[cfg(test)]
     if crate::smoke_endpoint().is_some() {
-        return Ok(());
+        let mut cmd = dependencies::command("cohere-test-cli");
+        cmd.current_dir(work).args([action, language]);
+        return Ok(cmd);
     }
-    let model = cache.join(MODEL);
-    let _ = progress.send("檢查本機語音模型");
-    if let Ok(file) = File::open(&model) {
-        if verified(file, std::io::sink(), SIZE, HASH, cancel)? {
-            return Ok(());
+    #[cfg(windows)]
+    let (mut cmd, script) = {
+        let exe = std::env::current_exe().map_err(|_| SPACE)?;
+        let root = exe.parent().ok_or(SPACE)?;
+        (
+            dependencies::command(root.join("runtime/python.exe")),
+            root.join("scripts/cohere_asr.py"),
+        )
+    };
+    #[cfg(not(windows))]
+    let (mut cmd, script) = {
+        for (name, source) in [
+            ("cohere_asr.py", include_str!("../scripts/cohere_asr.py")),
+            (
+                "cohere_infer.py",
+                include_str!("../scripts/cohere_infer.py"),
+            ),
+            (
+                "cohere-model.json",
+                include_str!("../scripts/cohere-model.json"),
+            ),
+        ] {
+            fs::write(work.join(name), source).map_err(|_| SPACE)?;
         }
-    }
-    let _ = progress.send("下載 Whisper 多語模型（約 148 MB）");
-    let response = reqwest::blocking::Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(1200))
-        .build()
-        .and_then(|c| c.get(URL).send())
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| DOWNLOAD)?;
-    let part = work.join("model.part");
-    if !verified(
-        response,
-        File::create(&part).map_err(|_| SPACE)?,
-        SIZE,
-        HASH,
-        cancel,
-    )? {
-        return Err("語音模型校驗失敗，請重新選擇音軌下載".into());
-    }
-    check(cancel)?;
-    fs::rename(part, model).map_err(|_| SPACE.to_owned())
+        (dependencies::command("python3"), work.join("cohere_asr.py"))
+    };
+    cmd.current_dir(work)
+        .args(["-I", "-B", "-X", "utf8"])
+        .arg(script)
+        .arg(action)
+        .arg(work.parent().ok_or(SPACE)?)
+        .arg(language);
+    Ok(cmd)
 }
 
 fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String> {
@@ -132,6 +96,9 @@ fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String
             return Err(CANCELLED.into());
         }
         if let Some(status) = child.try_wait().map_err(|_| error)? {
+            if status.code() == Some(2) {
+                return Err("找不到 Cohere 辨識套件，請重新安裝語音工具".into());
+            }
             return if status.success() {
                 Ok(())
             } else {
@@ -143,23 +110,11 @@ fn run(cmd: &mut Command, cancel: &AtomicBool, error: &str) -> Result<(), String
 }
 
 fn recognize(work: &Path, mut cli: Command, cancel: &AtomicBool) -> Result<Vec<Cue>, String> {
-    // Relative ASCII names also work with narrow Windows builds of whisper-cli.
-    cli.current_dir(work).args([
-        "-m",
-        "../ggml-base.bin",
-        "-f",
-        "audio.wav",
-        "-l",
-        "auto",
-        "-ng",
-        "-osrt",
-        "-of",
-        "speech",
-    ]);
+    cli.current_dir(work);
     run(
         &mut cli,
         cancel,
-        "本機語音辨識失敗，請確認音軌可播放或改用外掛 SRT",
+        "Cohere 語音辨識失敗，請確認記憶體充足及音軌可播放，或改用外掛 SRT",
     )?;
     check(cancel)?;
     let text = fs::read_to_string(work.join("speech.srt")).map_err(|_| "語音辨識未產生字幕檔")?;
@@ -183,21 +138,30 @@ pub fn transcribe(
     check(cancel)?;
     let cache = cache_dir()?;
     let work = tempfile::tempdir_in(&cache).map_err(|_| SPACE)?;
+    let lock = File::create(cache.join("prepare.lock")).map_err(|_| SPACE)?;
+    lock.try_lock()
+        .map_err(|_| "另一個視窗正在準備語音模型，請稍後再試")?;
+    let language = track.language.as_deref().unwrap_or_default();
+    let _ = progress.send(if cache.join("model.safetensors").exists() {
+        "校驗本機 Cohere Transcribe 2 模型"
+    } else {
+        "下載並校驗 Cohere Transcribe 2 模型（約 4.3 GB）"
+    });
     run(
-        dependencies::command("whisper-cli").arg("--help"),
+        &mut recognizer(work.path(), "prepare", language)?,
         cancel,
-        if cfg!(windows) {
-            "找不到語音辨識工具，請重新執行新版 Install.cmd"
-        } else {
-            "請安裝 whisper.cpp 的 whisper-cli 後重新選擇音軌"
-        },
+        DOWNLOAD,
     )?;
-    ensure_model(&cache, work.path(), cancel, progress)?;
+    drop(lock);
     let _ = progress.send("擷取所選音軌");
     let mut audio = video::audio_command(path, track, &work.path().join("audio.wav"))?;
     run(&mut audio, cancel, "無法擷取所選音軌，請檢查影片及暫存空間")?;
     let _ = progress.send("正在本機辨識所選音軌，產生原文字幕");
-    recognize(work.path(), dependencies::command("whisper-cli"), cancel)
+    recognize(
+        work.path(),
+        recognizer(work.path(), "transcribe", language)?,
+        cancel,
+    )
 }
 
 #[cfg(test)]
@@ -205,22 +169,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checks_download_before_installing() {
-        let cancel = AtomicBool::new(false);
-        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        for data in ["abc", "ab", "abd", "abcd"] {
-            let mut written = Vec::new();
-            let ok = verified(data.as_bytes(), &mut written, 3, hash, &cancel).unwrap();
-            assert_eq!(ok, data == "abc");
-            if ok {
-                assert_eq!(written, b"abc");
-            }
-        }
-        cancel.store(true, Ordering::Relaxed);
-        assert_eq!(
-            verified(&b"abc"[..], std::io::sink(), 3, hash, &cancel).unwrap_err(),
-            CANCELLED
+    #[ignore = "需先授權使用完整 Cohere 模型與合成語音"]
+    fn cohere_synthetic_second_track() {
+        let input = std::env::var_os("COHERE_SYNTHETIC_MOVIE").unwrap();
+        let path = Path::new(&input);
+        assert!(video::tracks(path).unwrap().is_empty());
+        let tracks = video::audio_tracks(path).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx).unwrap();
+        let text = srt::export(&cues, false).to_lowercase();
+        assert!(
+            text.contains("train") && text.contains("water") && !text.contains("orange"),
+            "{text}"
         );
+        assert!(
+            cues[0].start_ms >= 500 && cues.last().unwrap().end_ms > 4000,
+            "{text}"
+        );
+        println!("{text}");
     }
 
     #[cfg(unix)]
@@ -233,11 +199,9 @@ mod tests {
             cmd.args(["-ec", script, "mock"]);
             recognize(dir.path(), cmd, &cancel)
         };
-        let cues = simulate(
-            r#"test "$*" = '-m ../ggml-base.bin -f audio.wav -l auto -ng -osrt -of speech'
-printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#,
-        )
-        .unwrap();
+        let cues =
+            simulate(r#"printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#)
+                .unwrap();
         assert_eq!(cues.len(), 1);
         assert_eq!((cues[0].start_ms, cues[0].end_ms), (1200, 2500));
         assert_eq!(cues[0].original, "Test");

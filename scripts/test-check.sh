@@ -9,7 +9,7 @@ mkdir -p "$tmp/scripts" "$tmp/.cargo/bin" "$tmp/.agents/skills/"{cue-writeback,s
 cp "$(dirname "$0")/"{check.sh,gui-run.sh} "$tmp/scripts/"
 cd "$tmp"
 export HOME=$PWD
-touch start.sh .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
+touch start.sh scripts/test_cohere_infer.py .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("BENCHMARK", "0")))' > scripts/test_benchmark.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("CARDS", "0")))' > scripts/test_screen_cards.py
 for test in manifest job report; do

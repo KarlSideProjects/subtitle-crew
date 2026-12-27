@@ -20,7 +20,7 @@ pub(super) fn prompt_intro(
         return "舊工作略過這一站，不會送出提示詞。";
     }
     match station {
-        0 => "內嵌文字與 SRT 由程式直接讀取。語音辨識使用本機 Whisper。這站不送翻譯提示詞。",
+        0 => "內嵌文字與 SRT 由程式直接讀取。語音辨識使用本機 Cohere Transcribe 2。這站不送翻譯提示詞。",
         1 if names_skipped => "目前略過名詞整理，不會送出提示詞。",
         1 => "送出分段原文與相關設定，請模型找人名、地名、機構與專門用語，排除一般稱謂，回傳名詞清單。",
         2 if hybrid => "初翻由外部原版 llm-subtrans 執行；下方節錄程式旁指示檔的 instructions 區段，實際提示詞另由原版程式組合。",
