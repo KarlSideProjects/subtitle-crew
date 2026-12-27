@@ -54,7 +54,7 @@ if (!$ready) {
         $env:MAMBA_ROOT_PREFIX = "$drive\cache"
         $work = "$drive\$($temp.Name)"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        function Get-Bootstrap($url, $hash, $files) {
+        function Get-VerifiedArchive($url, $hash) {
             $name = $url.Split('/')[-1]
             Write-Host "正在下載 $name"
             $archive = "$work\$name"
@@ -62,9 +62,20 @@ if (!$ready) {
             if ((Get-FileHash -LiteralPath $archive).Hash -ne $hash) {
                 throw "下載檔 $name 驗證失敗，已停止安裝。"
             }
-            Write-Host "正在解壓縮 $name"
-            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $work @files
-            if ($LASTEXITCODE) { throw "無法解壓縮 $name。" }
+            return $archive
+        }
+        $zip = Get-VerifiedArchive 'https://api.nuget.org/v3-flatcontainer/7-zip.commandline/25.1.0/7-zip.commandline.25.1.0.nupkg' 'ff4901e41cecf902c2d49b06cc836a2cb170d09ab934dc9e5d2fc5bfed7878a9'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$work\unpack")
+        $seven = "$work\unpack\tools\x64\7za.exe"
+        function Get-Bootstrap($url, $hash, $files) {
+            $archive = Get-VerifiedArchive $url $hash
+            Write-Host "正在解壓縮 $([IO.Path]::GetFileName($archive))"
+            & $seven x -y -bso0 "-o$work" $archive
+            if ($LASTEXITCODE) { throw "無法解開 $archive，退出碼 $LASTEXITCODE" }
+            $tar = $archive.Substring(0, $archive.Length - 4)
+            & $seven x -y -bso0 "-o$work" $tar @files
+            if ($LASTEXITCODE) { throw "無法解開 $tar，退出碼 $LASTEXITCODE" }
         }
         # micromamba itself imports the VC runtime, even before it installs packages.
         Get-Bootstrap 'https://repo.anaconda.com/pkgs/main/win-64/vc14_runtime-14.44.35208-h4927774_12.tar.bz2' 'ceba0ddff4d4cd6cea03558cc5b2583bc679a83c39b2c86defcc022904cefa19' @(
