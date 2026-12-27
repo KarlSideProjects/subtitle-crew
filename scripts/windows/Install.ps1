@@ -43,9 +43,9 @@ if (!$ready) {
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        function Get-Bootstrap($name, $hash, $files) {
+        function Get-Bootstrap($url, $hash, $files) {
+            $name = $url.Split('/')[-1]
             $archive = Join-Path $temp.FullName $name
-            $url = "https://conda.anaconda.org/conda-forge/win-64/$name"
             Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive -TimeoutSec 180
             if ((Get-FileHash -LiteralPath $archive).Hash -ne $hash) {
                 throw "下載檔 $name 驗證失敗，已停止安裝。"
@@ -56,11 +56,14 @@ if (!$ready) {
             if ($LASTEXITCODE) { throw "無法解壓縮 $name。" }
         }
         # micromamba itself imports the VC runtime, even before it installs packages.
-        Get-Bootstrap 'vs2015_runtime-14.29.30139-h890b9b1_9.tar.bz2' 'fb91b1a1c8a67b5c12eab1ac2c539200bb0569d9e2713e03e8aff99efb899a6a' @(
+        Get-Bootstrap 'https://repo.anaconda.com/pkgs/main/win-64/vc14_runtime-14.44.35208-h4927774_12.tar.bz2' 'ceba0ddff4d4cd6cea03558cc5b2583bc679a83c39b2c86defcc022904cefa19' @(
             'Library/bin/msvcp140.dll','Library/bin/msvcp140_atomic_wait.dll',
             'Library/bin/vcruntime140.dll','Library/bin/vcruntime140_1.dll'
         )
-        Get-Bootstrap 'micromamba-2.10.0-1.tar.bz2' '5f16d17c6f363188752199f35792427e5cd3fb273490858213468969091064c9' @('Library/bin/micromamba.exe')
+        Get-Bootstrap 'https://conda.anaconda.org/conda-forge/win-64/micromamba-2.10.0-1.tar.bz2' '5f16d17c6f363188752199f35792427e5cd3fb273490858213468969091064c9' @('Library/bin/micromamba.exe')
+        $mamba = "$($temp.FullName)\Library\bin\micromamba.exe"
+        & $mamba --version
+        if ($LASTEXITCODE) { throw ("micromamba 無法啟動，退出碼 {0} (0x{0:X8})。" -f $LASTEXITCODE) }
         # libarchive may fail to extract packages under a non-ASCII profile path.
         $drive = $null
         foreach ($letter in 90..68) {
@@ -73,12 +76,17 @@ if (!$ready) {
         try {
             $env:MAMBA_ROOT_PREFIX = "$drive\cache"
             Copy-Item -LiteralPath $lock -Destination "$($temp.FullName)\runtime.lock"
-            & "$($temp.FullName)\Library\bin\micromamba.exe" create --no-rc -y -p "$drive\$id\runtime" -f "$drive\$($temp.Name)\runtime.lock"
-            $result = $LASTEXITCODE
+            $log = Join-Path $base 'install-error.log'
+            $options = "create --no-rc -y -p $drive\$id\runtime -f $drive\$($temp.Name)\runtime.lock"
+            $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
+            $result = $process.ExitCode
         } finally {
             & "$env:SystemRoot\System32\subst.exe" $drive /D
         }
-        if ($result) { throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。" -f $result) }
+        if ($result -ne 0) {
+            Get-Content -LiteralPath $log -Tail 10
+            throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。錯誤紀錄位於 {1}" -f $result, $log)
+        }
         Test-Runtime
     } finally {
         Remove-Item -LiteralPath $temp.FullName -Recurse -Force
