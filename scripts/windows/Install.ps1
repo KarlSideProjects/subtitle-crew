@@ -76,7 +76,7 @@ if (!$ready) {
         } finally {
             & "$env:SystemRoot\System32\subst.exe" $drive /D
         }
-        if ($result) { throw '工具安裝失敗，請檢查網路與可用空間再重試。' }
+        if ($result) { throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。" -f $result) }
         Test-Runtime
     } finally {
         Remove-Item -LiteralPath $temp.FullName -Recurse -Force

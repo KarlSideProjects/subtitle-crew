@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+param([switch]$SkipWindow)
 $ErrorActionPreference = 'Stop'
 $zip = (Resolve-Path "$PSScriptRoot/../../target/SubtitleCrew-Windows-x64.zip").Path
 if ((Get-FileHash $zip).Hash -ne ((Get-Content "$zip.sha256") -split ' ')[0]) {
@@ -36,6 +37,7 @@ try {
     if ($LASTEXITCODE -or !(Test-Path "$test\cache\ocr\00000001.tsv")) { throw '影片取樣或字卡工具驗收失敗。' }
     $env:PATH = $oldPath
     $env:TESSDATA_PREFIX = $oldTess
+    if ($SkipWindow) { Write-Host '安裝、修復、重裝及字卡通過，略過開窗。'; return }
     $app = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
     try {
         for ($i = 0; $i -lt 30; $i++) {
