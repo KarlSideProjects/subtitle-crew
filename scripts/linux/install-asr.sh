@@ -63,7 +63,7 @@ if [[ ${SUBTITLE_CREW_ASR_DEVICE:-auto} == auto ]]; then
     # shortcut: pick one GPU stack before downloading wheels, extend if mixed-GPU hosts need selection.
     if command -v nvidia-smi >/dev/null; then
         if driver=$(nvidia-smi --query-gpu=driver_version,compute_cap --format=csv,noheader,nounits 2>/dev/null); then
-            major=$(awk -F '[.,]' '$1 >= 560 && $3 + 0 >= 7 { print $1; exit }' <<<"$driver")
+            major=$(awk -F ',' '$1 + 0 >= 560 && $2 + 0 >= 7 { print int($1); exit }' <<<"$driver")
             if [[ $major =~ ^[0-9]+$ ]]; then
                 backend=cu126
                 if (( major >= 570 )); then backend=cu128; fi

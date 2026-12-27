@@ -34,3 +34,24 @@ if ./scripts/gpu-matrix.sh --amd-fallback "$work/python"; then
 fi
 FALLBACK_PRESENT=1 ./scripts/gpu-matrix.sh --amd-fallback "$work/python"
 grep -Fq '| AMD 不相容時轉 CPU | 通過 | cpu |' target/GPU-matrix.md
+
+# The driver's patch number is independent of the compute capability.
+cd "$OLDPWD"
+mkdir -p "$work/bin"
+cat >"$work/bin/nvidia-smi" <<'STUB'
+#!/bin/bash
+echo '575.28.03, 8.9'
+STUB
+cat >"$work/bin/python3" <<'STUB'
+#!/bin/bash
+mkdir -p "$3/bin"
+cat >"$3/bin/python3" <<'PROBE'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+PROBE
+chmod +x "$3/bin/python3"
+STUB
+chmod +x "$work/bin/"*
+SUBTITLE_CREW_ASR_DEVICE=auto PATH="$work/bin:$PATH" MOCK_LOG="$work/commands" \
+    bash scripts/linux/install-asr.sh "$work/app"
+grep -Fq 'https://download.pytorch.org/whl/cu128' "$work/commands"
