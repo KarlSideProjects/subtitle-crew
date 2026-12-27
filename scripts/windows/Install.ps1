@@ -50,7 +50,9 @@ if (!$ready) {
             if ((Get-FileHash -LiteralPath $archive).Hash -ne $hash) {
                 throw "下載檔 $name 驗證失敗，已停止安裝。"
             }
-            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $temp.FullName @files
+            Push-Location -LiteralPath $temp.FullName
+            try { & "$env:SystemRoot\System32\tar.exe" -xf $name @files }
+            finally { Pop-Location }
             if ($LASTEXITCODE) { throw "無法解壓縮 $name。" }
         }
         # micromamba itself imports the VC runtime, even before it installs packages.
