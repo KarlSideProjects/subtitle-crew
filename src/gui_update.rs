@@ -1,5 +1,13 @@
 use super::*;
 use update::Release;
+#[path = "update_rate.rs"]
+mod rate;
+
+pub(super) struct Transfer {
+    done: u64,
+    estimate: String,
+    cancel: Arc<AtomicBool>,
+}
 
 pub(super) enum State {
     Hidden,
@@ -8,7 +16,7 @@ pub(super) enum State {
     Failed,
     Available(Release),
     Preview(Release, Option<String>),
-    Downloading(Release, u64),
+    Downloading(Release, Transfer),
 }
 
 impl Studio {
@@ -129,27 +137,57 @@ impl Studio {
                     .child(buttons);
                 (release, footer)
             }
-            State::Downloading(release, done) => {
-                let label = if *done == release.size {
+            State::Downloading(release, transfer) => {
+                let done = transfer.done;
+                let label = if done == release.size {
                     "下載完成，正在驗證更新檔"
                 } else {
                     "正在下載"
                 };
                 let status = format!(
                     "{label}　{:.1} / {:.1} MB",
-                    *done as f64 / 1e6,
+                    done as f64 / 1e6,
                     release.size as f64 / 1e6
                 );
                 let footer = div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(gui_files::transfer_progress(*done, release.size, status))
+                    .child(gui_files::transfer_progress(done, release.size, status))
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .text_sm()
-                            .text_color(rgb(0x6b584e))
-                            .child("驗證通過後會自動安裝並重新啟動。"),
+                            .child(
+                                div()
+                                    .text_color(rgb(0x6b584e))
+                                    .child(transfer.estimate.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("cancel_update")
+                                    .cursor_pointer()
+                                    .rounded_lg()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(0xf4e6d5))
+                                    .child("取消更新")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let State::Downloading(release, transfer) = &this.updater
+                                        {
+                                            transfer.cancel.store(true, Ordering::Release);
+                                            this.updater = State::Preview(
+                                                release.clone(),
+                                                Some("已取消更新，目前版本未變更。".into()),
+                                            );
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                     );
                 (release, footer)
             }
@@ -236,42 +274,62 @@ impl Studio {
             cx.notify();
             return;
         }
-        self.updater = State::Downloading(release.clone(), 0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.updater = State::Downloading(
+            release.clone(),
+            Transfer {
+                done: 0,
+                estimate: "正在連線，驗證通過後會自動重啟。".into(),
+                cancel: cancel.clone(),
+            },
+        );
         cx.notify();
         let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancel = cancel.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = stage(&release, move |bytes| {
+            let result = stage(&release, &worker_cancel, move |bytes| {
                 let _ = tx.send(bytes);
             });
             (release, result)
         });
         cx.spawn(async move |this, cx| {
-            // Coalesce network chunks so fast downloads cannot flood the UI.
+            let started = std::time::Instant::now();
+            let mut rate = rate::Rate::default();
+            let mut done = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(250))
                     .await;
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 match rx.try_recv() {
-                    Ok(bytes) => {
-                        let latest = rx.try_iter().last().unwrap_or(bytes);
-                        if this
-                            .update(cx, |this, cx| {
-                                if let State::Downloading(_, done) = &mut this.updater {
-                                    *done = latest;
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
+                    Ok(bytes) => done = rx.try_iter().last().unwrap_or(bytes),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     Err(_) => {}
+                }
+                if this
+                    .update(cx, |this, cx| {
+                        if let State::Downloading(release, transfer) = &mut this.updater {
+                            let estimate = rate.tick(started.elapsed(), done, release.size);
+                            if transfer.done != done || transfer.estimate != estimate {
+                                transfer.done = done;
+                                transfer.estimate = estimate;
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
                 }
             }
             let (release, result) = task.await;
             this.update(cx, |this, cx| {
+                // Cancellation can race the last chunk, including a retry of the same release.
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 if !this.update_safe() {
                     this.updater = State::Available(release);
                     this.status = "工作狀態已變更，暫停更新。".into();
@@ -298,6 +356,7 @@ impl Studio {
 
 fn stage(
     release: &Release,
+    cancel: &AtomicBool,
     progress: impl FnMut(u64),
 ) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
     if !update::installed() {
@@ -314,7 +373,7 @@ fn stage(
     #[cfg(unix)]
     let temp = temp.canonicalize().map_err(|e| e.to_string())?;
     let dir = builder.tempdir_in(temp).map_err(|e| e.to_string())?;
-    let file = release.download(dir.path(), progress)?;
+    let file = release.download(dir.path(), cancel, progress)?;
     Ok((dir, file))
 }
 

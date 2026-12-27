@@ -42,7 +42,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
 | Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
 | Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/deb-launch.sh` `scripts/linux/verify.sh` |
-| 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
+| 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
 | 發行兩個平台 | `scripts/release.sh` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -128,6 +129,7 @@ fn latest_release(filename: &'static str, current: [u64; 3]) -> Result<Option<Re
         METADATA_LIMIT,
         start,
         READ_TIMEOUT,
+        &AtomicBool::new(false),
         |_| {},
     )?;
     let metadata = serde_json::from_slice(&bytes).map_err(|_| "GitHub 版本資料的格式有誤")?;
@@ -212,12 +214,20 @@ pub(crate) fn check() -> Result<Option<Release>, String> {
     latest_release(filename, current)
 }
 
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消更新下載".into());
+    }
+    Ok(())
+}
+
 fn copy_body(
     input: impl Read,
     mut output: impl Write,
     limit: u64,
     start: Instant,
     timeout: Duration,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(u64),
 ) -> Result<(u64, Sha256), String> {
     let mut input = input.take(limit + 1);
@@ -225,10 +235,13 @@ fn copy_body(
     let mut total = 0;
     let mut hash = Sha256::new();
     loop {
+        check_cancelled(cancel)?;
         if start.elapsed() >= timeout {
             return Err("更新下載逾時".into());
         }
-        let count = input.read(&mut buffer).map_err(|_| "讀取更新資料時中斷")?;
+        let read = input.read(&mut buffer);
+        check_cancelled(cancel)?;
+        let count = read.map_err(|_| "讀取更新資料時中斷")?;
         if count == 0 {
             return Ok((total, hash));
         }
@@ -239,6 +252,7 @@ fn copy_body(
         output
             .write_all(&buffer[..count])
             .map_err(|error| format!("無法儲存更新資料（{error}）"))?;
+        check_cancelled(cancel)?;
         progress(total);
         hash.update(&buffer[..count]);
     }
@@ -250,12 +264,22 @@ fn save_verified(
     size: u64,
     digest: &str,
     start: Instant,
+    cancel: &AtomicBool,
     progress: impl FnMut(u64),
 ) -> Result<(), String> {
+    check_cancelled(cancel)?;
     let dir = destination.parent().ok_or("更新檔缺少儲存目錄")?;
     let mut file = tempfile::NamedTempFile::new_in(dir)
         .map_err(|error| format!("無法建立暫存更新檔（{error}）"))?;
-    let (actual, hash) = copy_body(input, &mut file, size, start, DOWNLOAD_TIMEOUT, progress)?;
+    let (actual, hash) = copy_body(
+        input,
+        &mut file,
+        size,
+        start,
+        DOWNLOAD_TIMEOUT,
+        cancel,
+        progress,
+    )?;
     if actual != size {
         return Err("更新檔大小與 GitHub 公布的不符".into());
     }
@@ -267,13 +291,25 @@ fn save_verified(
     if actual_digest != digest {
         return Err("更新檔的 SHA-256 校驗失敗".into());
     }
+    check_cancelled(cancel)?;
     file.persist_noclobber(destination)
         .map_err(|error| format!("無法儲存已驗證的更新檔（{}）", error.error))?;
+    if let Err(cancelled) = check_cancelled(cancel) {
+        std::fs::remove_file(destination)
+            .map_err(|error| format!("無法清除已取消的更新檔（{error}）"))?;
+        return Err(cancelled);
+    }
     Ok(())
 }
 
 impl Release {
-    pub fn download(&self, dir: &Path, progress: impl FnMut(u64)) -> Result<PathBuf, String> {
+    pub fn download(
+        &self,
+        dir: &Path,
+        cancel: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> Result<PathBuf, String> {
+        check_cancelled(cancel)?;
         if self.tag.strip_prefix('v').and_then(version).is_none() {
             return Err("更新版本格式有誤".into());
         }
@@ -291,8 +327,9 @@ impl Release {
             }
         }))?
         .get(format!("{DOWNLOAD}/{}/{}", self.tag, self.filename))
-        .send()
-        .map_err(|_| "連不上 GitHub 更新檔，請稍後再試")?;
+        .send();
+        check_cancelled(cancel)?;
+        let response = response.map_err(|_| "連不上 GitHub 更新檔，請稍後再試")?;
         if !response.status().is_success() {
             return Err(format!("GitHub 無法提供更新檔（{}）", response.status()));
         }
@@ -309,6 +346,7 @@ impl Release {
             self.size,
             &self.digest,
             start,
+            cancel,
             progress,
         )?;
         Ok(destination)
@@ -401,7 +439,15 @@ mod tests {
         let contents = b"abc";
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let save = |input: &[u8], digest| {
-            save_verified(input, &destination, 3, digest, Instant::now(), |_| {})
+            save_verified(
+                input,
+                &destination,
+                3,
+                digest,
+                Instant::now(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
         };
         for (input, digest) in [
             (b"ab".as_slice(), digest),
@@ -429,6 +475,7 @@ mod tests {
             contents.len() as u64,
             &"0".repeat(64),
             Instant::now(),
+            &AtomicBool::new(false),
             |written| {
                 assert!(!destination.exists());
                 updates.push(written);
@@ -437,6 +484,34 @@ mod tests {
         assert_eq!(updates, [64 * 1024, contents.len() as u64]);
         assert_eq!(result.unwrap_err(), "更新檔的 SHA-256 校驗失敗");
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn update_cancellation_removes_partial_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(DEB);
+        let contents = vec![b'a'; 64 * 1024 + 3];
+        let digest = "2063eabf1a5e48a6a7569d05cbe722c522a6d050b1d07c5e70c906a5d0fceb18";
+        let cancel = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        let result = save_verified(
+            contents.as_slice(),
+            &destination,
+            contents.len() as u64,
+            digest,
+            Instant::now(),
+            &cancel,
+            |written| {
+                updates.push(written);
+                cancel.store(true, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(updates, [64 * 1024]);
+        assert_eq!(result.unwrap_err(), "已取消更新下載");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+
+        let result = sample_release().download(dir.path(), &cancel, |_| unreachable!());
+        assert_eq!(result.unwrap_err(), "已取消更新下載");
     }
 
     #[test]
@@ -452,7 +527,9 @@ mod tests {
         ] {
             let release = latest_release(name, [0, 0, 0]).unwrap().unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let path = release.download(dir.path(), |_| {}).unwrap();
+            let path = release
+                .download(dir.path(), &AtomicBool::new(false), |_| {})
+                .unwrap();
             assert_eq!(path.metadata().unwrap().len(), release.size);
         }
     }
