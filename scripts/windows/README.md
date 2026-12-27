@@ -11,8 +11,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/Verify.p
 
 驗收前關閉字幕小隊，在可連網、有桌面的測試帳號執行。腳本以含中文和空白的臨時目錄隔離安裝及捷徑，驗證雜湊、初裝、移除測試用 FFprobe 後修復、再裝、合成影片取樣、英文 OCR 及主視窗回應。完成後清除測試目錄。另在實機雙擊 Install.cmd，確認桌面捷徑、中文路徑選檔、取消、儲存和重開。斷線時應停止並顯示原因，恢復連線後重跑。Linux 的 `./scripts/check.sh` 另驗證合成翻譯及 UI 流程。
 
+GitHub Actions 在 Windows Server 2022 使用 v0.1.0 已發行且核對過雜湊的主程式，搭配本次安裝腳本與字卡腳本執行 `Verify.ps1 -SkipWindow`。這項測試不驗證桌面開窗，也不重新建置 Rust。
+
+安裝失敗時先看畫面上的步驟與退出碼。若是建立執行環境失敗，請查閱 `%LOCALAPPDATA%\SubtitleCrew\install-error.log` 最後幾行。重跑會更新紀錄，分享前請遮掉私人路徑和連線資訊。
+
 ## 依賴來源
 
-只從 `https://conda.anaconda.org/conda-forge/` 下載。安裝器先核對臨時用 VC 執行庫和 micromamba 兩份壓縮檔的 SHA-256，再由 micromamba 依 `runtime.lock` 的固定網址及 SHA-256 建立環境。安裝期間用 `subst` 暫時指向本機安裝目錄，避免解壓縮程式讀錯中文路徑，結束時解除。快取保留在本機。清單更新會建立新目錄，驗證成功後才更新捷徑。
+安裝工具使用的 Visual C++ 14.44 執行庫來自 `https://repo.anaconda.com/pkgs/main/`，micromamba 和程式依賴來自 `https://conda.anaconda.org/conda-forge/`。安裝器先核對臨時用 VC 執行庫和 micromamba 兩份壓縮檔的 SHA-256，再由 micromamba 依 `runtime.lock` 的固定網址及 SHA-256 建立環境。安裝期間用 `subst` 暫時指向本機安裝目錄，避免解壓縮程式讀錯中文路徑，結束時解除。快取保留在本機。清單更新會建立新目錄，驗證成功後才更新捷徑。
 
 更新清單時用 micromamba 對 conda-forge 的 win-64 平台解析 `python=3.13 tesseract=5.5.1 libcurl ffmpeg`，輸出含 SHA-256 的 explicit 清單。保留 libcurl，這版 Tesseract 啟動會用到它。換版後須重跑驗收，確認中文路徑可實際產生 TSV，不能只看版本或字庫列表。

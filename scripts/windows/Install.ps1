@@ -41,18 +41,29 @@ if (Test-Path -LiteralPath "$runtime\python.exe") {
 if (!$ready) {
     Write-Host '正在從 conda-forge 下載影片和字卡工具，首次約 292 MB。若中斷，請重新執行 Install.cmd。'
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
+    $drive = $null
     try {
+        # libarchive may fail to extract packages under a non-ASCII profile path.
+        foreach ($letter in 90..68) {
+            $candidate = ([char]$letter).ToString() + ':'
+            if ([IO.DriveInfo]::GetDrives().Name -contains "$candidate\") { continue }
+            & "$env:SystemRoot\System32\subst.exe" $candidate $base | Out-Null
+            if (!$LASTEXITCODE) { $drive = $candidate; break }
+        }
+        if (!$drive) { throw '安裝時需要一個暫時可用的磁碟代號。' }
+        $env:MAMBA_ROOT_PREFIX = "$drive\cache"
+        $work = "$drive\$($temp.Name)"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         function Get-Bootstrap($url, $hash, $files) {
             $name = $url.Split('/')[-1]
-            $archive = Join-Path $temp.FullName $name
+            Write-Host "正在下載 $name"
+            $archive = "$work\$name"
             Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive -TimeoutSec 180
             if ((Get-FileHash -LiteralPath $archive).Hash -ne $hash) {
                 throw "下載檔 $name 驗證失敗，已停止安裝。"
             }
-            Push-Location -LiteralPath $temp.FullName
-            try { & "$env:SystemRoot\System32\tar.exe" -xf $name @files }
-            finally { Pop-Location }
+            Write-Host "正在解壓縮 $name"
+            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $work @files
             if ($LASTEXITCODE) { throw "無法解壓縮 $name。" }
         }
         # micromamba itself imports the VC runtime, even before it installs packages.
@@ -61,34 +72,22 @@ if (!$ready) {
             'Library/bin/vcruntime140.dll','Library/bin/vcruntime140_1.dll'
         )
         Get-Bootstrap 'https://conda.anaconda.org/conda-forge/win-64/micromamba-2.10.0-1.tar.bz2' '5f16d17c6f363188752199f35792427e5cd3fb273490858213468969091064c9' @('Library/bin/micromamba.exe')
-        $mamba = "$($temp.FullName)\Library\bin\micromamba.exe"
+        $mamba = "$work\Library\bin\micromamba.exe"
+        Write-Host "正在檢查安裝工具…"
         & $mamba --version
         if ($LASTEXITCODE) { throw ("micromamba 無法啟動，退出碼 {0} (0x{0:X8})。" -f $LASTEXITCODE) }
-        # libarchive may fail to extract packages under a non-ASCII profile path.
-        $drive = $null
-        foreach ($letter in 90..68) {
-            $candidate = ([char]$letter).ToString() + ':'
-            if ([IO.DriveInfo]::GetDrives().Name -contains "$candidate\") { continue }
-            & "$env:SystemRoot\System32\subst.exe" $candidate $base | Out-Null
-            if (!$LASTEXITCODE) { $drive = $candidate; break }
-        }
-        if (!$drive) { throw '安裝時需要一個暫時可用的磁碟代號。' }
-        try {
-            $env:MAMBA_ROOT_PREFIX = "$drive\cache"
-            Copy-Item -LiteralPath $lock -Destination "$($temp.FullName)\runtime.lock"
-            $log = Join-Path $base 'install-error.log'
-            $options = "create --no-rc -y -p $drive\$id\runtime -f $drive\$($temp.Name)\runtime.lock"
-            $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
-            $result = $process.ExitCode
-        } finally {
-            & "$env:SystemRoot\System32\subst.exe" $drive /D
-        }
+        Copy-Item -LiteralPath $lock -Destination "$work\runtime.lock"
+        $log = Join-Path $base 'install-error.log'
+        $options = "create --no-rc -y -p $drive\$id\runtime -f $work\runtime.lock"
+        $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
+        $result = $process.ExitCode
         if ($result -ne 0) {
             Get-Content -LiteralPath $log -Tail 10
             throw ("micromamba 安裝工具失敗，退出碼 {0} (0x{0:X8})。錯誤紀錄位於 {1}" -f $result, $log)
         }
         Test-Runtime
     } finally {
+        if ($drive) { & "$env:SystemRoot\System32\subst.exe" $drive /D }
         Remove-Item -LiteralPath $temp.FullName -Recurse -Force
     }
 }
