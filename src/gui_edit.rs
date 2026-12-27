@@ -109,6 +109,23 @@ impl Editor {
     }
 }
 
+fn initial_draft(project: &Project, cue: &subtitle_crew::model::Cue) -> Option<String> {
+    let draft = project.initial_drafts.get(&cue.id).or_else(|| {
+        project
+            .v11
+            .draft
+            .iter()
+            .find(|draft| {
+                draft.id == cue.id
+                    && draft.original == cue.original
+                    && draft.start_ms == cue.start_ms
+                    && draft.end_ms == cue.end_ms
+            })
+            .map(|draft| &draft.translation)
+    })?;
+    (!draft.trim().is_empty() && draft != &cue.translation).then(|| draft.clone())
+}
+
 impl Studio {
     fn manual_review_after_save(&self) -> bool {
         self.journey == crate::gui_journey::Journey::Working
@@ -422,6 +439,16 @@ impl Studio {
             cx.notify();
             return;
         }
+        if editor.first.read(cx).composing()
+            || editor
+                .second
+                .as_ref()
+                .is_some_and(|input| input.read(cx).composing())
+        {
+            self.status = "請先完成輸入法選字".into();
+            cx.notify();
+            return;
+        }
         let kind = editor.kind;
         let first = editor.first.read(cx).value();
         let second = editor
@@ -543,8 +570,7 @@ impl Studio {
         };
         match result {
             Ok(()) => {
-                self.undo = Some(self.project.clone());
-                self.project = updated;
+                let previous = std::mem::replace(&mut self.project, updated);
                 self.revision += 1;
                 self.restore_review();
                 self.preview_cache.invalidate();
@@ -566,7 +592,15 @@ impl Studio {
                 if kind == "edit" && self.final_review.is_some() {
                     self.pass_edited_cue(cx);
                 }
-                self.inline_undo = matches!(kind, "edit" | "batch").then_some(self.revision);
+                self.record_change(
+                    &previous,
+                    match kind {
+                        "edit" => "修改譯文",
+                        "batch" => "批次取代",
+                        "edit_names" | "confirm_names" | "confirm_glossary" => "修改字庫",
+                        _ => "修改設定",
+                    },
+                );
                 if kind == "edit_names" {
                     self.preview_edited_names(cx);
                 }
@@ -590,47 +624,6 @@ impl Studio {
             Err(error) => self.status = error,
         }
         cx.notify();
-    }
-
-    pub fn undo_notice(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .gap_2()
-            .child(
-                div()
-                    .id("inline_undo")
-                    .cursor_pointer()
-                    .px_2()
-                    .bg(rgb(0xf4e6d5))
-                    .child("復原上次變更")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.inline_undo == Some(this.revision)
-                            && this.cancel.is_none()
-                            && !this.starting
-                        {
-                            if let Some(project) = this.undo.take() {
-                                this.project = project;
-                                this.preview_cache.invalidate();
-                                this.restore_review();
-                                this.revision += 1;
-                                this.status = "已復原".into();
-                            }
-                        }
-                        this.inline_undo = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("inline_dismiss")
-                    .cursor_pointer()
-                    .px_2()
-                    .child("關閉")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.inline_undo = None;
-                        cx.notify();
-                    })),
-            )
     }
 
     pub fn editor_page(&self, cx: &mut Context<Self>) -> Div {
@@ -680,6 +673,10 @@ impl Studio {
             .gap_3()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
+                    if this.inline_editor.as_ref().is_some_and(|editor| {
+                        editor.first.read(cx).composing()
+                            || editor.second.as_ref().is_some_and(|input| input.read(cx).composing())
+                    }) { return; }
                     this.inline_editor = None;
                     cx.notify();
                 } else if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
@@ -779,6 +776,20 @@ impl Studio {
                                 d.child("尋找文字")
                             })
                             .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { "譯文（儲存後自動通過，接著核對下一個爭議句）" } else { "譯文" }))
+                            .when_some((editor.kind == "edit").then(|| {
+                                self.project.cues.get(self.selected)
+                                    .and_then(|cue| initial_draft(&self.project, cue))
+                            }).flatten(), |body, draft| {
+                                let field = editor.first.clone();
+                                body.child(div().id("restore_initial_draft").text_sm().text_color(rgb(0xad452a))
+                                    .cursor_pointer().child("載入 AI 初譯").on_click(cx.listener(move |_, _, window, cx| {
+                                        field.update(cx, |input, cx| {
+                                            if !input.composing() {
+                                                input.set_value(&draft, window, cx);
+                                            }
+                                        });
+                                    })))
+                            })
                             .when(editor.kind == "settings" && !editor.tuning_open, |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址，例如 http://127.0.0.1:8080。填好後會自動查詢可用模型。", cx)))
                             .when(preview.is_none() && !editor.tuning_open, |d| {
                                 d.child(editor.first.clone()).when_some(

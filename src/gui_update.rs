@@ -373,6 +373,9 @@ fn stage(
     let temp = std::env::temp_dir();
     #[cfg(unix)]
     let temp = temp.canonicalize().map_err(|e| e.to_string())?;
+    // Downloading and extracting the package both consume space on the temporary drive.
+    let needed = release.size.saturating_mul(4);
+    recovery::check_space(&temp, "更新暫存位置", needed)?;
     let dir = builder.tempdir_in(temp).map_err(|e| e.to_string())?;
     let file = release.download(dir.path(), cancel, progress)?;
     Ok((dir, file))

@@ -42,6 +42,10 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
 | Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
 | Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/deb-launch.sh` `scripts/linux/verify.sh` |
+| 閃退救援和空間檢查 | `src/recovery.rs#autosave` `src/asr.rs#check_asr_space` |
+| 多步復原和重做 | `src/gui_undo.rs#apply_history` `src/gui_edit.rs` |
+| 雙方案試譯 | `src/gui_trial.rs#open_trial` `src/gui_trial.rs#run_sample` |
+| ASS 與片段疊字 | `src/ass.rs#encode` `src/gui_ass.rs#ass_page` `src/gui_final_review.rs#passed_cues` `src/video.rs#Overlay` |
 | 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
 | 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |

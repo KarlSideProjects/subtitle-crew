@@ -366,9 +366,6 @@ review_v7"
                 if !selected_only {
                     this.project.review_session.needs_resume = true;
                     this.flow.review_restart_needed = true;
-                    if let Some(undo) = &mut this.undo {
-                        undo.review_session = this.project.review_session.clone();
-                    }
                     this.revision += 1;
                 }
                 this.status = if strategy == qa::ai::Strategy::Smart {
@@ -516,9 +513,6 @@ review_v7"
                                         this.status = format!("字幕 {:?} 審校失敗：{}", ids, error);
                                     }
                                 }
-                                if let Some(undo) = &mut this.undo {
-                                    undo.review_session = this.project.review_session.clone();
-                                }
                                 this.revision += 1;
                                 cx.notify();
                             })
@@ -527,9 +521,6 @@ review_v7"
                         Ok(ReviewEvent::Usage(usage)) => {
                             this.update(cx, |this, _| {
                                 this.project.runs.push(usage);
-                                if let Some(undo) = &mut this.undo {
-                                    undo.runs = this.project.runs.clone();
-                                }
                                 this.revision += 1;
                             })
                             .ok();
@@ -561,9 +552,6 @@ review_v7"
                             !cancelled && failed == 0 && done == total && !this.job_error,
                             &retried_ids,
                         );
-                        if let Some(undo) = &mut this.undo {
-                            undo.review_session = this.project.review_session.clone();
-                        }
                         this.revision += 1;
                         if !this.job_error {
                             this.status = if cancelled {

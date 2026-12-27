@@ -353,7 +353,7 @@ impl Studio {
                                     this.cancel.is_some() || this.starting,
                                     version,
                                 ) {
-                                    this.undo = Some(previous);
+                                    this.record_change(&previous, "切換審校方式");
                                     this.restore_review();
                                     this.revision += 1;
                                     #[cfg(test)]
@@ -416,6 +416,11 @@ impl Studio {
                             .h_full()
                             .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window),
                     )
+                    .when(!self.no_file, |row| {
+                        row.child(div().id("settings_trial").cursor_pointer().mr_3().px_3().py_2()
+                            .text_color(rgb(0xad452a)).child("試譯")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_trial(cx))))
+                    })
                     .child(
                         div()
                             .id("settings_models")
@@ -514,11 +519,12 @@ impl Studio {
                                                 .child(label)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.cancel.is_none() && !this.starting {
-                                                        this.undo = Some(this.project.clone());
+                                                        let previous = this.project.clone();
                                                         this.project
                                                             .settings
                                                             .advanced
                                                             .translation_mode = Some(mode);
+                                                        this.record_change(&previous, "切換初譯方式");
                                                         this.revision += 1;
                                                         this.restore_review();
                                                         cx.notify();
@@ -588,8 +594,9 @@ impl Studio {
                                                 .child(label)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.cancel.is_none() && !this.starting && this.project.settings.advanced.hybrid_draft != hybrid {
-                                                        this.undo = Some(this.project.clone());
+                                                        let previous = this.project.clone();
                                                         this.project.settings.advanced.hybrid_draft = hybrid;
+                                                        this.record_change(&previous, "切換初譯引擎");
                                                         #[cfg(test)]
                                                         if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
                                                             eprintln!("SMOKE_HYBRID_SELECTED {hybrid}");

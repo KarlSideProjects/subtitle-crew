@@ -219,6 +219,7 @@ impl Studio {
                         cx.notify();
                     })),
             )
+            .child(self.ass_button("ready_ass", cx))
             .when(self.show_preview, |panel| {
                 panel.child(
                     div()
@@ -652,7 +653,7 @@ impl Studio {
                                 let id = cue.id;
                                 let previous = this.project.clone();
                                 if engine::toggle_lock(&mut this.project, id) {
-                                    this.undo = Some(previous);
+                                    this.record_change(&previous, "鎖定字幕");
                                     this.revision += 1;
                                     this.status = "已保留並鎖定這句".into();
                                 }
@@ -761,7 +762,14 @@ impl Studio {
                 qa::decision::Decision::Rejected
             },
         );
-        self.undo = Some(previous);
+        self.record_change(
+            &previous,
+            if accept {
+                "採用建議"
+            } else {
+                "保留原譯"
+            },
+        );
         self.suggestions.retain(|s| s.cue_id != cue.id);
         self.suggestion_prompts.remove(&cue.id);
         self.revision += 1;

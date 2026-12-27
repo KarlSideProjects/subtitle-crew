@@ -220,6 +220,14 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
     }
     & "$dir\runtime\Library\bin\ffmpeg.exe" -v error -f lavfi -i color=white:s=640x240:d=2 -c:v mpeg4 "$test\影片.mp4"
     if ($LASTEXITCODE) { throw '無法建立合成影片' }
+    Push-Location $test.FullName
+    try {
+        [IO.File]::WriteAllText("$test\line0.txt", 'Preview 100% 字幕小隊', [Text.UTF8Encoding]::new($false))
+        $font = ($env:SystemRoot -replace '\\','/' -replace ':','\:') + '/Fonts/arial.ttf'
+        $overlay = "scale=-2:720,drawtext=fontfile='$font':textfile=line0.txt:expansion=none:fontsize=44:fontcolor=0xffffff:box=1:boxcolor=0x000000@1.00:boxborderw=3:x=(w-text_w)/2:y=h-text_h-42:enable='gte(t,0.000)*lt(t,1.000)'"
+        & "$dir\runtime\Library\bin\ffmpeg.exe" -v error -i "$test\影片.mp4" -vf $overlay -frames:v 1 -f null -
+        if ($LASTEXITCODE) { throw '無法在合成影片上疊字' }
+    } finally { Pop-Location }
     "1`n00:00:00,000 --> 00:00:01,000`nTest`n" | Set-Content "$test\字幕.srt" -Encoding utf8
     & "$dir\runtime\python.exe" -X utf8 "$dir\scripts\screen_cards.py" "$test\影片.mp4" "$test\字幕.srt" "$test\out" http://127.0.0.1:1 mock "$test\cache"
     if ($LASTEXITCODE -or !(Test-Path "$test\cache\ocr\00000001.tsv")) { throw '影片取樣或字卡工具驗收失敗。' }

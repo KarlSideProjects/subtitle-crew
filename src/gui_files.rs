@@ -286,7 +286,7 @@ impl Studio {
             }))
     }
 
-    fn select_audio_track(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_audio_track(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(audio) = self.audio_import.as_mut() else {
             return;
         };

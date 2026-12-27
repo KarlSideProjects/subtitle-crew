@@ -147,13 +147,14 @@ impl Studio {
 
     pub(super) fn journey_render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let scene_width = (window.viewport_size().width / px(1.) - 48.) * 0.34 - 32.;
-        let compact_video = self.journey == Journey::Ready && self.video_source.is_some();
-        let scene_height = if compact_video {
+        let compact_scene = (self.journey == Journey::Ready && self.video_source.is_some())
+            || (self.journey == Journey::Home && self.recovery.pending.is_some());
+        let scene_height = if compact_scene {
             90.
         } else {
             scene_width * 2. / 3.
         };
-        let image_width = if compact_video { 135. } else { scene_width };
+        let image_width = if compact_scene { 135. } else { scene_width };
         if matches!(
             self.journey,
             Journey::Review | Journey::Done | Journey::Working
@@ -233,7 +234,7 @@ impl Studio {
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
-            Journey::Done if all_passed => "下一步：正式匯出 SRT",
+            Journey::Done if all_passed => "下一步：正式匯出 SRT 或 ASS",
             Journey::Done if self.final_resume.is_some() => "下一步：繼續集中終審",
             Journey::Done if self.project.original_baseline.is_some() => "下一步：進入集中終審",
             Journey::Done => "下一步：儲存字幕",
@@ -252,15 +253,15 @@ impl Studio {
         div()
             .size_full()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.history_shortcut(event, window, cx);
+            }))
             .flex()
             .flex_col()
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
             .font_family(UI_FONT)
             .when(self.draft_prompt, |panel| panel.child(self.draft_panel(cx)))
-            .when(self.inline_undo == Some(self.revision), |d| {
-                d.child(self.undo_notice(cx))
-            })
             .child(
                 div()
                     .h(px(64.))
@@ -291,6 +292,7 @@ impl Studio {
                             .h_full()
                             .on_mouse_down(gpui::MouseButton::Left, drag_window),
                     )
+                    .when(!self.no_file, |row| row.child(self.history_controls(cx)))
                     .when(self.no_file, |row| row.child(self.update_control(cx)))
                     .when(
                         !self.no_file
@@ -361,6 +363,17 @@ impl Studio {
                                         ),
                                 )
                             })
+                            .when(!self.no_file && self.journey == Journey::Ready, |row| {
+                                row.child(
+                                    div()
+                                        .id("journey_trial")
+                                        .cursor_pointer()
+                                        .child("試譯")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_trial(cx)),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("journey_workbench")
@@ -406,13 +419,19 @@ impl Studio {
                                 div()
                                     .w(px(image_width))
                                     .h(px(scene_height))
-                                    .when(compact_video, |scene| scene.mx_auto())
+                                    .when(compact_scene, |scene| scene.mx_auto())
                                     .flex_shrink_0()
                                     .rounded_xl()
                                     .overflow_hidden()
                                     .child(crate::gui_cat::cat_scene(step, active)),
                             )
                             .child(div().id("journey_panel").w_full().child(page))
+                            .children(self.recovery.warning.as_ref().map(|message| {
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xa65e16))
+                                    .child(message.clone())
+                            }))
                             .child(div().text_sm().text_color(rgb(0x6b584e)).child(next)),
                     )
                     .child(
@@ -449,6 +468,7 @@ impl Studio {
                     .text_color(rgb(0x6b584e))
                     .child("選好檔案，剩下的就交給我們。"),
             )
+            .children(self.recovery_card(cx))
             .child(self.version_choices(cx))
             .child(
                 div()
@@ -483,6 +503,20 @@ impl Studio {
                     .text_xs()
                     .text_color(rgb(0x6b584e))
                     .child("也可以將檔案拖放到這裡。"),
+            )
+            .child(
+                div()
+                    .id("recovery_cleanup")
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(0xad452a))
+                    .child("清理過期暫存")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let count = this.recovery.clean_expired() + asr::clean_expired_audio();
+                        this.status =
+                            format!("已清理 {count} 份過期暫存。救援副本、模型及個人檔案仍保留。");
+                        cx.notify();
+                    })),
             )
             .when(self.status != "準備好了", |panel| {
                 panel.child(
@@ -555,7 +589,7 @@ impl Studio {
             .child(div().text_sm().text_color(rgb(0x6b584e)).child(if saved {
                 "已儲存字幕，可開啟資料夾查看。"
             } else if all_passed {
-                "可直接匯出繁中 SRT。評讀與看片可自行選擇。"
+                "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。"
             } else if resume.is_some() {
                 "已保留上次的篩選和句子。可以繼續終審，也可以先儲存進度。"
             } else if self.project.original_baseline.is_some() {
@@ -620,6 +654,7 @@ impl Studio {
                         );
                     })),
             )
+            .child(self.ass_button("journey_ass", cx))
             .when(all_passed, |panel| {
                 panel.child(
                     div()

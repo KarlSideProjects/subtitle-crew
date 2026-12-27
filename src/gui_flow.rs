@@ -280,7 +280,7 @@ pub(super) fn final_step_text(
 ) -> (&'static str, &'static str, &'static str) {
     if new_case && !saved {
         if all_passed {
-            ("匯出副本", "正式 SRT", "正式匯出 SRT")
+            ("匯出副本", "SRT 或 ASS", "正式匯出 SRT 或 ASS")
         } else {
             (
                 "終審與匯出",
@@ -338,11 +338,11 @@ const ROUTE_DETAILS: [[&str; 4]; 7] = [
         "原文、譯文、待定詞、審校建議和檢查結果。",
         "按「查看爭議」直接改句，或批次通過無爭議的譯文。按 Pass 或 P 逐句接受，「儲存並 Pass」會跳到下一個爭議句。再次確認才能強制通過。",
         "盲審先對照原文與前後句，再看評語。看片時抽查密集對話和轉折。",
-        "所有譯文通過後即可正式匯出 SRT。評讀、看片與規則提醒不會阻擋匯出。",
+        "所有譯文通過後即可正式匯出 SRT 或 ASS。評讀、看片與規則提醒不會阻擋匯出。",
     ],
     [
         "目前這一版繁中字幕，以及新案的終審決定。",
-        "「正式匯出 SRT」會依原來的順序和時間寫入已通過的譯文。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
+        "「正式匯出 SRT」保留原時間。按「字幕樣式與 ASS」可選顏色、位置和雙語，時間四捨五入到 0.01 秒。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
         "匯出時會核對每句是否仍為通過的版本。若要保留稽核紀錄，可另做評讀與看片，舊進度沿用原本的另存方式。",
         "寫入成功後會顯示已正式匯出。想保留編輯紀錄，請另存進度。",
     ],
@@ -674,7 +674,7 @@ impl Studio {
                 "已存檔"
             }
         } else if all_passed {
-            "可正式匯出 SRT"
+            "可正式匯出 SRT 或 ASS"
         } else if new_case && step == 6 {
             self.final_review_status(all_passed)
         } else {
@@ -1220,7 +1220,7 @@ impl Studio {
         } else if pending > 0 {
             (2, format!("還有 {pending} 句  →  繼續補翻"))
         } else if all_passed && saved {
-            (5, "已正式匯出 SRT".into())
+            (5, "已正式匯出字幕".into())
         } else if all_passed {
             (5, format!("下一步  →  {}", final_step.2))
         } else if issues > 0 {
@@ -1305,7 +1305,7 @@ impl Studio {
                 && !review_incomplete
             {
                 if all_passed {
-                    "可正式匯出 SRT"
+                    "可正式匯出 SRT 或 ASS"
                 } else {
                     self.final_review_status(all_passed)
                 }
@@ -1809,7 +1809,7 @@ mod tests {
         assert!(ROUTE_DETAILS[5][3].contains("即可正式匯出"));
         assert_eq!(
             final_step_text(true, false, true),
-            ("匯出副本", "正式 SRT", "正式匯出 SRT")
+            ("匯出副本", "SRT 或 ASS", "正式匯出 SRT 或 ASS")
         );
         assert_eq!(final_step_text(true, true, true).0, "儲存");
         assert_eq!(final_step_text(false, false, false).2, "儲存字幕");

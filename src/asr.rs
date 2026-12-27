@@ -362,6 +362,135 @@ fn recognized_cues(work: &Path) -> Result<Vec<Cue>, String> {
     Ok(cues)
 }
 
+const ASR_JOB: &str = "subtitle-crew-asr-";
+
+fn check_asr_space(cache: &Path, duration_ms: Option<u64>) -> Result<(), String> {
+    #[cfg(test)]
+    if crate::smoke_endpoint().is_some() {
+        return Ok(());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FileSize {
+        path: String,
+        size: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        files: Vec<FileSize>,
+    }
+    let manifest: Manifest = serde_json::from_str(include_str!("../scripts/cohere-model.json"))
+        .expect("valid pinned model manifest");
+    let size_at = |file: &Path| {
+        fs::symlink_metadata(file)
+            .ok()
+            .filter(|m| m.is_file() && !is_link(m))
+            .map_or(0, |m| m.len())
+    };
+    let remaining = manifest
+        .files
+        .iter()
+        .map(|file| {
+            let path = cache.join(&file.path);
+            if size_at(&path) == file.size {
+                0
+            } else {
+                let partial = cache.join(format!("{}.part", file.path));
+                let received = size_at(&partial);
+                if received < file.size {
+                    file.size - received
+                } else {
+                    file.size
+                }
+            }
+        })
+        .sum::<u64>();
+    let audio_bytes = duration_ms.unwrap_or_default().saturating_mul(32);
+    crate::recovery::check_space(
+        cache,
+        "模型與音訊暫存",
+        remaining
+            .saturating_add(audio_bytes)
+            .saturating_add(1024 * 1024),
+    )
+}
+
+fn remove_audio_work(path: &Path) -> std::io::Result<()> {
+    const FILES: &[&str] = &[
+        "cohere_asr.py",
+        "cohere_infer.py",
+        "cohere-model.json",
+        "audio.wav",
+        SRT_FILE,
+        "speech.srt.part",
+        DEVICE_FILE,
+        LIVE_FILE,
+        "asr-live.tmp",
+    ];
+    let files = fs::read_dir(path)?
+        .map(|entry| {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| FILES.contains(&name))
+                || !metadata.is_file()
+                || is_link(&metadata)
+            {
+                return Err(std::io::Error::other("invalid audio temporary file"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(std::io::Error::other("linked audio temporary file"));
+                }
+            }
+            Ok(entry.path())
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    fs::remove_dir(path)
+}
+
+pub(super) fn clean_expired_audio() -> usize {
+    let Ok(cache) = cache_dir() else {
+        return 0;
+    };
+    let Ok(_lock) = lock_cache(&cache) else {
+        return 0;
+    };
+    fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(ASR_JOB)) else {
+                return false;
+            };
+            if suffix.len() != 6 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return false;
+            }
+            let path = entry.path();
+            if !fs::symlink_metadata(&path).is_ok_and(|m| {
+                m.is_dir()
+                    && !is_link(&m)
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 7 * 86_400)
+            }) {
+                return false;
+            }
+            remove_audio_work(&path).is_ok()
+        })
+        .count()
+}
+
 pub fn transcribe(
     path: &Path,
     track: &video::Track,
@@ -371,8 +500,12 @@ pub fn transcribe(
 ) -> Result<Vec<Cue>, String> {
     check(cancel)?;
     let cache = cache_dir()?;
-    let work = tempfile::tempdir_in(&cache).map_err(|_| SPACE)?;
     let _lock = lock_cache(&cache)?;
+    check_asr_space(&cache, track.duration_ms)?;
+    let work = tempfile::Builder::new()
+        .prefix(ASR_JOB)
+        .tempdir_in(&cache)
+        .map_err(|_| SPACE)?;
     let language = track.language.as_deref().unwrap_or_default();
     let _ = progress.send(if cache.join("model.safetensors").exists() {
         "校驗本機 Cohere Transcribe 2 模型"
@@ -637,6 +770,34 @@ mod tests {
             );
         });
         assert!(rx.try_iter().all(|label| label == AMD));
+    }
+
+    #[test]
+    fn cleanup_validates_all_entries_before_removing_audio_files() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let wav = work.join("audio.wav");
+        let unrelated = work.join("notes.txt");
+        fs::write(&wav, b"synthetic").unwrap();
+        fs::write(&unrelated, b"personal").unwrap();
+        assert!(remove_audio_work(&work).is_err());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"personal");
+        assert_eq!(fs::read(&wav).unwrap(), b"synthetic");
+        fs::remove_file(unrelated).unwrap();
+        #[cfg(unix)]
+        {
+            let link = work.join("speech.srt");
+            std::os::unix::fs::symlink(&wav, &link).unwrap();
+            assert!(remove_audio_work(&work).is_err());
+            assert_eq!(fs::read(&wav).unwrap(), b"synthetic");
+            fs::remove_file(&link).unwrap();
+            fs::hard_link(&wav, &link).unwrap();
+            assert!(remove_audio_work(&work).is_err());
+            fs::remove_file(&link).unwrap();
+        }
+        remove_audio_work(&work).unwrap();
+        assert!(!work.exists());
     }
 
     #[test]

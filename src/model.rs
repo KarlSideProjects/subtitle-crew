@@ -33,6 +33,8 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     #[serde(default)]
+    pub subtitle_style: crate::ass::Style,
+    #[serde(default)]
     pub failure_diagnostics: Vec<crate::diagnostics::FailureDiagnostic>,
     #[serde(default)]
     pub v11: crate::v11::State,
@@ -74,6 +76,8 @@ pub struct Project {
     pub settings: Settings,
     #[serde(default)]
     pub history: Vec<Edit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_drafts: BTreeMap<usize, String>,
     #[serde(default)]
     pub runs: Vec<RunUsage>,
     #[serde(default)]

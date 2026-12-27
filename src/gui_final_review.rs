@@ -25,7 +25,7 @@ pub(super) struct FinalReview {
     pub independent_stale: bool,
     pub playback_digest: Option<String>,
     pub playback_cache: Option<(String, VideoIdentity)>,
-    playback: Option<crate::review_playback::Playback>,
+    pub(super) playback: Option<crate::review_playback::Playback>,
     pub cards_enabled: bool,
     pub cards_output: Option<String>,
     pub cards_report: Option<serde_json::Value>,
@@ -687,6 +687,10 @@ fn blind_input_digest(project: &Project) -> String {
 }
 
 fn passed_srt(project: &Project) -> Result<String, String> {
+    passed_cues(project).map(|cues| srt::export(&cues, true))
+}
+
+pub(super) fn passed_cues(project: &Project) -> Result<Vec<Cue>, String> {
     let rendered = final_review::render(project)?;
     if rendered.is_empty()
         || rendered.len() != project.cues.len()
@@ -697,7 +701,7 @@ fn passed_srt(project: &Project) -> Result<String, String> {
     {
         return Err("有譯文尚未通過或已變更，請核對待審句".into());
     }
-    Ok(srt::export(&rendered, true))
+    Ok(rendered)
 }
 
 impl Studio {
@@ -726,6 +730,15 @@ impl Studio {
         self.final_resume
             .as_ref()
             .is_some_and(|r| r.revision == self.revision && r.pending == 0)
+    }
+
+    pub(super) fn refresh_history_final(&mut self, cx: &mut Context<Self>) {
+        self.final_resume = None;
+        if let Some(review) = &mut self.final_review {
+            review.bulk_passed.clear();
+            review.force_confirmation = None;
+            self.open_final_review(cx);
+        }
     }
 
     pub(super) fn restore_passed_review(&mut self) {
@@ -1815,7 +1828,7 @@ impl Studio {
         self.toggle_final_pass(index, PassAction::SaveEdit, cx);
     }
 
-    fn select_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(review) = &mut self.final_review else {
             return;
         };
@@ -1939,6 +1952,9 @@ impl Studio {
         if self.inline_editor.is_some() || !self.focus.is_focused(window) {
             return;
         }
+        if self.history_shortcut(event, window, cx) {
+            return;
+        }
         let Some(review) = &mut self.final_review else {
             return;
         };
@@ -2043,6 +2059,7 @@ impl Studio {
         let Some(review) = &mut self.final_review else {
             return;
         };
+        let previous = self.project.clone();
         let result = match action {
             BulkPass::Safe if review.force_confirmation.is_none() => {
                 let safe = review.bulk_targets(false);
@@ -2095,6 +2112,14 @@ impl Studio {
             BulkPass::Force => "已強制通過譯文",
             BulkPass::Undo => "已復原本批通過",
         };
+        self.history.record(
+            &previous,
+            &self.project,
+            match action {
+                BulkPass::Safe | BulkPass::Force => "批次通過譯文",
+                BulkPass::Undo => "撤回本批通過",
+            },
+        );
         let count = ids.len();
         let passed = !matches!(action, BulkPass::Undo);
         let changed: HashSet<_> = ids.iter().copied().collect();
@@ -2114,7 +2139,7 @@ impl Studio {
         review.browser.list_scroll.scroll_to_top_of_item(0);
         let remaining = review.rows.iter().filter(|row| !row.passed).count();
         self.status = if remaining == 0 {
-            format!("{name} {count} 句，所有譯文已審，可正式匯出 SRT")
+            format!("{name} {count} 句，所有譯文已審，可正式匯出 SRT 或 ASS")
         } else {
             format!("{name} {count} 句，還有 {remaining} 句待審")
         };
@@ -2166,11 +2191,23 @@ impl Studio {
             return;
         }
         let id = cue.id;
+        let previous = (action != PassAction::SaveEdit).then(|| self.project.clone());
         match self
             .project
             .toggle_translation_pass(cue, &review.report.digest)
         {
             Ok(passed) => {
+                if let Some(previous) = previous {
+                    self.history.record(
+                        &previous,
+                        &self.project,
+                        if passed {
+                            "通過譯文"
+                        } else {
+                            "撤回通過"
+                        },
+                    );
+                }
                 self.revision += 1;
                 review.rows[position].passed = passed;
                 review.bulk_passed.clear();
@@ -2712,6 +2749,7 @@ impl Studio {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(div().font_weight(gpui::FontWeight::BOLD).child("字幕詳情"))
+                    .child(self.ass_button("final_ass", cx))
                     .when_some(cue.zip(row), |header, (cue, row)| {
                         header.child(
                             div()
@@ -2893,6 +2931,7 @@ impl Studio {
                 project.asr_track.as_deref(),
                 start,
                 duration,
+                None,
             )?;
             if identity != video_identity(&playing_path)? {
                 return Err("影片已改變".to_string());
@@ -3011,6 +3050,7 @@ impl Studio {
             .flex()
             .flex_wrap()
             .gap_2()
+            .child(self.history_controls(cx))
             .child(
                 div()
                     .id("final_auto_critic")
@@ -3616,7 +3656,14 @@ impl Studio {
                                     .child(format!("{total} 句譯文已全部通過")),
                             )
                             .child("可以直接匯出已通過的繁中字幕，保留原時間軸。")
-                            .child(self.passed_export_button(cx).py_2())
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(self.passed_export_button(cx).py_2())
+                                    .child(self.ass_button("complete_ass", cx)),
+                            )
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::BOLD)
@@ -3768,7 +3815,7 @@ impl Studio {
                         )
                     })
                     .when(!can_submit && !all_passed, |footer| {
-                        footer.child(review_caption("所有譯文通過後即可正式匯出 SRT"))
+                        footer.child(review_caption("所有譯文通過後即可正式匯出 SRT 或 ASS"))
                     }),
             )
     }

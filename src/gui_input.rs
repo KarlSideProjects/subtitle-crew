@@ -73,6 +73,10 @@ impl TextInput {
         self
     }
 
+    pub(super) fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn value(&self) -> String {
         self.content.to_string()
     }

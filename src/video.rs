@@ -287,12 +287,83 @@ fn probed_audio_tracks(probe: &Probe) -> Result<Vec<Track>, String> {
     Ok(tracks)
 }
 
+pub struct Overlay<'a> {
+    pub dir: &'a Path,
+    pub style: subtitle_crew::ass::Style,
+    pub track: subtitle_crew::ass::Track,
+    pub cues: &'a [Cue],
+    pub speed: f64,
+}
+
+impl Overlay<'_> {
+    #[cfg(not(windows))]
+    fn filter(&self) -> Result<String, String> {
+        let data = subtitle_crew::ass::encode(self.cues, self.style, self.track)?;
+        std::fs::write(self.dir.join("preview.ass"), data).map_err(|e| e.to_string())?;
+        Ok("scale=-2:720,ass=preview.ass".into())
+    }
+
+    // The Windows runtime has drawtext but no libass. Text stays outside the filter language.
+    #[cfg(windows)]
+    fn filter(&self) -> Result<String, String> {
+        let s = self.style.normalized();
+        let fonts = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or("找不到系統字型")?
+            .join("Fonts");
+        let preferred = if s.serif {
+            "mingliu.ttc"
+        } else if s.bold {
+            "msjhbd.ttc"
+        } else {
+            "msjh.ttc"
+        };
+        let font = [
+            preferred,
+            "msjh.ttc",
+            "msyh.ttc",
+            "mingliu.ttc",
+            "meiryo.ttc",
+            "arial.ttf",
+        ]
+        .into_iter()
+        .map(|name| fonts.join(name))
+        .find(|file| file.is_file())
+        .ok_or("找不到預覽用字型")?;
+        let font = font.to_string_lossy().replace('\\', "/");
+        if !font
+            .chars()
+            .all(|c| c.is_alphanumeric() || " :./_-".contains(c))
+        {
+            return Err("字型位置無法用於預覽".into());
+        }
+        let font = font.replace(':', r"\:");
+        let mut filters = vec!["scale=-2:720".to_string()];
+        let y = if s.top {
+            s.margin.to_string()
+        } else {
+            format!("h-text_h-{}", s.margin)
+        };
+        for (i, c) in self.cues.iter().enumerate() {
+            let file = format!("line{i}.txt");
+            std::fs::write(
+                self.dir.join(&file),
+                subtitle_crew::ass::layout(c, self.track, s),
+            )
+            .map_err(|e| e.to_string())?;
+            filters.push(format!("drawtext=fontfile='{font}':textfile={file}:expansion=none:fontsize={}:fontcolor=0x{:06x}:box=1:boxcolor=0x{:06x}@{:.2}:boxborderw=3:x=(w-text_w)/2:y={y}:enable='gte(t,{:.3})*lt(t,{:.3})'",s.size,s.ink,s.paper,s.opacity as f64/100.,c.start_ms as f64/1000.,c.end_ms as f64/1000.));
+        }
+        Ok(filters.join(","))
+    }
+}
+
 pub fn review_playback_command(
     path: &Path,
     asr_stream: Option<usize>,
     asr_label: Option<&str>,
     start_ms: u64,
     duration_ms: u64,
+    overlay: Option<Overlay<'_>>,
 ) -> Result<Command, String> {
     let path = local_path(path)?;
     let probe = probe_streams(&path)?;
@@ -302,6 +373,20 @@ pub fn review_playback_command(
     // ffplay can seek back to a keyframe, so trim both streams on the video timeline.
     let range = format!("start={start:.6}:end={:.6}", start + duration);
     let mut command = crate::dependencies::command("ffplay");
+    let mut vf = format!("trim={range}");
+    let mut af = format!("atrim={range}");
+    if let Some(overlay) = overlay {
+        let speed = overlay.speed;
+        let origin = start - seek;
+        let filter = overlay.filter()?;
+        command.current_dir(overlay.dir);
+        vf.push_str(&format!(
+            ",setpts=PTS-({origin:.6})/TB,{filter},setpts=(PTS-{seek:.6}/TB)/{speed}"
+        ));
+        af.push_str(&format!(
+            ",asetpts=(PTS-({start:.6})/TB)/{speed},atempo={speed}"
+        ));
+    }
     input_options(&mut command).args([
         "-noinfbuf",
         "-autoexit",
@@ -316,9 +401,9 @@ pub fn review_playback_command(
         "-t",
         &format!("{duration:.3}"),
         "-vf",
-        &format!("trim={range}"),
+        &vf,
         "-af",
-        &format!("atrim={range}"),
+        &af,
     ]);
     if asr_stream.is_some() || asr_label.is_some() {
         let tracks = probed_audio_tracks(&probe)?;
@@ -524,6 +609,59 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ass_default_renders_white_on_black_at_the_right_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let cue = Cue {
+            id: 1,
+            start_ms: 500,
+            end_ms: 1500,
+            translation: "字幕測試".into(),
+            ..Default::default()
+        };
+        let overlay = Overlay {
+            dir: dir.path(),
+            style: Default::default(),
+            track: subtitle_crew::ass::Track::Translated,
+            cues: &[cue],
+            speed: 1.,
+        };
+        let filter = overlay.filter().unwrap();
+        let result = Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=gray:s=1280x720:r=1:d=3",
+                "-vf",
+                &filter,
+                "-pix_fmt",
+                "gray",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (frames, remainder) = result.stdout.as_chunks::<{ 1280 * 720 }>();
+        assert!(remainder.is_empty());
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0] == frames[2] && frames[0].iter().all(|p| (110..145).contains(p)));
+        assert!(frames[1].iter().any(|&p| p <= 20) && frames[1].iter().any(|&p| p >= 230));
+    }
+
     #[test]
     fn wav_progress_counts_only_audio_bytes() {
         use std::io::Write;
@@ -599,20 +737,22 @@ mod tests {
         let old: subtitle_crew::model::Project = serde_json::from_value(saved).unwrap();
         assert_eq!(old.asr_audio_stream, None);
         let old_label = format!("CPU · {}", old.asr_track.unwrap());
-        let old_command = review_playback_command(&video, None, Some(&old_label), 0, 1800).unwrap();
+        let old_command =
+            review_playback_command(&video, None, Some(&old_label), 0, 1800, None).unwrap();
         assert!(old_command
             .get_args()
             .collect::<Vec<_>>()
             .windows(2)
             .any(|args| args == ["-ast", "2"]));
-        assert!(review_playback_command(&video, None, Some("來源不明"), 0, 1800).is_err());
-        assert!(review_playback_command(&video, Some(0), Some(&old_label), 0, 1800).is_err());
+        assert!(review_playback_command(&video, None, Some("來源不明"), 0, 1800, None).is_err());
+        assert!(review_playback_command(&video, Some(0), Some(&old_label), 0, 1800, None).is_err());
         let command = review_playback_command(
             &video,
             loaded.asr_audio_stream,
             loaded.asr_track.as_deref(),
             650,
             250,
+            None,
         )
         .unwrap();
         assert!(command
