@@ -27,9 +27,16 @@ if [[ ${1:-} == --inside ]]; then
     wait_event() {
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 30))"
     }
-    sleep 2
-    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/home.png"
-    xdotool mousemove --window "$window" 538 600 click 1
+    # X11 can expose the window before GPUI paints its first clickable frame.
+    deadline=$((SECONDS + 30))
+    while :; do
+        ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/home.png"
+        button=$(ffmpeg -loglevel error -i "$SMOKE_LOG/home.png" -vf crop=1:1:503:595 -pix_fmt rgb24 -f rawvideo - | od -An -tx1)
+        [[ ${button// /} == ad452a ]] && break
+        (( SECONDS < deadline )) || { echo '首頁選影片按鈕未就緒' >&2; exit 1; }
+        sleep .2
+    done
+    xdotool windowfocus --sync "$window" mousemove --window "$window" 538 600 sleep .3 click 1
     wait_event SMOKE_FILE_LOADED
     xdotool mousemove --window "$window" 1128 50 click 1
     sleep 1
