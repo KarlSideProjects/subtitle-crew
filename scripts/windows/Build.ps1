@@ -20,15 +20,22 @@ try {
     if ($lock[0] -ne '@EXPLICIT' -or ($lock | Select-Object -Skip 1 | Where-Object {
         $_ -cnotmatch '^https://conda\.anaconda\.org/conda-forge/(win-64|noarch)/(?:[\w.+-]|%21)+#[a-f0-9]{64}$'
     })) { throw '依賴清單包含未驗證的來源或雜湊。' }
-    foreach ($name in 'python','tesseract','ffmpeg','vc14_runtime','whisper.cpp','llvm-openmp') {
+    foreach ($name in 'python','tesseract','ffmpeg','vc14_runtime','pip') {
         if (!($lock -match ('/' + [regex]::Escape($name) + '-[0-9]'))) { throw "缺少 $name" }
+    }
+    $wheels = Get-Content "$PSScriptRoot/asr-wheels.lock" | Where-Object { $_ -notmatch '^#' }
+    if (!$wheels -or ($wheels | Where-Object {
+        $_ -cnotmatch '^https://(?:files\.pythonhosted\.org/packages/[a-f0-9/]+/[\w.%-]+|download-r2\.pytorch\.org/whl/cpu/(?:torch|torchaudio)-[0-9.]+%2Bcpu-cp313-cp313-win_amd64)\.whl#sha256=[a-f0-9]{64}$'
+    })) { throw '語音辨識依賴包含未驗證的來源或雜湊。' }
+    foreach ($name in 'torch','torchaudio','numpy','transformers') {
+        if (!($wheels -match "/$name-[0-9]")) { throw "語音辨識缺少 $name" }
     }
     $null = [scriptblock]::Create((Get-Content "$PSScriptRoot/Install.ps1" -Raw))
     $stage = New-Item -ItemType Directory -Path "target/$([guid]::NewGuid())"
     try {
         New-Item -ItemType Directory -Path "$stage/scripts" | Out-Null
-        Copy-Item $binary, 'assets/logo.ico', 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock" -Destination $stage
-        Copy-Item scripts/screen_cards.py -Destination "$stage/scripts"
+        Copy-Item $binary, 'assets/logo.ico', 'LICENSE', "$PSScriptRoot/Install.cmd", "$PSScriptRoot/Install.ps1", "$PSScriptRoot/runtime.lock", "$PSScriptRoot/asr-wheels.lock" -Destination $stage
+        Copy-Item scripts/screen_cards.py, scripts/cohere_asr.py, scripts/cohere_infer.py, scripts/cohere-model.json -Destination "$stage/scripts"
         $zip = Join-Path (Resolve-Path target) 'SubtitleCrew-Windows-x64.zip'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, "$stage.zip")
