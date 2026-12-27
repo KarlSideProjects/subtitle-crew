@@ -97,12 +97,15 @@ def select_gpu(torch):
     if not torch.cuda.is_available():
         return None
     count = torch.cuda.device_count()
+    rocm = bool(torch.version.hip)
     for index in range(count):
         try:
-            sample = torch.ones((4, 4), device=f"cuda:{index}")
+            sample = torch.ones(
+                (4, 4), device=f"cuda:{index}", dtype=torch.float16 if rocm else torch.float32,
+            )
             if (sample @ sample).sum().item() == 64:
                 torch.cuda.set_device(index)
-                return "rocm" if torch.version.hip else "cuda"
+                return "rocm" if rocm else "cuda"
         except (RuntimeError, AssertionError):
             continue
     if count:
@@ -117,11 +120,12 @@ def transcribe_on_device(model_dir, audio, srt, language, backend, progress, liv
 
     # PyTorch exposes ROCm devices through the same API as CUDA.
     device = "cpu" if backend == "cpu" else "cuda"
-    dtype = (
-        torch.bfloat16
-        if device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
-        else torch.float32
-    )
+    if backend == "rocm":
+        dtype = torch.float16
+    elif device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
+        dtype = torch.bfloat16
+    else:
+        dtype = torch.float32
     processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         model_dir, local_files_only=True, use_safetensors=True, dtype=dtype,

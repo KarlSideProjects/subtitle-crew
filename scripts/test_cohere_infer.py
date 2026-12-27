@@ -208,7 +208,7 @@ class CohereInferenceTests(unittest.TestCase):
                 if mode == "cpu":
                     cuda.is_available.assert_not_called()
                 if scenario == "AMD":
-                    torch.ones.assert_called_once_with((4, 4), device="cuda:0")
+                    torch.ones.assert_called_once_with((4, 4), device="cuda:0", dtype=torch.float16)
                 snapshots = [(0, 0, "")]
                 if scenario == "GPU fails mid-audio":
                     snapshots.append((1, 1, "partial"))
@@ -232,7 +232,7 @@ class CohereInferenceTests(unittest.TestCase):
         torch.ones.side_effect = [RuntimeError("unsupported device"), bad_math, good_math]
         self.assertEqual(select_gpu(torch), "cuda")
         self.assertEqual(torch.ones.call_args_list, [
-            call((4, 4), device=f"cuda:{index}") for index in range(3)
+            call((4, 4), device=f"cuda:{index}", dtype=torch.float32) for index in range(3)
         ])
         torch.cuda.set_device.assert_called_once_with(2)
         torch.cuda.set_device.reset_mock()
@@ -242,8 +242,12 @@ class CohereInferenceTests(unittest.TestCase):
         torch.cuda.set_device.assert_not_called()
 
     def test_selected_backend_controls_device_and_empty_srt_is_successful(self):
-        for backend, device, events in [("cpu", "cpu", []), ("rocm", "cuda", ["rocm"])]:
-            torch = Mock(float32=object(), bfloat16=object(), inference_mode=nullcontext)
+        for backend, device, precision, events in [
+            ("cpu", "cpu", "float32", []),
+            ("cuda", "cuda", "bfloat16", ["cuda"]),
+            ("rocm", "cuda", "float16", ["rocm"]),
+        ]:
+            torch = Mock(float32=object(), bfloat16=object(), float16=object(), inference_mode=nullcontext)
             torch.cuda.is_available.return_value = True
             torch.cuda.is_bf16_supported.return_value = True
             transformers = Mock()
@@ -261,8 +265,9 @@ class CohereInferenceTests(unittest.TestCase):
                     transcribe_on_device(root, audio, output, None, backend, actual_events.append, Mock()), 0,
                 )
                 model_loader = transformers.AutoModelForSpeechSeq2Seq.from_pretrained
-                self.assertIs(model_loader.call_args.kwargs["dtype"], torch.float32 if device == "cpu" else torch.bfloat16)
+                self.assertIs(model_loader.call_args.kwargs["dtype"], getattr(torch, precision))
                 model_loader.return_value.to.assert_called_once_with(device)
+                self.assertEqual(torch.cuda.is_bf16_supported.call_count, int(backend == "cuda"))
                 self.assertEqual(actual_events, events)
                 self.assertEqual(output.read_bytes(), b"")
                 self.assertFalse(output.with_suffix(".srt.part").exists())
