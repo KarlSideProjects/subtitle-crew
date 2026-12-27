@@ -50,6 +50,95 @@ if [[ ${1:-} == --inside ]]; then
     for n in {1..50}; do grep -q 'SMOKE_BLIND_APPROVAL' "$BLIND_LOG/app.log" && break; sleep .2; done
     grep -q 'SMOKE_BLIND_ISSUES.*盲審人工標記有錯：人稱' "$BLIND_LOG/app.log"
     grep -q 'SMOKE_BLIND_APPROVAL blocked=true accepted=true' "$BLIND_LOG/app.log"
+    source scripts/gui-assertions.sh
+    log="$BLIND_LOG/app.log"
+    capture_message() {
+        sleep .5
+        ffmpeg -y -loglevel error -f x11grab -video_size "$2" -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/message-$1.png"
+    }
+    tap() { xdotool mousemove --window "$window" "$1" "$2" click 1; sleep .4; }
+    xdotool windowfocus "$window"
+    capture_message summary 1200x760
+    tap 1124 680
+    gui_require_event "$log" 'SMOKE_FINAL_PANEL message true'
+    capture_message first 1200x760
+    xdotool windowsize "$window" 980 660
+    sleep .6
+    xdotool mousemove --window "$window" 415 243 click --repeat 6 --delay 55 5
+    capture_message middle 980x660
+    xdotool click --repeat 35 --delay 55 5
+    capture_message last 980x660
+    tap 910 580
+    gui_require_event "$log" SMOKE_MESSAGE_END
+    gui_require_event "$log" 'SMOKE_FINAL_PANEL message false'
+    # 獨立評讀和盲審各標記一句，另一句只有閱讀及標點提醒。
+    tap 290 146
+    gui_require_event "$log" 'SMOKE_FINAL_FILTER disputed 2'
+    capture_message disputes 980x660
+    tap 316 238
+    gui_require_event "$log" 'SMOKE_INLINE edit'
+    xdotool key Escape
+    sleep .4
+    gui_forbid_event "$log" SMOKE_INLINE_SAVED
+    gui_forbid_event "$log" SMOKE_BULK
+    gui_forbid_event "$log" SMOKE_FINAL_PASS
+    tap 54 146
+    tap 742 90
+    gui_require_event "$log" 'SMOKE_BULK safe 1'
+    gui_require_event "$log" 'SMOKE_FINAL_CUE 1'
+    capture_message pending 980x660
+    tap 635 90
+    gui_require_event "$log" 'SMOKE_BULK undo 1'
+    tap 890 90
+    capture_message confirm 980x660
+    tap 890 80
+    gui_forbid_event "$log" 'SMOKE_BULK force'
+    tap 890 90
+    tap 738 80
+    gui_require_event "$log" 'SMOKE_BULK force 2'
+    tap 635 90
+    gui_require_event "$log" 'SMOKE_BULK undo 2'
+    tap 54 146
+    gui_require_event "$log" 'SMOKE_FINAL_FILTER all 3'
+    before_keys=$(wc -l <"$log")
+    xdotool key ctrl+p
+    sleep .3
+    gui_forbid_event "$log" SMOKE_FINAL_PASS
+    tap 422 518
+    gui_require_event "$log" 'SMOKE_FINAL_CUE 2'
+    xdotool key --delay 280 Left Right
+    xdotool keydown p
+    sleep 1.2
+    xdotool keyup p
+    sleep .3
+    gui_forbid_event "$log" 'SMOKE_FINAL_PASS 3'
+    xdotool key --delay 280 p p
+    sleep .6
+    tail -n "+$((before_keys + 1))" "$log" | grep -E '^SMOKE_FINAL_(CUE|PASS) ' >"$BLIND_LOG/steps"
+    diff -u - "$BLIND_LOG/steps" <<'STEPS'
+SMOKE_FINAL_PASS 1 true
+SMOKE_FINAL_CUE 2
+SMOKE_FINAL_CUE 1
+SMOKE_FINAL_CUE 2
+SMOKE_FINAL_PASS 2 true
+SMOKE_FINAL_CUE 3
+SMOKE_FINAL_PASS 3 true
+STEPS
+    tap 925 26
+    gui_require_event "$BLIND_LOG/close.log" cancel
+    touch "$BLIND_LOG/fail"
+    tap 925 26
+    gui_require_event "$BLIND_LOG/close.log" failed-path
+    capture_message save-error 980x660
+    touch "$BLIND_LOG/save"
+    tap 925 26
+    wait "$app"
+    trap - EXIT
+    python3 - "$BLIND_LOG/progress.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as saved:
+    assert set(json.load(saved)["final_review_progress"]["passes"]) == {"1", "2", "3"}
+PY
     exit
 fi
 for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do
@@ -62,6 +151,19 @@ export BLIND_LOG
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export XDG_RUNTIME_DIR="$tmp/runtime"
-mkdir -m 700 "$XDG_RUNTIME_DIR"
+mkdir -m 700 "$XDG_RUNTIME_DIR" "$tmp/bin"
+cat >"$tmp/bin/zenity" <<'DIALOG'
+#!/usr/bin/env bash
+case "$*" in
+    *--version*) echo 4.0 ;;
+    *儲存並關閉*) [[ -f "$BLIND_LOG/fail" ]] && exit 0
+        echo cancel >>"$BLIND_LOG/close.log"; exit 1 ;;
+    *儲存專案*) if [[ -f "$BLIND_LOG/save" ]]; then echo "$BLIND_LOG/progress.json"
+        else echo failed-path >>"$BLIND_LOG/close.log"; echo "$BLIND_LOG/app.log/invalid.json"; fi ;;
+    *) exit 1 ;;
+esac
+DIALOG
+chmod +x "$tmp/bin/zenity"
+export PATH="$tmp/bin:$PATH"
 export XAUTHORITY="$tmp/Xauthority"
 TMPDIR="$tmp" timeout 90s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside

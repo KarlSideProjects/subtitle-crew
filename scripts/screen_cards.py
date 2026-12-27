@@ -15,6 +15,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 RATE = 1
+PROCESS_FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PROMPT = '將每筆畫面英文翻譯成自然的繁體中文。只回傳 JSON 物件，鍵為原 ID，值為譯文；不得新增、遺漏或合併項目。保留原意，不要解釋。\n'
 
 
@@ -28,7 +29,7 @@ def digest(path):
 
 def atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='\n', dir=path.parent, delete=False) as f:
         name = f.name
         f.write(data)
     os.replace(name, path)
@@ -245,13 +246,13 @@ def main():
     if any((out / name).exists() for name in ('fn.zh-TW.srt', 'cards.json')):
         raise ValueError('輸出已存在，請使用新的輸出目錄')
     subtitles = read_srt(base)
-    duration = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(video)], text=True).strip())
+    duration = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(video)], text=True, creationflags=PROCESS_FLAGS).strip())
     if duration <= 0:
         raise ValueError('影片長度無效')
     parsed_endpoint = urlparse(endpoint)
     if parsed_endpoint.scheme not in ('http', 'https') or parsed_endpoint.username or parsed_endpoint.password or parsed_endpoint.query or parsed_endpoint.fragment or parsed_endpoint.hostname not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError('模型端點必須是本機位址')
-    version = subprocess.check_output(['tesseract', '--version'], text=True, stderr=subprocess.DEVNULL).splitlines()[0]
+    version = subprocess.check_output(['tesseract', '--version'], text=True, stderr=subprocess.DEVNULL, creationflags=PROCESS_FLAGS).splitlines()[0]
     expected = int(duration + .999999)
     source = {'video_sha256': digest(video), 'fps': 1, 'width': 960,
               'lang': os.environ.get('SCREEN_CARDS_LANG', 'eng'), 'psm': 11,
@@ -272,7 +273,7 @@ def main():
         # A terminated extraction stays in its private directory and is never trusted.
         with tempfile.TemporaryDirectory(prefix='.frames-', dir=cache) as temp:
             temp = Path(temp)
-            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(video), '-map', '0:v:0', '-vf', 'fps=1:start_time=0,scale=960:-2', '-q:v', '3', str(temp / '%08d.jpg')], check=True)
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(video), '-map', '0:v:0', '-vf', 'fps=1:start_time=0,scale=960:-2', '-q:v', '3', str(temp / '%08d.jpg')], check=True, creationflags=PROCESS_FLAGS)
             generated = sorted(temp.glob('*.jpg'))
             expected = len(generated)
             if not expected or [p.name for p in generated] != [f'{i:08}.jpg' for i in range(1, expected + 1)]:
@@ -289,7 +290,7 @@ def main():
     if any(not (frames / f'{i:08}.jpg').exists() for i in missing):
         with tempfile.TemporaryDirectory(prefix='.frames-', dir=cache) as temp:
             temp = Path(temp)
-            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(video), '-map', '0:v:0', '-vf', 'fps=1:start_time=0,scale=960:-2', '-q:v', '3', str(temp / '%08d.jpg')], check=True)
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(video), '-map', '0:v:0', '-vf', 'fps=1:start_time=0,scale=960:-2', '-q:v', '3', str(temp / '%08d.jpg')], check=True, creationflags=PROCESS_FLAGS)
             for i in missing:
                 target = frames / f'{i:08}.jpg'
                 if not target.exists():
@@ -301,13 +302,19 @@ def main():
         frame = frames / f'{i:08}.jpg'; target = ocr / f'{i:08}.tsv'
         if not frame.exists():
             raise ValueError(f'缺少取樣畫面 {i}')
-        tmp = ocr / f'{i:08}.tmp'
+        tmp = ocr / f'{i:08}.tmp.tsv'
         try:
             env = dict(os.environ, OMP_THREAD_LIMIT='1')
-            subprocess.run(['tesseract', str(frame), str(tmp), '-l', source['lang'], '--psm', '11', 'tsv'], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            os.replace(str(tmp) + '.tsv', target)
+            # Tesseract reads Windows environment paths through the local code page.
+            cwd = env.get('TESSDATA_PREFIX') if os.name == 'nt' else None
+            if cwd:
+                env['TESSDATA_PREFIX'] = '.'
+            # Pass image bytes through stdin so OCR works with Unicode paths.
+            with frame.open('rb') as image, tmp.open('wb') as output:
+                subprocess.run(['tesseract', 'stdin', 'stdout', '-l', source['lang'], '--psm', '11', '-c', 'tessedit_create_tsv=1'], check=True, env=env, cwd=cwd, stdin=image, stdout=output, stderr=subprocess.DEVNULL, creationflags=PROCESS_FLAGS)
+            os.replace(tmp, target)
         finally:
-            Path(str(tmp) + '.tsv').unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(recognize, missing))
     tracks = candidates([ocr / f'{i:08}.tsv' for i in range(1, expected + 1)], subtitles, duration)

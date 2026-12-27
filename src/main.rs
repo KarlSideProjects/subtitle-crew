@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod buddy;
 mod dependencies;
 mod gui_cat;
@@ -18,15 +20,17 @@ mod video;
 
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, Div, FocusHandle, Focusable,
-    KeyDownEvent, Window, WindowBounds, WindowOptions,
+    KeyDownEvent, Stateful, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+#[cfg(not(windows))]
+use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{fs, io::Write, path::Path};
 use subtitle_crew::model::{Mode, ModelTuning, Project};
 use subtitle_crew::{engine, qa, srt};
 
@@ -144,6 +148,7 @@ struct Studio {
     saved_project: Option<String>,
     draft_prompt: bool,
     final_review: Option<gui_final_review::FinalReview>,
+    final_resume: Option<gui_final_review::ReviewResume>,
     critic_cache: Arc<Mutex<std::collections::HashMap<String, String>>>,
     track_menu: bool,
     output_path: Option<String>,
@@ -567,6 +572,12 @@ fn stage_v5(project: &Project, suggestions: &[qa::ai::Suggestion]) -> Option<Pro
     Some(staged)
 }
 
+#[cfg(windows)]
+const UI_FONT: &str = "Microsoft JhengHei UI";
+#[cfg(not(windows))]
+const UI_FONT: &str = "Noto Sans CJK TC";
+
+#[cfg(not(windows))]
 fn dialog(args: &[&str]) -> Option<String> {
     let result = Command::new("zenity").args(args).output().ok()?;
     if !result.status.success() {
@@ -577,6 +588,171 @@ fn dialog(args: &[&str]) -> Option<String> {
             .trim_end_matches(['\n', '\r'])
             .to_string(),
     )
+}
+
+#[cfg(windows)]
+fn dialog(args: &[&str]) -> Option<String> {
+    let title = args.iter().find_map(|arg| arg.strip_prefix("--title="))?;
+    let kind = if args.contains(&"--password") {
+        "password"
+    } else if args.contains(&"--save") {
+        "save"
+    } else {
+        "open"
+    };
+    let filename = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--filename="))
+        .unwrap_or_default();
+    windows_dialog(kind, title, &[("SUBTRANS_DIALOG_FILENAME", filename)])
+}
+
+#[cfg(windows)]
+fn windows_dialog(kind: &str, title: &str, fields: &[(&str, &str)]) -> Option<String> {
+    let executable = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // Keep paths and labels out of the command so PowerShell treats them as data.
+    let script = r"
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Windows.Forms
+        [Windows.Forms.Application]::EnableVisualStyles()
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $kind = $env:SUBTRANS_DIALOG_KIND
+        if ($kind -eq 'open' -or $kind -eq 'save') {
+            $picker = if ($kind -eq 'save') {
+                $save = [Windows.Forms.SaveFileDialog]::new()
+                $save.OverwritePrompt = $env:SUBTRANS_DIALOG_TITLE -eq '儲存專案'
+                $save
+            } else {
+                [Windows.Forms.OpenFileDialog]::new()
+            }
+            $picker.Title = $env:SUBTRANS_DIALOG_TITLE
+            $picker.FileName = $env:SUBTRANS_DIALOG_FILENAME
+            if ($picker.ShowDialog() -ne 'OK') { exit 1 }
+            [Console]::Write($picker.FileName)
+            exit 0
+        }
+
+        $form = [Windows.Forms.Form]::new()
+        $form.Text = $env:SUBTRANS_DIALOG_TITLE
+        $form.Font = [Drawing.SystemFonts]::MessageBoxFont
+        $form.AutoSize = $true
+        $form.AutoSizeMode = 'GrowAndShrink'
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.TopMost = $true
+        $body = [Windows.Forms.FlowLayoutPanel]::new()
+        $body.FlowDirection = 'TopDown'
+        $body.WrapContents = $false
+        $body.AutoSize = $true
+        $body.Padding = [Windows.Forms.Padding]::new(12)
+        $form.Controls.Add($body)
+
+        $buttons = [Windows.Forms.FlowLayoutPanel]::new()
+        $buttons.WrapContents = $false
+        $buttons.AutoSize = $true
+        $ok = [Windows.Forms.Button]::new()
+        $ok.AutoSize = $true
+        $ok.DialogResult = 'OK'
+        $buttons.Controls.Add($ok)
+        $cancel = [Windows.Forms.Button]::new()
+        $cancel.Text = '取消'
+        $cancel.AutoSize = $true
+        $cancel.DialogResult = 'Cancel'
+        $form.CancelButton = $cancel
+
+        if ($kind -eq 'password') {
+            $key = [Windows.Forms.TextBox]::new()
+            $key.AccessibleName = $env:SUBTRANS_DIALOG_TITLE
+            $key.Width = 300
+            $key.UseSystemPasswordChar = $true
+            $ok.Text = '確定'
+            $body.Controls.Add($key)
+            $form.AcceptButton = $ok
+        } else {
+            $question = [Windows.Forms.Label]::new()
+            $question.AutoSize = $true
+            $question.Text = $env:SUBTRANS_DIALOG_QUESTION
+            $body.Controls.Add($question)
+            $ok.Text = $env:SUBTRANS_DIALOG_SAVE
+            $discard = [Windows.Forms.Button]::new()
+            $discard.AutoSize = $true
+            $discard.Text = $env:SUBTRANS_DIALOG_DISCARD
+            $discard.DialogResult = 'No'
+            $buttons.Controls.Add($discard)
+            $form.AcceptButton = $cancel
+        }
+        $buttons.Controls.Add($cancel)
+        $body.Controls.Add($buttons)
+        $form.ActiveControl = if ($kind -eq 'password') { $key } else { $cancel }
+        switch ($form.ShowDialog()) {
+            'OK' {
+                if ($kind -eq 'password') { [Console]::Write($key.Text) }
+                else { [Console]::Write('save') }
+                exit 0
+            }
+            'No' { [Console]::Write('discard'); exit 0 }
+            default { exit 1 }
+        }
+    ";
+    let result = dependencies::command(executable)
+        .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", script])
+        .env("SUBTRANS_DIALOG_KIND", kind)
+        .env("SUBTRANS_DIALOG_TITLE", title)
+        .envs(fields.iter().copied())
+        .output()
+        .ok()?;
+    if result.status.success() {
+        String::from_utf8(result.stdout).ok()
+    } else {
+        None
+    }
+}
+
+fn should_save_changes(closing: bool) -> Option<bool> {
+    let title = "尚未儲存的變更";
+    let (question, save, discard) = if closing {
+        ("關閉前要儲存目前進度嗎？", "儲存並關閉", "捨棄變更並關閉")
+    } else {
+        ("更換前要儲存目前進度嗎？", "儲存並更換", "捨棄變更")
+    };
+    #[cfg(not(windows))]
+    {
+        let output = Command::new("zenity")
+            .args([
+                "--question",
+                &format!("--title={title}"),
+                &format!("--text={question}"),
+                &format!("--ok-label={save}"),
+                "--cancel-label=取消",
+                &format!("--extra-button={discard}"),
+            ])
+            .output()
+            .ok()?;
+        if String::from_utf8_lossy(&output.stdout).trim() == discard {
+            Some(false)
+        } else {
+            output.status.success().then_some(true)
+        }
+    }
+    #[cfg(windows)]
+    match windows_dialog(
+        "confirm",
+        title,
+        &[
+            ("SUBTRANS_DIALOG_QUESTION", question),
+            ("SUBTRANS_DIALOG_SAVE", save),
+            ("SUBTRANS_DIALOG_DISCARD", discard),
+        ],
+    )?
+    .as_str()
+    {
+        "save" => Some(true),
+        "discard" => Some(false),
+        _ => None,
+    }
 }
 
 fn short_title(text: &str) -> String {
@@ -624,24 +800,37 @@ impl Studio {
                 .ok();
                 return;
             }
-            let install = this.update(cx, |this, cx| {
+            #[cfg(windows)]
+            this.update(cx, |this, cx| {
+                this.dependency_running = false;
                 this.dependency_status = Some(format!(
-                    "正在補齊 {}，請在系統視窗授權…",
+                    "找不到或無法執行 {}。請重新安裝字幕小隊，再重新檢查。",
                     missing.join("、")
                 ));
                 cx.notify();
-                cx.background_executor()
-                    .spawn(async move { dependencies::install(&missing) })
-            });
-            if let Ok(install) = install {
-                let result = install.await;
-                this.update(cx, |this, cx| {
-                    this.dependency_running = false;
-                    this.dependency_status =
-                        result.err().map(|error| format!("套件安裝未完成：{error}"));
+            })
+            .ok();
+            #[cfg(not(windows))]
+            {
+                let install = this.update(cx, |this, cx| {
+                    this.dependency_status = Some(format!(
+                        "正在補齊 {}，請在系統視窗授權…",
+                        missing.join("、")
+                    ));
                     cx.notify();
-                })
-                .ok();
+                    cx.background_executor()
+                        .spawn(async move { dependencies::install(&missing) })
+                });
+                if let Ok(install) = install {
+                    let result = install.await;
+                    this.update(cx, |this, cx| {
+                        this.dependency_running = false;
+                        this.dependency_status =
+                            result.err().map(|error| format!("套件安裝未完成：{error}"));
+                        cx.notify();
+                    })
+                    .ok();
+                }
             }
         })
         .detach();
@@ -676,7 +865,11 @@ impl Studio {
                             .rounded_md()
                             .bg(rgb(0xad452a))
                             .text_color(rgb(0xfffdf9))
-                            .child("重試安裝")
+                            .child(if cfg!(windows) {
+                                "重新檢查"
+                            } else {
+                                "重試安裝"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.check_dependencies(cx))),
                     )
                 },
@@ -2002,11 +2195,34 @@ impl Studio {
         self.open_editor("review_model", cx);
     }
 
+    fn close_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("close_app")
+            .flex_shrink_0()
+            .cursor_pointer()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xe5d5c5))
+            .bg(rgb(0xfffdf9))
+            .text_color(rgb(0x432d26))
+            .text_sm()
+            .hover(|button| button.bg(rgb(0xffe7cd)))
+            .child("關閉程式")
+            .on_click(cx.listener(|this, _, _, cx| this.action("close", cx)))
+    }
+
     fn action(&mut self, action: &'static str, cx: &mut Context<Self>) {
         self.action_path(action, None, cx);
     }
 
     fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if action == "close" && (self.cancel.is_some() || self.starting) {
+            self.status = "工作進行中，請先取消任務並等候結束，再關閉程式".into();
+            cx.notify();
+            return;
+        }
         if (self.cancel.is_some() || self.starting)
             && matches!(
                 action,
@@ -2063,9 +2279,18 @@ impl Studio {
         }
         let video_source = self.video_source.clone();
         let original_path = self.original_path.clone();
-        let dirty = matches!(action, "choose" | "open" | "import" | "video" | "track")
-            && !self.no_file
+        let dirty = matches!(
+            action,
+            "choose" | "open" | "import" | "video" | "track" | "close"
+        ) && !self.no_file
             && project_changed(&self.project, self.saved_project.as_deref());
+        if action == "close" && !dirty {
+            cx.quit();
+            return;
+        }
+        let closing_snapshot = (action == "close")
+            .then(|| serde_json::to_string(&self.project).ok())
+            .flatten();
         let project = self.project.clone();
         let review_model = self.review_model.clone();
         let revision = self.revision;
@@ -2087,7 +2312,8 @@ impl Studio {
             "independent_import" => (4, "匯入獨立評讀"),
             "original" => (0, "另存原文字幕"),
             "save" => (5, "儲存工作進度"),
-            "export" | "final_export" => (5, "選擇字幕存放位置"),
+            "close" => (5, "關閉程式"),
+            "export" | "export_draft" | "export_passed" | "final_export" => (5, "選擇字幕存放位置"),
             _ => (2, "調整設定"),
         };
         self.flow.log(task);
@@ -2128,32 +2354,18 @@ impl Studio {
                 action
             };
             let _ = kind_sender.send(action);
-            if matches!(action, "import" | "open" | "video" | "track") && dirty {
-                let answer = Command::new("zenity")
-                    .args([
-                        "--question",
-                        "--title=尚未儲存的變更",
-                        "--text=更換前要儲存目前進度嗎？",
-                        "--ok-label=儲存並更換",
-                        "--cancel-label=取消",
-                        "--extra-button=捨棄變更",
-                    ])
-                    .output();
-                match answer {
-                    Ok(output) if String::from_utf8_lossy(&output.stdout).trim() == "捨棄變更" =>
-                        {}
-                    Ok(output) if output.status.success() => {
-                        let path = dialog(&["--file-selection", "--save", "--title=儲存專案"])?;
-                        if let Err(error) = save_progress(&path, original_path.as_deref(), &project)
-                        {
-                            return Some(Err(error));
-                        }
-                        let _ = saved_sender.send(serde_json::to_string(&project).ok());
-                    }
-                    _ => return None,
+            if matches!(action, "import" | "open" | "video" | "track" | "close")
+                && dirty
+                && should_save_changes(action == "close")?
+            {
+                let path = dialog(&["--file-selection", "--save", "--title=儲存專案"])?;
+                if let Err(error) = save_progress(&path, original_path.as_deref(), &project) {
+                    return Some(Err(error));
                 }
+                let _ = saved_sender.send(serde_json::to_string(&project).ok());
             }
             match action {
+                "close" => Some(Ok((None, String::new()))),
                 "series_in" | "series_out" | "edit_names" | "glossary" => {
                     Some(gui_glossary::action(project, action))
                 }
@@ -2239,7 +2451,7 @@ impl Studio {
                             .ok_or_else(|| "影片沒有可用的字幕軌".to_string())?;
                         let _ = progress.send("取出影片字幕");
                         let cues = video::extract(path, track)?;
-                        if let Ok(frame) = Command::new("ffmpeg")
+                        if let Ok(frame) = dependencies::command("ffmpeg")
                             .args(["-v", "error", "-i"])
                             .arg(path)
                             .args([
@@ -2328,10 +2540,14 @@ impl Studio {
                             Ok((Some(updated), "已匯入譯文字幕".to_string()))
                         })
                 }),
-                "final_export" => dialog(&[
+                "final_export" | "export_passed" => dialog(&[
                     "--file-selection",
                     "--save",
-                    "--title=確認並匯出",
+                    if action == "export_passed" {
+                        "--title=正式匯出 SRT"
+                    } else {
+                        "--title=確認並匯出"
+                    },
                     &suggested,
                 ])
                 .map(|p| {
@@ -2353,7 +2569,7 @@ impl Studio {
                         write_new(&p, text).map(|()| {
                             let _ = output_sender.send(p.clone());
                             let message = if action == "export_draft" {
-                                "未完成草稿已存檔"
+                                "字幕副本已另存為草稿 SRT"
                             } else if project.settings.advanced.review_v6 {
                                 "已存檔，鎖定字幕保留原樣"
                             } else {
@@ -2591,6 +2807,7 @@ impl Studio {
                                 this.track_menu = false;
                                 this.draft_prompt = false;
                                 this.final_review = None;
+                                this.final_resume = None;
                             }
                             this.mode = this.project.settings.advanced.mode;
                             if this.filter {
@@ -2604,6 +2821,9 @@ impl Studio {
                                 this.selected = 0;
                             }
                             this.revision += 1;
+                            if action == "open" {
+                                this.restore_passed_review();
+                            }
                             if matches!(action, "open" | "import" | "video" | "track" | "glossary")
                                 && this.journey != gui_journey::Journey::Workbench
                             {
@@ -2630,9 +2850,27 @@ impl Studio {
                         }
                         Ok((Some(_), _)) => this.status = "資料已變更，操作結果未套用".into(),
                         Ok((None, message)) => {
-                            if action == "final_export" {
+                            if action == "close" {
+                                if this.revision == revision
+                                    && !project_changed(&this.project, closing_snapshot.as_deref())
+                                    && this.cancel.is_none()
+                                    && !this.starting
+                                    && this.inline_editor.is_none()
+                                {
+                                    cx.quit();
+                                    return;
+                                }
+                                this.status = "工作狀態已變更，請確認後再關閉程式".into();
+                                cx.notify();
+                                return;
+                            }
+                            if matches!(action, "final_export" | "export_passed") {
                                 if let Ok(path) = output_receiver.try_recv() {
-                                    this.commit_final_review(&path, cx);
+                                    if action == "export_passed" {
+                                        this.export_passed(&path, revision, cx);
+                                    } else {
+                                        this.commit_final_review(&path, cx);
+                                    }
                                 }
                                 return;
                             }
@@ -2660,7 +2898,11 @@ impl Studio {
                         }
                         Err(error) => {
                             this.flow.log(format!("{task} · 失敗"));
-                            this.status = format!("操作失敗：{}", error);
+                            this.status = if action == "close" {
+                                format!("關閉前儲存失敗：{error}")
+                            } else {
+                                format!("操作失敗：{error}")
+                            };
                         }
                     }
                 } else {
@@ -2703,7 +2945,9 @@ impl Render for Studio {
                 .flex()
                 .flex_col()
                 .when(
-                    self.journey == gui_journey::Journey::Review && self.status == "已儲存專案",
+                    self.journey == gui_journey::Journey::Review
+                        && (self.status == "已儲存專案"
+                            || self.status.starts_with("關閉前儲存失敗")),
                     |view| {
                         view.child(
                             div()
@@ -2720,12 +2964,20 @@ impl Render for Studio {
             return div()
                 .size_full()
                 .track_focus(&self.focus)
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0xfaf3e7))
                 .text_color(rgb(0x432d26))
-                .font_family("Noto Sans CJK TC")
+                .font_family(UI_FONT)
+                .child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .right_4()
+                        .child(self.close_button(cx)),
+                )
                 .child(
                     div()
                         .w(px(1120.))
@@ -2786,7 +3038,7 @@ impl Render for Studio {
                                 .id("journey_home_return")
                                 .cursor_pointer()
                                 .text_color(rgb(0xad452a))
-                                .child("回到引導")
+                                .child("返回引導")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_tuning = false;
                                     this.journey = gui_journey::Journey::Home;
@@ -3075,7 +3327,7 @@ impl Render for Studio {
             .flex_col()
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
-            .font_family("Noto Sans CJK TC")
+            .font_family(UI_FONT)
             .child(self.dependency_notice(cx))
             .when(self.draft_prompt, |panel| panel.child(self.draft_panel(cx)))
             .child(
@@ -3093,25 +3345,36 @@ impl Render for Studio {
                     .child(
                         div()
                             .w(px(276.))
-                            .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window)
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(gui_journey::crew_logo())
                             .child(
                                 div()
-                                    .text_xl()
-                                    .text_color(rgb(0xad452a))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0x432d26))
-                                    .child("字幕小隊"),
-                            ),
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap_2()
+                                    .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window)
+                                    .child(gui_journey::crew_logo())
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x432d26))
+                                            .child("字幕小隊"),
+                                    ),
+                            )
+                            .child(self.close_button(cx)),
                     )
                     .children(
                         [
                             ("import", "1 開字幕檔  →"),
                             ("start_main", "2 翻成繁中  →"),
-                            ("export", "3 存成字幕"),
+                            ("export", if self.all_translations_passed() { "3 查看終審" } else if self.project.original_baseline.is_some() {
+                                "3 集中終審"
+                            } else {
+                                "3 存成字幕"
+                            }),
                             ("open", "開啟進度"),
                             ("save", "儲存進度"),
                         ]
@@ -3135,9 +3398,10 @@ impl Render for Studio {
                                 }))
                         }),
                     )
+                    .when(self.all_translations_passed(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
                     .when(self.should_offer_film() && self.cancel.is_none() && !self.starting, |header| header.child(div().id("subtitle_only").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("只用字幕翻譯").on_click(cx.listener(|this, _, _, cx| { this.skip_film(); this.start(false, cx); }))))
-                    .when(pending == 0 && issues > 0 && !needs_v11, |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
-                    .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("回到引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
+                    .when(pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
+                    .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("返回引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(
                         div()
                             .id("toggle_tools")
@@ -3665,6 +3929,7 @@ impl Render for Studio {
                             .child(
                                 div()
                                     .id("rows")
+                                    .when_some(self.final_resume.as_ref(), |list, resume| list.track_scroll(&resume.workbench_scroll))
                                     .flex_1()
                                     .overflow_y_scroll()
                                     .when(rows.is_empty(), |list| {
@@ -4020,7 +4285,39 @@ fn smoke_endpoint() -> Option<String> {
         .filter(|endpoint| valid_smoke_endpoint(endpoint))
 }
 
+#[cfg(windows)]
+fn configure_windows_runtime() {
+    use std::env;
+
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let Some(directory) = exe.parent() else {
+        return;
+    };
+    let runtime = directory.join("runtime");
+    if !runtime.is_dir() {
+        return;
+    }
+    let inherited_path = env::var_os("PATH").unwrap_or_default();
+    let bundled_paths = [runtime.join("Library").join("bin"), runtime.clone()];
+    let paths = bundled_paths
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .chain(env::split_paths(&inherited_path));
+    if let Ok(path) = env::join_paths(paths) {
+        env::set_var("PATH", path);
+    }
+    let tessdata = runtime.join("share").join("tessdata");
+    if tessdata.is_dir() {
+        env::set_var("TESSDATA_PREFIX", tessdata);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    configure_windows_runtime();
+
     application().run(|cx: &mut App| {
         gui_input::bind(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
@@ -4136,6 +4433,7 @@ fn main() {
                             .and_then(|project| serde_json::to_string(project).ok()),
                         draft_prompt: false,
                         final_review: None,
+                        final_resume: None,
                         critic_cache: Default::default(),
                         track_menu: false,
                         output_path: None,
@@ -4227,6 +4525,10 @@ fn main() {
                         studio.open_final_review(cx);
                     }
                     studio.restore_review();
+                    studio.restore_passed_review();
+                    if studio.journey == gui_journey::Journey::Ready {
+                        studio.journey = studio.current_journey();
+                    }
                     #[cfg(not(test))]
                     if fresh {
                         studio.detect_local_model(cx);
@@ -4266,14 +4568,11 @@ mod gui_tests {
 
     #[test]
     fn saved_project_never_overwrites_its_video_even_without_original_argument() {
-        use std::os::unix::fs::symlink;
         let dir =
             std::env::temp_dir().join(format!("subtitle-protected-video-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let video = dir.join("video.mkv");
-        let alias = dir.join("alias.mkv");
         fs::write(&video, b"synthetic video").unwrap();
-        symlink(&video, &alias).unwrap();
         let project = Project {
             video_path: Some(video.to_string_lossy().into_owned()),
             ..Default::default()
@@ -4281,7 +4580,12 @@ mod gui_tests {
         let restored: Project =
             serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
         assert!(save_progress(video.to_str().unwrap(), None, &restored).is_err());
-        assert!(save_progress(alias.to_str().unwrap(), None, &restored).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias.mkv");
+            std::os::unix::fs::symlink(&video, &alias).unwrap();
+            assert!(save_progress(alias.to_str().unwrap(), None, &restored).is_err());
+        }
         assert_eq!(fs::read(&video).unwrap(), b"synthetic video");
         fs::remove_dir_all(dir).unwrap();
     }

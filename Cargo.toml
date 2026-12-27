@@ -27,3 +27,6 @@ debug = 0
 name = "subtitle-crew"
 path = "src/main.rs"
 required-features = ["gui"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }

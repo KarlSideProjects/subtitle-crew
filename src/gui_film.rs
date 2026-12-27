@@ -285,7 +285,7 @@ impl Studio {
             .justify_center()
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
-            .font_family("Noto Sans CJK TC")
+            .font_family(UI_FONT)
             .child(
                 div()
                     .w(px(790.))

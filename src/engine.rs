@@ -84,6 +84,7 @@ pub fn save(path: &Path, project: &Project) -> Result<(), String> {
     let result = (|| {
         file.write_all(&data)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)
     })();
     if result.is_err() {

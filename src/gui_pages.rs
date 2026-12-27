@@ -444,7 +444,7 @@ impl Studio {
                         .cursor_pointer()
                         .text_sm()
                         .text_color(rgb(0xad452a))
-                        .child("開啟專業編輯")
+                        .child("前往工作台")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.journey = Journey::Workbench;
                             cx.notify();

@@ -87,10 +87,30 @@ impl Studio {
                 == 1
     }
 
+    pub(super) fn can_edit_translation(&self, index: usize) -> bool {
+        self.project.cues.get(index).is_some_and(|cue| {
+            !cue.locked
+                || (self.final_review.is_some()
+                    && self
+                        .project
+                        .original_baseline
+                        .as_ref()
+                        .and_then(|base| base.get(index))
+                        .is_some_and(|src| src.id == cue.id && !src.locked)
+                    && self.project.history.iter().rev().any(|edit| {
+                        edit.cue_id == cue.id
+                            && edit.version.checked_add(2) == Some(cue.version)
+                            && edit.replacement == cue.translation
+                    }))
+        })
+    }
+
     pub fn open_editor(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let (first, second, multiline) = match kind {
             "edit" => match self.project.cues.get(self.selected) {
-                Some(cue) if !cue.locked => (cue.translation.clone(), None, true),
+                Some(cue) if self.can_edit_translation(self.selected) => {
+                    (cue.translation.clone(), None, true)
+                }
                 _ => {
                     self.status = "這句已保留或不存在".into();
                     cx.notify();
@@ -204,11 +224,12 @@ impl Studio {
                             code: finding.code.clone(),
                             reason: first,
                         });
-                    self.project.final_review_progress =
-                        Some(subtitle_crew::model::FinalReviewProgress {
-                            digest: review.report.digest.clone(),
-                            decisions: review.decisions.clone(),
-                        });
+                    let progress = self
+                        .project
+                        .final_review_progress
+                        .get_or_insert_with(Default::default);
+                    progress.digest.clone_from(&review.report.digest);
+                    progress.decisions.clone_from(&review.decisions);
                     self.revision += 1;
                     self.inline_editor = None;
                     self.status = "已記錄例外理由；請儲存專案保留進度".into();
@@ -235,6 +256,17 @@ impl Studio {
         let result: Result<(), String> = match kind {
             "edit" => {
                 let cue = updated.cues[self.selected].clone();
+                if self.final_review.is_some() && self.can_edit_translation(self.selected) {
+                    if let Err(message) =
+                        subtitle_crew::final_review::validate_translation(&cue, &first)
+                    {
+                        self.status = message;
+                        cx.notify();
+                        return;
+                    }
+                    // 只在暫存副本解除上一次手改的保護，成功後重新鎖定。
+                    updated.cues[self.selected].locked = false;
+                }
                 if engine::apply_translation(&mut updated, cue.id, cue.version, first) {
                     if self.final_review.is_some() && !engine::toggle_lock(&mut updated, cue.id) {
                         self.status = "版本已達上限，無法鎖定這句".into();
@@ -295,9 +327,6 @@ impl Studio {
                     &self.project.cues,
                 );
                 self.inline_editor = None;
-                if kind == "edit" && self.final_review.is_some() {
-                    self.open_final_review(cx);
-                }
                 self.status = if kind == "batch" {
                     "已套用批次修改"
                 } else if kind == "edit" {
@@ -306,6 +335,9 @@ impl Studio {
                     "已更新設定"
                 }
                 .into();
+                if kind == "edit" && self.final_review.is_some() {
+                    self.pass_edited_cue(cx);
+                }
                 self.inline_undo = matches!(kind, "edit" | "batch").then_some(self.revision);
                 if kind == "confirm_glossary" {
                     self.action("glossary", cx);
@@ -372,6 +404,7 @@ impl Studio {
 
     pub fn editor_page(&self, cx: &mut Context<Self>) -> Div {
         let editor = self.inline_editor.as_ref().unwrap();
+        let final_edit = editor.kind == "edit" && self.final_review.is_some();
         let title = match editor.kind {
             "edit" => "編輯這句譯文",
             "final_reason" => "填寫這項例外的理由",
@@ -387,6 +420,8 @@ impl Studio {
         let preview = editor.preview.as_ref();
         let label = if editor.kind == "glossary_details" {
             "完成".into()
+        } else if editor.kind == "edit" && self.final_review.is_some() {
+            "儲存並 Pass".into()
         } else if editor.kind == "edit" && self.manual_review_after_save() {
             "儲存並接續審校".into()
         } else if editor.kind == "confirm_names" {
@@ -406,7 +441,7 @@ impl Studio {
             .size_full()
             .bg(rgb(0xfff8ef))
             .text_color(rgb(0x49372d))
-            .font_family("Noto Sans CJK TC")
+            .font_family(UI_FONT)
             .p_6()
             .flex()
             .flex_col()
@@ -440,7 +475,7 @@ impl Studio {
                                     .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
                                     .text_xl()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .child(title),
+                                    .child(if editor.kind == "edit" && self.final_review.is_some() { format!("修改第 {} 句譯文", self.project.cues[self.selected].id) } else { title.to_string() }),
                             )
                             .child(div().text_sm().child(format!(
                                     "目前檔案：{}",
@@ -500,7 +535,7 @@ impl Studio {
                             .when(editor.kind == "batch" && preview.is_none(), |d| {
                                 d.child("尋找文字")
                             })
-                            .when(editor.kind == "edit", |d| d.child("譯文"))
+                            .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { "譯文（儲存後自動通過，接著核對下一個爭議句）" } else { "譯文" }))
                             .when(editor.kind == "settings", |d| d.child(self.settings_help("endpoint", "服務網址", "填模型服務提供的網址；例如本機服務可填 http://127.0.0.1:8080。請依服務文件填寫。", cx)))
                             .when(preview.is_none(), |d| {
                                 d.child(editor.first.clone()).when_some(
@@ -550,7 +585,7 @@ impl Studio {
                                         })),
                                 )
                             })
-                            .when(!self.status.is_empty(), |d| {
+                            .when(!final_edit && !self.status.is_empty(), |d| {
                                 d.child(div().text_sm().child(self.status.clone()))
                             }),
                     ),
@@ -589,7 +624,10 @@ impl Studio {
                                 this.inline_editor = None;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when(final_edit && !self.status.is_empty(), |d| {
+                        d.child(div().flex_1().min_w_0().text_sm().text_color(rgb(0xad452a)).child(self.status.clone()))
+                    }),
             )
     }
 }

@@ -1,7 +1,22 @@
 use super::*;
-use subtitle_crew::final_review::{self, Decision, Report};
+use gpui::{ScrollHandle, SharedString, Stateful};
+use std::collections::{HashMap, HashSet};
+use subtitle_crew::final_review::{self, Decision, Finding, Report};
+use subtitle_crew::model::Cue;
 
+#[cfg(unix)]
 type VideoIdentity = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(windows)]
+type VideoIdentity = (u64, [u8; 16], u64, i64, i64);
+
+pub(super) struct ReviewResume {
+    pub revision: u64,
+    pub pending: usize,
+    pub workbench_scroll: ScrollHandle,
+    digest: String,
+    filter: CueFilter,
+    bulk_passed: Vec<usize>,
+}
 
 pub(super) struct FinalReview {
     pub report: Report,
@@ -15,9 +30,405 @@ pub(super) struct FinalReview {
     pub cards_report: Option<serde_json::Value>,
     pub cards_running: bool,
     pub blind_choice: Option<&'static str>,
+    rendered: Vec<Cue>,
+    rows: Vec<ReviewRow>,
+    findings_by_id: HashMap<usize, Vec<usize>>,
+    film_findings: Vec<usize>,
+    browser: ReviewBrowser,
+    shortcut_focus: Option<[gpui::Subscription; 2]>,
+    bulk_passed: Vec<usize>,
+    force_confirmation: Option<Vec<usize>>,
+}
+
+const CUES_PER_PAGE: usize = 12;
+const BORDER: u32 = 0xe5d9cc;
+const PAPER: u32 = 0xfffcf8;
+const INK: u32 = 0x30231b;
+const MUTED: u32 = 0x6b594d;
+const ACCENT: u32 = 0xad452a;
+const ACTIVE: u32 = 0xf9ebe2;
+const GREEN: u32 = 0x145d48;
+const GREEN_TINT: u32 = 0xe1eee5;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CueFilter {
+    #[default]
+    All,
+    Pending,
+    Passed,
+    Disputed,
+}
+
+impl CueFilter {
+    fn includes(self, row: &ReviewRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => !row.passed,
+            Self::Passed => row.passed,
+            Self::Disputed => row.is_disputed(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReviewPanel {
+    Film,
+    Terms,
+    Tools,
+    Message,
+}
+
+#[derive(Clone, Default)]
+struct ReviewBrowser {
+    filter: CueFilter,
+    panel: Option<ReviewPanel>,
+    list_scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
+    panel_scroll: ScrollHandle,
+    shortcut_keys: [bool; 3],
+    pass_released: Option<std::time::Instant>,
+}
+
+#[derive(PartialEq)]
+enum PassAction {
+    Toggle,
+    Accept,
+    SaveEdit,
+}
+
+struct ReviewRow {
+    index: usize,
+    passed: bool,
+    has_translation: bool,
+    disputes: Vec<DisputeReason>,
+}
+
+impl ReviewRow {
+    fn can_bulk_pass(&self) -> bool {
+        !self.passed && self.has_translation
+    }
+
+    fn is_disputed(&self) -> bool {
+        self.can_bulk_pass() && !self.disputes.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DisputeReason {
+    Finding(usize),
+    Candidate,
+    Pending,
+    Deferred,
+    Conflict,
+    Stale,
+}
+
+impl DisputeReason {
+    fn label(self, findings: &[Finding]) -> &'static str {
+        match self {
+            Self::Finding(index) => match findings[index].code.as_str() {
+                "english_residue" => "英文殘留",
+                "simplified" => "簡體或用語",
+                "banned_words" => "地區用語",
+                "review_manual" => "人工核對",
+                "review_pending" => "審校待處理",
+                "glossary_pending" => "待定名詞",
+                "review_unverified" => "尚未評讀",
+                "review_failed" => "審校失敗",
+                "independent_issue" => "評讀疑點",
+                _ => "需要核對",
+            },
+            Self::Candidate => "有審校候選",
+            Self::Pending => "審校待確認",
+            Self::Deferred => "延後確認",
+            Self::Conflict => "審校分歧",
+            Self::Stale => "評讀已過期",
+        }
+    }
+
+    fn detail(self, findings: &[Finding]) -> String {
+        let explanation = match self {
+            Self::Finding(index) => findings[index].detail.as_str(),
+            Self::Candidate => "請比較候選與目前譯文。",
+            Self::Pending => "審校仍有疑點，請核對這句譯文。",
+            Self::Deferred => "這句保留給人工確認。",
+            Self::Conflict => "審校結果有分歧，請核對下方的說明。",
+            Self::Stale => "獨立評讀的版本與目前譯文不同。",
+        };
+        format!("{}　{explanation}", self.label(findings))
+    }
+}
+
+fn review_rows(
+    cues: &[Cue],
+    passed: impl Fn(&Cue) -> bool,
+    mut disputes: HashMap<usize, Vec<DisputeReason>>,
+) -> Vec<ReviewRow> {
+    let mut seen = HashSet::new();
+    cues.iter()
+        .enumerate()
+        .filter(|(_, cue)| seen.insert(cue.id))
+        .map(|(index, cue)| ReviewRow {
+            index,
+            passed: passed(cue),
+            has_translation: !cue.translation.trim().is_empty(),
+            disputes: disputes.remove(&cue.id).unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn nearest_cue(rows: &[&ReviewRow], index: usize) -> Option<usize> {
+    let position = rows.partition_point(|row| row.index < index);
+    rows.get(position)
+        .or_else(|| rows.last())
+        .map(|row| row.index)
+}
+
+fn adjacent_cue(rows: &[&ReviewRow], index: usize, forward: bool) -> Option<usize> {
+    if forward {
+        let position = rows.partition_point(|row| row.index <= index);
+        rows.get(position).map(|row| row.index)
+    } else {
+        let position = rows.partition_point(|row| row.index < index);
+        position.checked_sub(1).map(|at| rows[at].index)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReviewShortcut {
+    Pass,
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Copy)]
+enum BulkPass {
+    Safe,
+    Force,
+    Undo,
+}
+
+fn review_shortcut(key: &str) -> Option<ReviewShortcut> {
+    match key {
+        "p" => Some(ReviewShortcut::Pass),
+        "left" => Some(ReviewShortcut::Previous),
+        "right" => Some(ReviewShortcut::Next),
+        _ => None,
+    }
+}
+
+fn begin_review_shortcut(keys: &mut [bool; 3], event: &KeyDownEvent) -> Option<ReviewShortcut> {
+    let shortcut = review_shortcut(&event.keystroke.key)?;
+    // X11 過濾連發的放開事件，卻不會設定 is_held。
+    let was_held = std::mem::replace(&mut keys[shortcut as usize], true);
+    (!was_held
+        && !event.is_held
+        && !event.prefer_character_input
+        && !event.keystroke.modifiers.modified())
+    .then_some(shortcut)
+}
+
+fn index_findings(
+    findings: &[Finding],
+    cues: &[Cue],
+    independent_current: bool,
+) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
+    let known: HashSet<_> = cues.iter().map(|cue| cue.id).collect();
+    let mut by_cue = HashMap::<_, Vec<_>>::new();
+    let mut by_film = Vec::new();
+    for (index, finding) in findings.iter().enumerate() {
+        // 未取得本版評讀時，整片提示一次即可。
+        if !independent_current && finding.code == "review_unverified" {
+            continue;
+        }
+        if finding.id != 0 && known.contains(&finding.id) {
+            by_cue.entry(finding.id).or_default().push(index);
+        } else {
+            by_film.push(index);
+        }
+    }
+    (by_cue, by_film)
+}
+
+fn is_format_finding(code: &str) -> bool {
+    matches!(
+        code,
+        "cpl_over_16"
+            | "lines_over_2"
+            | "cps_over_9"
+            | "duration_under_830ms"
+            | "duration_over_7000ms"
+            | "gap_under_2_frames"
+            | "overlap"
+            | "period"
+            | "line_end_comma"
+            | "ellipsis"
+            | "dialogue_spacing"
+            | "dialogue_lines"
+            | "name_middle_dot"
+    )
+}
+
+fn index_disputes(
+    project: &Project,
+    suggestions: &[qa::ai::Suggestion],
+    findings: &[Finding],
+    findings_by_id: &HashMap<usize, Vec<usize>>,
+    rendered: &[Cue],
+    independent_stale: bool,
+) -> HashMap<usize, Vec<DisputeReason>> {
+    let mut disputes = HashMap::<_, Vec<_>>::new();
+    for (&id, indices) in findings_by_id {
+        for &index in indices {
+            if !is_format_finding(&findings[index].code) {
+                disputes
+                    .entry(id)
+                    .or_default()
+                    .push(DisputeReason::Finding(index));
+            }
+        }
+    }
+    for (ids, reason) in [
+        (
+            suggestions
+                .iter()
+                .map(|item| item.cue_id)
+                .collect::<HashSet<_>>(),
+            DisputeReason::Candidate,
+        ),
+        (
+            project.v11.pending.iter().copied().collect(),
+            DisputeReason::Pending,
+        ),
+        (
+            project.v11.deferred_pending.iter().copied().collect(),
+            DisputeReason::Deferred,
+        ),
+        (
+            project.v11.conflicts.iter().map(|item| item.id).collect(),
+            DisputeReason::Conflict,
+        ),
+    ] {
+        for id in ids {
+            disputes.entry(id).or_default().push(reason);
+        }
+    }
+    if independent_stale {
+        for id in rendered.iter().map(|cue| cue.id).collect::<HashSet<_>>() {
+            disputes.entry(id).or_default().push(DisputeReason::Stale);
+        }
+    }
+    disputes
+}
+
+fn can_reason(finding: &Finding) -> bool {
+    let sample = Report {
+        digest: String::new(),
+        findings: vec![finding.clone()],
+        srt: String::new(),
+    };
+    final_review::approve(
+        &sample,
+        &sample.digest,
+        &[Decision {
+            id: finding.id,
+            code: finding.code.clone(),
+            reason: "確認".into(),
+        }],
+    )
+    .is_ok()
+}
+
+fn review_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PAPER))
+        .text_sm()
+        .cursor_pointer()
+        .hover(|button| button.border_color(rgb(MUTED)))
+        .child(label.into())
+}
+
+fn review_card() -> Div {
+    div()
+        .min_w_0()
+        .min_h_0()
+        .bg(rgb(PAPER))
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+fn review_caption(label: impl Into<SharedString>) -> Div {
+    div().text_sm().text_color(rgb(MUTED)).child(label.into())
+}
+
+fn review_stamp(cue: &Cue) -> String {
+    srt::export(std::slice::from_ref(cue), false)
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .replace(',', ".")
+        .replace(" --> ", "–")
+}
+
+fn review_badge(passed: bool) -> Div {
+    div()
+        .px_2()
+        .rounded_sm()
+        .text_xs()
+        .flex_shrink_0()
+        .bg(rgb(if passed { GREEN_TINT } else { 0xeee8df }))
+        .text_color(rgb(if passed { GREEN } else { MUTED }))
+        .child(if passed { "Pass · 已審" } else { "待審" })
+}
+
+fn export_translation(cue: &Cue) -> &str {
+    let text = cue.translation.trim_end_matches(['\r', '\n']);
+    if text.trim().is_empty() {
+        "尚無譯文"
+    } else {
+        text
+    }
 }
 
 impl FinalReview {
+    fn visible_rows(&self) -> Vec<&ReviewRow> {
+        self.rows
+            .iter()
+            .filter(|row| self.browser.filter.includes(row))
+            .collect()
+    }
+
+    fn bulk_rows(&self, force: bool) -> impl Iterator<Item = &ReviewRow> {
+        self.rows.iter().filter(move |row| {
+            if force {
+                CueFilter::Disputed.includes(row)
+            } else {
+                row.can_bulk_pass() && row.disputes.is_empty()
+            }
+        })
+    }
+
+    fn bulk_targets(&self, force: bool) -> Vec<usize> {
+        self.bulk_rows(force)
+            .map(|row| self.rendered[row.index].id)
+            .collect()
+    }
+
+    pub(super) fn disputed_count(&self) -> usize {
+        self.bulk_rows(true).count()
+    }
+
     fn toggle_cards(&mut self) {
         self.cards_enabled = !self.cards_enabled;
     }
@@ -56,6 +467,7 @@ fn video_digest(project: &Project, path: &str) -> Result<String, String> {
         .collect())
 }
 
+#[cfg(unix)]
 fn video_identity(path: &str) -> Result<VideoIdentity, String> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(path).map_err(|e| e.to_string())?;
@@ -70,6 +482,46 @@ fn video_identity(path: &str) -> Result<VideoIdentity, String> {
         m.mtime_nsec(),
         m.ctime(),
         m.ctime_nsec(),
+    ))
+}
+
+#[cfg(windows)]
+fn video_identity(path: &str) -> Result<VideoIdentity, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+    };
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("影片不是一般檔案".into());
+    }
+    let mut id = FILE_ID_INFO::default();
+    let mut times = FILE_BASIC_INFO::default();
+    // Both buffers are writable Win32 structures of the requested class.
+    unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut id).cast(),
+            std::mem::size_of_val(&id) as u32,
+        ) == 0
+            || GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut times).cast(),
+                std::mem::size_of_val(&times) as u32,
+            ) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok((
+        id.VolumeSerialNumber,
+        id.FileId.Identifier,
+        metadata.len(),
+        times.LastWriteTime,
+        times.ChangeTime,
     ))
 }
 
@@ -113,11 +565,6 @@ fn finding_label(code: &str) -> &'static str {
     }
 }
 
-fn finding_index(review: &FinalReview, project: &Project) -> Option<usize> {
-    let id = review.report.findings.get(review.selected)?.id;
-    project.cues.iter().position(|cue| cue.id == id && id != 0)
-}
-
 fn write_final(path: &str, text: &str) -> Result<(), String> {
     use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -143,6 +590,7 @@ fn write_final(path: &str, text: &str) -> Result<(), String> {
     let result = (|| {
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
         if fs::read(&temp).map_err(|e| e.to_string())? != text.as_bytes() {
             return Err("輸出回讀不一致".into());
         }
@@ -154,6 +602,12 @@ fn write_final(path: &str, text: &str) -> Result<(), String> {
 }
 
 fn submission_directory() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("無法找到提交紀錄位置")?;
+    #[cfg(unix)]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -164,6 +618,19 @@ fn submission_directory() -> Result<std::path::PathBuf, String> {
     Ok(base.join("subtitle-crew/submissions"))
 }
 
+fn private_directory(path: &Path, recursive: bool) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(recursive)
+        .create(path)
+        .map_err(|e| e.to_string())
+}
+
 fn publish_final(
     report: &Report,
     digest: &str,
@@ -172,7 +639,6 @@ fn publish_final(
     directory: &Path,
     video_digest: &str,
 ) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     final_review::approve(report, digest, decisions)?;
     if digest.len() != 64
         || !digest.bytes().all(|b| b.is_ascii_hexdigit())
@@ -189,11 +655,7 @@ fn publish_final(
         "findings": report.findings, "decisions": ordered,
     }))
     .map_err(|e| e.to_string())?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(|e| e.to_string())?;
+    private_directory(directory, true)?;
     let record_path = directory.join(format!("{digest}.json"));
     if let Err(error) = write_final(record_path.to_str().ok_or("紀錄路徑不合法")?, &record) {
         if fs::read(&record_path).ok().as_deref() != Some(record.as_bytes()) {
@@ -220,7 +682,132 @@ fn blind_input_digest(project: &Project) -> String {
     final_review::fingerprint(&serde_json::to_vec(&value).unwrap_or_default())
 }
 
+fn passed_srt(project: &Project) -> Result<String, String> {
+    let rendered = final_review::render(project)?;
+    if rendered.is_empty()
+        || rendered.len() != project.cues.len()
+        || !rendered
+            .iter()
+            .enumerate()
+            .all(|(i, cue)| cue.id == i + 1 && project.translation_passed(cue))
+    {
+        return Err("有譯文尚未通過或已變更，請核對待審句".into());
+    }
+    Ok(srt::export(&rendered, true))
+}
+
 impl Studio {
+    pub(super) fn export_passed(&mut self, path: &str, revision: u64, cx: &mut Context<Self>) {
+        if self.revision != revision || self.cancel.is_some() || self.starting {
+            self.status = "工作狀態已變更，請重新匯出".into();
+        } else {
+            match passed_srt(&self.project).and_then(|text| write_new(path, text)) {
+                Ok(()) => {
+                    self.output_path = Some(path.into());
+                    self.flow.exported = Some(revision);
+                    self.flow.log("已正式匯出 SRT");
+                    self.status = format!("已正式匯出 SRT：{path}");
+                    #[cfg(test)]
+                    if smoke_endpoint().is_some() {
+                        eprintln!("SMOKE_PASSED_EXPORT");
+                    }
+                }
+                Err(error) => self.status = format!("未匯出：{error}"),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn all_translations_passed(&self) -> bool {
+        self.final_resume
+            .as_ref()
+            .is_some_and(|r| r.revision == self.revision && r.pending == 0)
+    }
+
+    pub(super) fn restore_passed_review(&mut self) {
+        let Some(progress) = self.project.final_review_progress.as_ref() else {
+            return;
+        };
+        if self.project.original_baseline.is_none()
+            || self.project.cues.is_empty()
+            || progress.passes.len() != self.project.cues.len()
+        {
+            return;
+        }
+        if final_review::render(&self.project)
+            .is_ok_and(|cues| cues.iter().all(|cue| self.project.translation_passed(cue)))
+        {
+            self.final_resume = Some(ReviewResume {
+                revision: self.revision,
+                pending: 0,
+                workbench_scroll: ScrollHandle::new(),
+                digest: progress.digest.clone(),
+                filter: CueFilter::Pending,
+                bulk_passed: Vec::new(),
+            });
+        }
+    }
+
+    fn leave_final_review(&mut self, guide: bool, cx: &mut Context<Self>) {
+        if self.cancel.is_some() || self.starting || self.flow.dialog.is_some() {
+            self.status = "請先等目前的工作結束，再離開終審".into();
+            cx.notify();
+            return;
+        }
+        let Some(review) = self.final_review.take() else {
+            return;
+        };
+        let workbench_scroll = ScrollHandle::new();
+        workbench_scroll.scroll_to_top_of_item(self.selected);
+        self.final_resume = Some(ReviewResume {
+            revision: self.revision,
+            pending: review.rows.iter().filter(|row| !row.passed).count(),
+            workbench_scroll,
+            digest: review.report.digest,
+            filter: review.browser.filter,
+            bulk_passed: review.bulk_passed,
+        });
+        self.journey = if guide {
+            self.show_tuning = false;
+            self.current_journey()
+        } else {
+            // 工作台的舊篩選可能會把正在核對的句子移出選取。
+            self.filter = false;
+            self.issue_filter = false;
+            gui_journey::Journey::Workbench
+        };
+        self.status = "已保留終審位置，離開前請儲存進度".into();
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!(
+                "SMOKE_FINAL_BACK {}",
+                if guide { "guide" } else { "workbench" }
+            );
+        }
+        cx.notify();
+    }
+
+    fn passed_export_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        review_button("export_passed", "正式匯出 SRT")
+            .bg(rgb(GREEN))
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(|this, _, _, cx| this.action("export_passed", cx)))
+    }
+
+    fn final_navigation(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                review_button("final_back", "返回工作台")
+                    .on_click(cx.listener(|this, _, _, cx| this.leave_final_review(false, cx))),
+            )
+            .child(
+                review_button("final_guide", "返回引導")
+                    .on_click(cx.listener(|this, _, _, cx| this.leave_final_review(true, cx))),
+            )
+    }
+
     pub(super) fn open_final_review(&mut self, cx: &mut Context<Self>) {
         if self.cancel.is_some() || self.starting {
             self.status = "請先停止工作並等候結束，再進行終審".into();
@@ -229,8 +816,8 @@ impl Studio {
             let independent_stale = strict.is_err() && self.project.independent_review.is_some();
             let assessment = strict
                 .or_else(|_| final_review::assess(base, &self.project, self.project.video_fps));
-            match assessment {
-                Ok(mut report) => {
+            match assessment.and_then(|report| Ok((report, final_review::render(&self.project)?))) {
+                Ok((mut report, rendered)) => {
                     self.flow.log_kind(
                         crate::gui_flow::HistoryKind::Rule,
                         format!("技術全檢完成 · 共 {} 項待檢視", report.findings.len()),
@@ -245,13 +832,69 @@ impl Studio {
                         .filter(|p| p.digest == report.digest)
                         .map(|p| p.decisions.clone())
                         .unwrap_or_default();
-                    if let Some(index) = report
-                        .findings
-                        .first()
-                        .and_then(|f| self.project.cues.iter().position(|c| c.id == f.id))
-                    {
-                        self.selected = index;
+                    let (findings_by_id, film_findings) = index_findings(
+                        &report.findings,
+                        &rendered,
+                        self.project.independent_review.is_some() && !independent_stale,
+                    );
+                    let rows = review_rows(
+                        &rendered,
+                        |cue| self.project.translation_passed(cue),
+                        index_disputes(
+                            &self.project,
+                            &self.suggestions,
+                            &report.findings,
+                            &findings_by_id,
+                            &rendered,
+                            independent_stale,
+                        ),
+                    );
+                    let mut browser = self
+                        .final_review
+                        .as_ref()
+                        .map(|r| r.browser.clone())
+                        .unwrap_or_default();
+                    let resume = self
+                        .final_resume
+                        .take()
+                        .filter(|r| r.digest == report.digest);
+                    let continue_pending = self.final_review.is_none()
+                        && resume.is_none()
+                        && rows.iter().any(|row| row.passed)
+                        && rows.iter().any(|row| !row.passed);
+                    if continue_pending || rows.iter().all(|row| row.passed) {
+                        browser.filter = CueFilter::Pending;
                     }
+                    if let Some(resume) = &resume {
+                        browser.filter = resume.filter;
+                        #[cfg(test)]
+                        if smoke_endpoint().is_some() {
+                            eprintln!(
+                                "SMOKE_FINAL_RESUME {:?} {}",
+                                browser.filter,
+                                self.selected + 1
+                            );
+                        }
+                    }
+                    if browser.filter == CueFilter::Passed
+                        && rows.get(self.selected).is_some_and(|row| !row.passed)
+                    {
+                        browser.filter = CueFilter::Pending;
+                    }
+                    let visible: Vec<_> = rows
+                        .iter()
+                        .filter(|row| browser.filter.includes(row))
+                        .collect();
+                    self.selected = nearest_cue(&visible, self.selected).unwrap_or(self.selected);
+                    if let Ok(position) =
+                        visible.binary_search_by_key(&self.selected, |row| row.index)
+                    {
+                        browser.list_scroll.scroll_to_item(position % CUES_PER_PAGE);
+                    }
+                    let selected = rendered
+                        .get(self.selected)
+                        .and_then(|cue| findings_by_id.get(&cue.id))
+                        .map_or(0, |findings| findings[0]);
                     let playback_cache = self
                         .final_review
                         .as_ref()
@@ -267,10 +910,22 @@ impl Studio {
                         .as_ref()
                         .and_then(|r| r.cards_report.clone());
                     let cards_running = self.final_review.as_ref().is_some_and(|r| r.cards_running);
+                    let shortcut_focus = self
+                        .final_review
+                        .as_mut()
+                        .and_then(|review| review.shortcut_focus.take());
+                    let resumed = resume.is_some();
+                    let bulk_passed = self
+                        .final_review
+                        .as_mut()
+                        .filter(|old| old.report.digest == report.digest)
+                        .map(|old| std::mem::take(&mut old.bulk_passed))
+                        .or_else(|| resume.map(|r| r.bulk_passed))
+                        .unwrap_or_default();
                     self.final_review = Some(FinalReview {
                         report,
                         decisions,
-                        selected: 0,
+                        selected,
                         independent_stale,
                         playback_digest: None,
                         playback_cache,
@@ -279,6 +934,14 @@ impl Studio {
                         cards_report,
                         cards_running,
                         blind_choice: None,
+                        rendered,
+                        rows,
+                        findings_by_id,
+                        film_findings,
+                        browser,
+                        shortcut_focus,
+                        bulk_passed,
+                        force_confirmation: None,
                     });
                     if !independent_stale
                         && self
@@ -336,8 +999,12 @@ impl Studio {
                             .is_none_or(|p| p.digest != blind_input_digest(&self.project))
                     {
                         "缺少可綁定的智慧分流紀錄；低風險盲審需重新審校"
+                    } else if continue_pending {
+                        "已載入審閱進度，現在只列待審句。選「全部」可查看已審譯文。"
+                    } else if resumed {
+                        "已回到上次的終審清單。"
                     } else {
-                        "請核對問題，再確認並匯出"
+                        "批次通過只接受譯文。技術提醒和其他檢查仍會保留。"
                     }
                     .into();
                     #[cfg(test)]
@@ -346,6 +1013,7 @@ impl Studio {
                     }
                 }
                 Err(error) => {
+                    self.final_review = None;
                     self.status = format!("無法建立終審：{error}；可另存草稿");
                     self.draft_prompt = true;
                 }
@@ -610,16 +1278,11 @@ impl Studio {
         cx.notify();
         let worker_cancel = cancel.clone();
         let work = cx.background_executor().spawn(async move {
-            use std::os::unix::fs::DirBuilderExt;
             let root = submission_directory()?
                 .parent()
                 .ok_or("無法找到資料位置")?
                 .join("screen-cards");
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&root)
-                .map_err(|e| e.to_string())?;
+            private_directory(&root, true)?;
             use sha2::{Digest, Sha256};
             use std::io::Read;
             let mut file = fs::File::open(&video).map_err(|e| e.to_string())?;
@@ -642,34 +1305,58 @@ impl Studio {
                 .map_err(|e| e.to_string())?
                 .as_nanos();
             let out = root.join(format!("{}-{stamp}", std::process::id()));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&out)
-                .map_err(|e| e.to_string())?;
+            private_directory(&out, false)?;
             let base_path = out.join("base.srt");
             fs::write(&base_path, base).map_err(|e| e.to_string())?;
-            let script = out.join("screen_cards.py");
-            fs::write(&script, include_str!("../scripts/screen_cards.py"))
-                .map_err(|e| e.to_string())?;
-            use std::os::unix::process::CommandExt;
-            let mut child = Command::new("python3")
-                .arg(script)
+            #[cfg(unix)]
+            let mut command = {
+                use std::os::unix::process::CommandExt;
+                let script = out.join("screen_cards.py");
+                fs::write(&script, include_str!("../scripts/screen_cards.py"))
+                    .map_err(|e| e.to_string())?;
+                let mut command = Command::new("python3");
+                command.process_group(0).arg(script);
+                command
+            };
+            #[cfg(windows)]
+            let mut command = {
+                let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+                let script = executable
+                    .parent()
+                    .ok_or("找不到字卡工具目錄")?
+                    .join("scripts/screen_cards.py");
+                if !script.is_file() {
+                    return Err("缺少 scripts/screen_cards.py，請重新安裝字幕小隊".into());
+                }
+                let mut command = crate::dependencies::command("python.exe");
+                command.args(["-X", "utf8"]).arg(script);
+                command
+            };
+            let mut child = command
                 .arg(&video)
                 .arg(&base_path)
                 .arg(&out)
                 .arg(endpoint)
                 .arg(model)
                 .arg(cache)
-                .process_group(0)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("無法啟動字卡工具：{e}"))?;
             loop {
                 if worker_cancel.load(Ordering::Acquire) {
+                    #[cfg(unix)]
                     let _ = Command::new("/bin/kill")
                         .args(["-TERM", "--", &format!("-{}", child.id())])
                         .status();
+                    #[cfg(windows)]
+                    {
+                        let _ = crate::dependencies::command("taskkill.exe")
+                            .args(["/F", "/T", "/PID", &child.id().to_string()])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("已停止".to_string());
@@ -866,18 +1553,23 @@ impl Studio {
             .p_4()
             .child(
                 div()
-                    .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(crate::gui_journey::crew_logo())
+                    .child(
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
+                            .child(crate::gui_journey::crew_logo()),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .child(div().text_lg().child("一起核對字幕"))
                             .child("先看原文、譯文和前後句，再記錄判定"),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .child(self.close_button(cx)),
             )
             .child(div().text_sm().child(format!(
                 "盲審進度　{} / {}",
@@ -1008,6 +1700,12 @@ impl Studio {
                                 this.open_final_review(cx);
                                 #[cfg(test)]
                                 if std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some() {
+                                    this.status = (1..=40)
+                                        .map(|n| {
+                                            format!("第 {n} 筆測試訊息　請核對這一行的完整內容。")
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
                                     if let Some(review) = &this.final_review {
                                         let decisions: Vec<_> = review
                                             .report
@@ -1069,29 +1767,1164 @@ impl Studio {
             );
         }
         page.child(
+            self.final_navigation(cx)
+                .child(
+                    review_button("blind_save", "儲存進度")
+                        .on_click(cx.listener(|this, _, _, cx| this.action("save", cx))),
+                )
+                .when(
+                    self.final_review
+                        .as_ref()
+                        .is_some_and(|r| !r.rows.is_empty() && r.rows.iter().all(|row| row.passed)),
+                    |nav| nav.child(self.passed_export_button(cx)),
+                ),
+        )
+        .child(
             div()
-                .id("blind_pause")
-                .cursor_pointer()
-                .px_3()
-                .py_2()
-                .child("暫停，返回工作台保存進度")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.final_review = None;
-                    this.journey = gui_journey::Journey::Workbench;
-                    cx.notify();
-                })),
+                .id("blind_status")
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(review_caption(self.status.clone())),
         )
     }
 
-    pub(super) fn final_review_page(&self, cx: &mut Context<Self>) -> Div {
-        if let Some(progress) = &self.project.blind_audit_progress {
-            if !progress.revealed && progress.digest == blind_input_digest(&self.project) {
-                return self.blind_review_page(cx);
+    fn edit_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select_final_cue(index, cx);
+        if let Some(review) = &mut self.final_review {
+            review.force_confirmation = None;
+            self.open_editor("edit", cx);
+        }
+    }
+
+    pub(super) fn pass_edited_cue(&mut self, cx: &mut Context<Self>) {
+        let index = self.selected;
+        // 重檢後這句可能已離開爭議清單，先在待審中核對同一版譯文。
+        if let Some(review) = &mut self.final_review {
+            review.browser.filter = CueFilter::Pending;
+        }
+        self.open_final_review(cx);
+        if self.selected != index || self.final_review.is_none() {
+            return;
+        }
+        self.toggle_final_pass(index, PassAction::SaveEdit, cx);
+    }
+
+    fn select_final_cue(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let Some(cue) = review.rendered.get(index) else {
+            return;
+        };
+        let id = cue.id;
+        if self.selected != index {
+            review.playback_digest = None;
+        }
+        self.selected = index;
+        review.selected = review
+            .findings_by_id
+            .get(&id)
+            .map_or(0, |findings| findings[0]);
+        review.browser.detail_scroll.scroll_to_top_of_item(0);
+        if let Some(position) = review
+            .visible_rows()
+            .iter()
+            .position(|row| row.index == index)
+        {
+            review
+                .browser
+                .list_scroll
+                .scroll_to_item(position % CUES_PER_PAGE);
+        }
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!("SMOKE_FINAL_CUE {id}");
+        }
+        cx.notify();
+    }
+
+    fn filter_final_cues(&mut self, filter: CueFilter, cx: &mut Context<Self>) {
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let entering_disputes =
+            filter == CueFilter::Disputed && review.browser.filter != CueFilter::Disputed;
+        review.browser.filter = filter;
+        review.force_confirmation = None;
+        review.browser.list_scroll.scroll_to_top_of_item(0);
+        let rows = review.visible_rows();
+        let next = if entering_disputes {
+            rows.first().map(|row| row.index)
+        } else {
+            nearest_cue(&rows, self.selected)
+        };
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            let name = match filter {
+                CueFilter::All => "all",
+                CueFilter::Pending => "pending",
+                CueFilter::Passed => "passed",
+                CueFilter::Disputed => "disputed",
+            };
+            eprintln!("SMOKE_FINAL_FILTER {name} {}", rows.len());
+        }
+        if let Some(index) = next {
+            self.select_final_cue(index, cx);
+        } else {
+            review.playback_digest = None;
+            cx.notify();
+        }
+    }
+
+    fn toggle_final_panel(&mut self, panel: ReviewPanel, cx: &mut Context<Self>) {
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        review.browser.panel = (review.browser.panel != Some(panel)).then_some(panel);
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            let name = match panel {
+                ReviewPanel::Film => "film",
+                ReviewPanel::Terms => "terms",
+                ReviewPanel::Tools => "tools",
+                ReviewPanel::Message => {
+                    let scroll = &review.browser.panel_scroll;
+                    if review.browser.panel.is_none()
+                        && scroll.max_offset().y > px(0.)
+                        && -scroll.offset().y >= scroll.max_offset().y - px(1.)
+                    {
+                        eprintln!("SMOKE_MESSAGE_END");
+                    }
+                    "message"
+                }
+            };
+            eprintln!(
+                "SMOKE_FINAL_PANEL {name} {}",
+                review.browser.panel.is_some()
+            );
+        }
+        review.browser.panel_scroll.scroll_to_top_of_item(0);
+        cx.notify();
+    }
+
+    fn handle_final_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_editor.is_some() || !self.focus.is_focused(window) {
+            return;
+        }
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        if review.shortcut_focus.is_none() {
+            review.shortcut_focus = Some([
+                cx.on_blur(&self.focus, window, Self::clear_final_shortcuts),
+                cx.observe_window_activation(window, Self::clear_final_shortcuts),
+            ]);
+        }
+        let Some(shortcut) = begin_review_shortcut(&mut review.browser.shortcut_keys, event) else {
+            return;
+        };
+        if self.flow.dialog.is_some() || self.cancel.is_some() || self.starting {
+            return;
+        }
+        match shortcut {
+            ReviewShortcut::Pass => {
+                // X11 的連發放開與按下偶爾會分兩批送達。
+                if review
+                    .browser
+                    .pass_released
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(50))
+                {
+                    return;
+                }
+                self.toggle_final_pass(self.selected, PassAction::Accept, cx);
+            }
+            ReviewShortcut::Previous | ReviewShortcut::Next => {
+                let forward = shortcut == ReviewShortcut::Next;
+                if let Some(index) = adjacent_cue(&review.visible_rows(), self.selected, forward) {
+                    self.select_final_cue(index, cx);
+                }
             }
         }
-        let review = self.final_review.as_ref().unwrap();
-        let blind_summary = self
+        cx.stop_propagation();
+    }
+
+    fn release_final_shortcut(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let (Some(key), Some(review)) = (
+            review_shortcut(&event.keystroke.key),
+            &mut self.final_review,
+        ) {
+            review.browser.shortcut_keys[key as usize] = false;
+            if key == ReviewShortcut::Pass {
+                review.browser.pass_released = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    fn clear_final_shortcuts(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(review) = &mut self.final_review {
+            review.browser.shortcut_keys = [false; 3];
+        }
+    }
+
+    fn blind_review_open(&self) -> bool {
+        self.project
+            .blind_audit_progress
+            .as_ref()
+            .is_some_and(|progress| {
+                !progress.revealed && progress.digest == blind_input_digest(&self.project)
+            })
+    }
+
+    fn final_bulk_available(&self, review: &FinalReview) -> bool {
+        self.flow.dialog.is_none()
+            && self.cancel.is_none()
+            && !self.starting
+            && !review.cards_running
+            && self.inline_editor.is_none()
+    }
+
+    fn request_force_final_bulk(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = &self.final_review else {
+            return;
+        };
+        if !self.final_bulk_available(review)
+            || review.force_confirmation.is_some()
+            || self.blind_review_open()
+        {
+            return;
+        }
+        let force = review.bulk_targets(true);
+        if !force.is_empty() {
+            self.final_review.as_mut().unwrap().force_confirmation = Some(force);
+            cx.notify();
+        }
+    }
+
+    fn apply_final_bulk(&mut self, action: BulkPass, cx: &mut Context<Self>) {
+        let Some(review) = &self.final_review else {
+            return;
+        };
+        if !self.final_bulk_available(review) || self.blind_review_open() {
+            return;
+        }
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let result = match action {
+            BulkPass::Safe if review.force_confirmation.is_none() => {
+                let safe = review.bulk_targets(false);
+                if safe.is_empty() {
+                    return;
+                }
+                self.project
+                    .pass_translations(&review.rendered, &review.report.digest, &safe)
+            }
+            BulkPass::Force => {
+                let Some(confirmed) = review.force_confirmation.take() else {
+                    return;
+                };
+                let force = review.bulk_targets(true);
+                if confirmed != force {
+                    self.status = "待審字幕已有變動，請重新確認".into();
+                    cx.notify();
+                    return;
+                }
+                self.project
+                    .pass_translations(&review.rendered, &review.report.digest, &force)
+            }
+            BulkPass::Undo
+                if review.force_confirmation.is_none() && !review.bulk_passed.is_empty() =>
+            {
+                self.project
+                    .undo_translation_passes(
+                        &review.rendered,
+                        &review.report.digest,
+                        &review.bulk_passed,
+                    )
+                    .map(|()| std::mem::take(&mut review.bulk_passed))
+            }
+            _ => return,
+        };
+        let ids = match result {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => {
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.status = error;
+                cx.notify();
+                return;
+            }
+        };
+        let name = match action {
+            BulkPass::Safe => "已通過無爭議譯文",
+            BulkPass::Force => "已強制通過譯文",
+            BulkPass::Undo => "已復原本批通過",
+        };
+        let count = ids.len();
+        let passed = !matches!(action, BulkPass::Undo);
+        let changed: HashSet<_> = ids.iter().copied().collect();
+        for row in &mut review.rows {
+            if changed.contains(&review.rendered[row.index].id) {
+                row.passed = passed;
+            }
+        }
+        if passed {
+            review.bulk_passed = ids;
+        }
+        self.revision += 1;
+        if review.browser.filter != CueFilter::Disputed {
+            review.browser.filter = CueFilter::Pending;
+        }
+        review.browser.panel = None;
+        review.browser.list_scroll.scroll_to_top_of_item(0);
+        let remaining = review.rows.iter().filter(|row| !row.passed).count();
+        self.status = if remaining == 0 {
+            format!("{name} {count} 句，所有譯文已審，可正式匯出 SRT")
+        } else {
+            format!("{name} {count} 句，還有 {remaining} 句待審")
+        };
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            let label = match action {
+                BulkPass::Safe => "safe",
+                BulkPass::Force => "force",
+                BulkPass::Undo => "undo",
+            };
+            eprintln!("SMOKE_BULK {label} {count}");
+        }
+        let visible = review.visible_rows();
+        let first = if review.browser.filter == CueFilter::Disputed {
+            nearest_cue(&visible, self.selected)
+        } else {
+            visible.first().map(|row| row.index)
+        };
+        if let Some(index) = first {
+            self.select_final_cue(index, cx);
+        } else {
+            review.playback_digest = None;
+            cx.notify();
+        }
+    }
+
+    fn toggle_final_pass(&mut self, index: usize, action: PassAction, cx: &mut Context<Self>) {
+        if self.flow.dialog.is_some()
+            || self.cancel.is_some()
+            || self.starting
+            || self.selected != index
+        {
+            return;
+        }
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let Ok(position) = review.rows.binary_search_by_key(&index, |row| row.index) else {
+            return;
+        };
+        let row = &review.rows[position];
+        let cue = &review.rendered[index];
+        if !review.browser.filter.includes(row)
+            || (action != PassAction::Toggle
+                && (row.passed || self.project.translation_passed(cue)))
+            || (!row.passed && cue.translation.trim().is_empty())
+        {
+            return;
+        }
+        let id = cue.id;
+        match self
             .project
+            .toggle_translation_pass(cue, &review.report.digest)
+        {
+            Ok(passed) => {
+                self.revision += 1;
+                review.rows[position].passed = passed;
+                review.bulk_passed.clear();
+                review.force_confirmation = None;
+                self.status = format!(
+                    "第 {id} 句{}",
+                    if passed {
+                        "已接受這版譯文"
+                    } else {
+                        "已撤回 Pass"
+                    }
+                );
+                #[cfg(test)]
+                if smoke_endpoint().is_some() {
+                    eprintln!("SMOKE_FINAL_PASS {id} {passed}");
+                }
+                if review.browser.panel == Some(ReviewPanel::Message) {
+                    review.browser.panel = None;
+                }
+                if passed && action == PassAction::SaveEdit && review.disputed_count() > 0 {
+                    review.browser.filter = CueFilter::Disputed;
+                } else if passed && review.rows.iter().all(|row| row.passed) {
+                    review.browser.filter = CueFilter::Pending;
+                }
+                if passed || review.browser.filter == CueFilter::Passed {
+                    let rows = review.visible_rows();
+                    let next = if passed && review.browser.filter == CueFilter::Disputed {
+                        adjacent_cue(&rows, index, true)
+                            .or_else(|| rows.first().map(|row| row.index))
+                    } else {
+                        nearest_cue(&rows, index + usize::from(passed))
+                    };
+                    if let Some(next) = next.filter(|next| *next != index) {
+                        self.select_final_cue(next, cx);
+                        return;
+                    }
+                    if next.is_none() {
+                        review.playback_digest = None;
+                    }
+                }
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
+    }
+
+    fn final_finding_card(
+        &self,
+        review: &FinalReview,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let finding = &review.report.findings[index];
+        let (label, detail) = if finding.code == "review_unverified" {
+            (
+                "獨立評讀未驗",
+                if finding.detail.trim().is_empty() {
+                    "獨立評讀還沒核實這句。"
+                } else {
+                    finding.detail.as_str()
+                },
+            )
+        } else {
+            (finding_label(&finding.code), finding.detail.as_str())
+        };
+        let reason = review
+            .decisions
+            .iter()
+            .find(|d| d.id == finding.id && d.code == finding.code);
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0xfaf6f0))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(label),
+                    )
+                    .when(can_reason(finding), |row| {
+                        row.child(
+                            review_button(
+                                "final_reason",
+                                if reason.is_some() {
+                                    "修改例外理由"
+                                } else {
+                                    "填例外理由"
+                                },
+                            )
+                            .id(("final_reason", index))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(review) = &mut this.final_review {
+                                        review.selected = index;
+                                        this.open_editor("final_reason", cx);
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(div().text_sm().child(detail.to_owned()))
+            .when_some(reason, |card, decision| {
+                card.child(review_caption(format!("例外理由　{}", decision.reason)))
+            })
+    }
+
+    fn final_cue_detail(
+        &self,
+        review: &FinalReview,
+        row: &ReviewRow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cue = &review.rendered[row.index];
+        let suggestions: Vec<_> = self
+            .suggestions
+            .iter()
+            .filter(|s| s.cue_id == cue.id)
+            .collect();
+        let grouped = self.project.settings.advanced.review_v5;
+        #[cfg(test)]
+        if !suggestions.is_empty() && smoke_endpoint().is_some() {
+            eprintln!("SMOKE_FINAL_SUGGESTION");
+        }
+        let mut detail = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(review.browser.filter == CueFilter::Disputed, |detail| {
+                detail.child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(ACTIVE))
+                        .text_color(rgb(ACCENT))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(gpui::FontWeight::BOLD).child("爭議原因"))
+                        .children(row.disputes.iter().map(|reason| {
+                            div()
+                                .text_sm()
+                                .child(reason.detail(&review.report.findings))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(review_caption("繁中譯文"))
+                    .child(
+                        div()
+                            .text_xl()
+                            .line_height(px(31.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(export_translation(cue).to_owned()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(review_caption("原文"))
+                    .child(div().text_color(rgb(MUTED)).child(cue.original.clone())),
+            );
+        if review.browser.filter == CueFilter::Pending {
+            if let Some(index) = row.disputes.iter().find_map(|reason| match reason {
+                DisputeReason::Finding(index) => Some(*index),
+                _ => None,
+            }) {
+                detail = detail.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(ACCENT))
+                        .child(format!("請核對　{}", review.report.findings[index].detail)),
+                );
+            }
+        }
+        if matches!(
+            review.browser.filter,
+            CueFilter::Pending | CueFilter::Disputed
+        ) {
+            for (label, index) in [
+                ("前一句", self.selected.checked_sub(1)),
+                ("後一句", Some(self.selected + 1)),
+            ] {
+                if let Some(other) = index.and_then(|at| review.rendered.get(at)) {
+                    detail = detail.child(review_caption(format!(
+                        "{label} #{}　{}",
+                        other.id,
+                        export_translation(other)
+                    )));
+                }
+            }
+        }
+        if !suggestions.is_empty() {
+            let mut candidates = div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(ACTIVE))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(gpui::FontWeight::BOLD).child("審校候選"));
+            for suggestion in suggestions {
+                candidates = candidates.child(div().text_sm().child(format!(
+                    "{}（{}）",
+                    suggestion.replacement, suggestion.reason
+                )));
+            }
+            if grouped {
+                if let Some(unit) = self
+                    .project
+                    .review_session
+                    .units
+                    .iter()
+                    .find(|unit| unit.suggestions.iter().any(|item| item.cue_id == cue.id))
+                    .filter(|unit| unit.suggestions.len() > 1)
+                {
+                    candidates = candidates.child(review_caption("選擇後會一次決定以下整組候選"));
+                    for item in unit.suggestions.iter().filter(|item| item.cue_id != cue.id) {
+                        candidates = candidates.child(div().text_sm().child(format!(
+                            "#{}　{}（{}）",
+                            item.cue_id, item.replacement, item.reason
+                        )));
+                    }
+                }
+            }
+            detail =
+                detail.child(
+                    candidates.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                review_button(
+                                    "final_accept",
+                                    if grouped {
+                                        "採用整組候選"
+                                    } else {
+                                        "採用候選"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.decide_final_candidate(true, cx),
+                                )),
+                            )
+                            .child(
+                                review_button(
+                                    "final_reject",
+                                    if grouped {
+                                        "保留整組原譯"
+                                    } else {
+                                        "保留原譯"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.decide_final_candidate(false, cx),
+                                )),
+                            ),
+                    ),
+                );
+        }
+        if let Some(findings) = review.findings_by_id.get(&cue.id) {
+            detail = detail
+                .child(review_caption(format!("這句有 {} 項問題", findings.len())))
+                .children(
+                    findings
+                        .iter()
+                        .map(|&index| self.final_finding_card(review, index, cx)),
+                );
+        }
+        let v11 = &self.project.v11;
+        if v11.pending.contains(&cue.id) || v11.deferred_pending.contains(&cue.id) {
+            detail = detail.child(review_caption("審校仍有疑點，請核對這句譯文。"));
+        }
+        for conflict in v11.conflicts.iter().filter(|item| item.id == cue.id) {
+            detail = detail.child(review_caption(format!("審校發現分歧：{}", conflict.claim)));
+        }
+        detail
+    }
+
+    fn decide_final_candidate(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let revision = self.revision;
+        self.journey_decide(accept);
+        if self.revision != revision {
+            self.open_final_review(cx);
+        }
+        cx.notify();
+    }
+
+    fn final_review_list(
+        &self,
+        review: &FinalReview,
+        rows: &[&ReviewRow],
+        position: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let page = position.unwrap_or(0) / CUES_PER_PAGE;
+        let page_count = rows.len().div_ceil(CUES_PER_PAGE).max(1);
+        let start = page * CUES_PER_PAGE;
+        let prev = start.checked_sub(CUES_PER_PAGE).map(|at| rows[at].index);
+        let next = rows.get(start + CUES_PER_PAGE).map(|row| row.index);
+        let mut list = div()
+            .id("final_cues")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&review.browser.list_scroll)
+            .flex()
+            .flex_col();
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .child(review_caption(match review.browser.filter {
+                        CueFilter::All => "沒有字幕",
+                        CueFilter::Pending => "沒有待審字幕",
+                        CueFilter::Passed => "還沒有標記 Pass 的字幕",
+                        CueFilter::Disputed => "目前沒有待審的爭議譯文",
+                    })),
+            );
+        }
+        for row in rows.iter().skip(start).take(CUES_PER_PAGE) {
+            let index = row.index;
+            let cue = &review.rendered[index];
+            let selected = index == self.selected;
+            list = list.child(
+                div()
+                    .id(("final_cue", index))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .relative()
+                    .when(selected, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(rgb(ACCENT)),
+                        )
+                    })
+                    .bg(rgb(if selected { ACTIVE } else { PAPER }))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(ACTIVE)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_final_cue(index, cx)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .pt_1()
+                            .flex_shrink_0()
+                            .child(format!("#{}", cue.id)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(21.))
+                                    .line_clamp(3)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(export_translation(cue).to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x_2()
+                                    .gap_y_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(review_stamp(cue)),
+                                    )
+                                    .child(review_badge(row.passed))
+                                    .when(review.browser.filter == CueFilter::Disputed, |badges| {
+                                        let label = row.disputes[0].label(&review.report.findings);
+                                        badges.child(
+                                            div()
+                                                .px_2()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .bg(rgb(ACTIVE))
+                                                .text_color(rgb(ACCENT))
+                                                .child(if row.disputes.len() <= 1 {
+                                                    label.to_owned()
+                                                } else {
+                                                    format!("{label}等 {} 項", row.disputes.len())
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(review.browser.filter == CueFilter::Disputed, |line| {
+                        let editable = self.can_edit_translation(index);
+                        line.child(if editable {
+                            review_button("final_dispute_edit", "修改").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.edit_final_cue(index, cx);
+                                },
+                            ))
+                        } else {
+                            review_button("final_dispute_edit", "已鎖定")
+                                .opacity(0.45)
+                                .cursor_default()
+                        })
+                    }),
+            );
+        }
+        review_card()
+            .w(gpui::relative(0.36))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("字幕清單"))
+                    .child(review_caption(format!("{} 句", rows.len()))),
+            )
+            .child(list)
+            .when(page_count > 1, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            review_button("final_prev", "上一頁")
+                                .when_some(prev, |button, at| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_final_cue(at, cx)
+                                    }))
+                                })
+                                .when(prev.is_none(), |button| {
+                                    button.opacity(0.45).cursor_default()
+                                }),
+                        )
+                        .child(review_caption(format!("{} / {} 頁", page + 1, page_count)))
+                        .child(
+                            review_button("final_next", "下一頁")
+                                .when_some(next, |button, at| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_final_cue(at, cx)
+                                    }))
+                                })
+                                .when(next.is_none(), |button| {
+                                    button.opacity(0.45).cursor_default()
+                                }),
+                        ),
+                )
+            })
+    }
+
+    fn final_detail_card(
+        &self,
+        review: &FinalReview,
+        rows: &[&ReviewRow],
+        position: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let prev = adjacent_cue(rows, self.selected, false);
+        let next = adjacent_cue(rows, self.selected, true);
+        let row = position.map(|at| rows[at]);
+        let cue = row.map(|row| &review.rendered[row.index]);
+        let editable = self.can_edit_translation(self.selected);
+        let body = div()
+            .id("final_detail")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&review.browser.detail_scroll)
+            .p_4()
+            .child(row.map_or_else(
+                || {
+                    review_caption(if review.browser.filter == CueFilter::Disputed {
+                        "沒有待審的爭議譯文。可切回「待審」查看其他句子。"
+                    } else if review.browser.filter == CueFilter::Pending {
+                        "所有譯文已審，可儲存進度或切到「全部」查看。"
+                    } else {
+                        "這個篩選沒有字幕可查看"
+                    })
+                },
+                |row| self.final_cue_detail(review, row, cx),
+            ));
+        review_card()
+            .flex_1()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("字幕詳情"))
+                    .when_some(cue.zip(row), |header, (cue, row)| {
+                        header.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT))
+                                        .child(format!("#{}", cue.id)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(review_stamp(cue)),
+                                )
+                                .child(review_badge(row.passed)),
+                        )
+                    }),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().flex().flex_wrap().gap_2().when_some(
+                        cue.zip(row),
+                        |buttons, (cue, row)| {
+                            let can_pass = (!cue.translation.trim().is_empty() || row.passed)
+                                && self.cancel.is_none()
+                                && !self.starting;
+                            let index = row.index;
+                            buttons
+                                .child(
+                                    review_button(
+                                        "final_pass",
+                                        if row.passed {
+                                            "Pass · 撤回"
+                                        } else {
+                                            "Pass · 接受譯文"
+                                        },
+                                    )
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .bg(rgb(if row.passed { GREEN_TINT } else { GREEN }))
+                                    .text_color(rgb(if row.passed { GREEN } else { 0xffffff }))
+                                    .when(can_pass, |button| {
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_final_pass(index, PassAction::Toggle, cx)
+                                        }))
+                                    })
+                                    .when(!can_pass, |button| {
+                                        button.opacity(0.45).cursor_default()
+                                    }),
+                                )
+                                .child(
+                                    review_button(
+                                        "final_edit",
+                                        if !editable {
+                                            "譯文已鎖定"
+                                        } else {
+                                            "修改譯文"
+                                        },
+                                    )
+                                    .when(editable, |button| {
+                                        button.on_click(cx.listener(|this, _, _, cx| {
+                                            this.edit_final_cue(this.selected, cx)
+                                        }))
+                                    })
+                                    .when(!editable, |button| {
+                                        button.opacity(0.45).cursor_default()
+                                    }),
+                                )
+                                .when(self.video_source.is_some(), |buttons| {
+                                    buttons.child(review_button("final_play", "播放片段").on_click(
+                                        cx.listener(|this, _, _, cx| this.play_final_clip(cx)),
+                                    ))
+                                })
+                                .when(review.playback_digest.is_some(), |buttons| {
+                                    buttons.child(
+                                        review_button("final_watched", "記錄已抽看").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.record_final_clip(cx)
+                                            }),
+                                        ),
+                                    )
+                                })
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                review_button("final_video_prev", "‹ 上一句")
+                                    .when_some(prev, |button, at| {
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_final_cue(at, cx)
+                                        }))
+                                    })
+                                    .when(prev.is_none(), |button| {
+                                        button.opacity(0.45).cursor_default()
+                                    }),
+                            )
+                            .child(
+                                review_button("final_video_next", "下一句 ›")
+                                    .when_some(next, |button, at| {
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_final_cue(at, cx)
+                                        }))
+                                    })
+                                    .when(next.is_none(), |button| {
+                                        button.opacity(0.45).cursor_default()
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    fn play_final_clip(&mut self, cx: &mut Context<Self>) {
+        let index = self.selected;
+        let Some((path, cue)) = self.video_source.as_ref().and_then(|v| {
+            self.project
+                .cues
+                .get(index)
+                .map(|cue| (v.0.clone(), cue.clone()))
+        }) else {
+            self.status = "請選擇字幕並載入影片".into();
+            cx.notify();
+            return;
+        };
+        let project = self.project.clone();
+        let cached = self
+            .final_review
+            .as_ref()
+            .and_then(|r| r.playback_cache.clone());
+        let revision = self.revision;
+        let Some(review) = &self.final_review else {
+            return;
+        };
+        let report_digest = review.report.digest.clone();
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!("SMOKE_FINAL_PLAY {}", cue.id);
+        }
+        if let Some(r) = &mut self.final_review {
+            r.playback_digest = None;
+        }
+        self.status = "播放中，請看完片段".into();
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let identity = video_identity(&path)?;
+            let before = match cached {
+                Some((digest, cached_identity)) if cached_identity == identity => digest,
+                _ => video_digest(&project, &path)?,
+            };
+            if identity != video_identity(&path)? {
+                return Err("影片已改變".to_string());
+            }
+            let start = cue.start_ms.saturating_sub(3000) as f64 / 1000.0;
+            let duration = (cue.end_ms.saturating_sub(cue.start_ms) + 6000) as f64 / 1000.0;
+            let status = crate::dependencies::command("ffplay")
+                .args([
+                    "-autoexit",
+                    "-ss",
+                    &start.to_string(),
+                    "-t",
+                    &duration.to_string(),
+                    "-i",
+                ])
+                .arg(&path)
+                .status()
+                .map_err(|e| e.to_string())?;
+            let after = video_identity(&path)?;
+            verify_playback(
+                status.success(),
+                &format!("{identity:?}"),
+                &format!("{after:?}"),
+            )?;
+            Ok::<_, String>((path, before, identity))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected != index
+                    || this
+                        .final_review
+                        .as_ref()
+                        .is_none_or(|review| review.report.digest != report_digest)
+                {
+                    return;
+                }
+                match result {
+                    Ok((path, digest, identity))
+                        if video_identity(&path).ok() == Some(identity)
+                            && this.revision == revision
+                            && this.video_source.as_ref().is_some_and(|v| v.0 == path) =>
+                    {
+                        if let Some(r) = &mut this.final_review {
+                            r.playback_cache = Some((digest.clone(), identity));
+                            r.playback_digest = Some(digest);
+                        }
+                        this.status = "播放完成，抽查後可記錄看片結果".into();
+                    }
+                    Ok(_) => this.status = "資料已改變，請重新播放".into(),
+                    Err(error) => this.status = format!("無法播放：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn record_final_clip(&mut self, cx: &mut Context<Self>) {
+        if let Some(digest) = self
+            .final_review
+            .as_ref()
+            .and_then(|r| r.playback_digest.clone())
+        {
+            self.project.video_review_digest = Some(digest);
+            self.revision += 1;
+            self.open_final_review(cx);
+            self.status = "已記錄此版本的看片抽查；請儲存進度".into();
+        } else {
+            self.status = "請先完整播放片段，再記錄看片抽查".into();
+        }
+        cx.notify();
+    }
+
+    fn final_blind_summary(&self) -> Option<String> {
+        self.project
             .blind_audit_progress
             .as_ref()
             .filter(|p| p.revealed && p.digest == blind_input_digest(&self.project))
@@ -1129,278 +2962,147 @@ impl Studio {
                     .collect::<Vec<_>>()
                     .join("；");
                 format!("{rate}；{strata}")
-            });
-        let mut list = div()
-            .id("final_findings")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            })
+    }
+
+    fn final_review_tools(&self, review: &FinalReview, cx: &mut Context<Self>) -> Div {
+        let buttons = div()
             .flex()
-            .flex_col()
-            .gap_2();
-        let start = (review.selected / 50) * 50;
-        for (index, finding) in review
-            .report
-            .findings
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(50)
-        {
-            let id = finding.id;
-            let decided = review
-                .decisions
-                .iter()
-                .any(|d| d.id == id && d.code == finding.code);
-            let location = if id == 0 {
-                "全片".to_string()
-            } else {
-                format!("第 {id} 句")
-            };
-            let text = format!(
-                "{}　{}：{}{}",
-                finding_label(&finding.code),
-                location,
-                finding.detail,
-                if decided { "（已填理由）" } else { "" }
-            );
-            list = list.child(
-                div()
-                    .id(("final_finding", index))
-                    .cursor_pointer()
-                    .p_2()
-                    .bg(rgb(if index == review.selected {
-                        0xffe7cd
-                    } else {
-                        0xfffdf9
-                    }))
-                    .child(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(review) = &mut this.final_review {
-                            review.selected = index;
-                        }
-                        if let Some(i) = this.project.cues.iter().position(|c| c.id == id) {
-                            this.selected = i;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        let rendered = final_review::render(&self.project).unwrap_or_default();
-        let cue = review
-            .report
-            .findings
-            .get(review.selected)
-            .and_then(|finding| rendered.iter().find(|cue| cue.id == finding.id));
-        let has_suggestion =
-            cue.is_some_and(|cue| self.suggestions.iter().any(|s| s.cue_id == cue.id));
-        #[cfg(test)]
-        if has_suggestion && smoke_endpoint().is_some() {
-            eprintln!("SMOKE_FINAL_SUGGESTION");
-        }
-        let can_edit = cue.is_some_and(|cue| !cue.locked);
-        let can_reason = review
-            .report
-            .findings
-            .get(review.selected)
-            .is_some_and(|finding| {
-                let mut sample = review.report.clone();
-                sample.findings = vec![finding.clone()];
-                final_review::approve(
-                    &sample,
-                    &sample.digest,
-                    &[Decision {
-                        id: finding.id,
-                        code: finding.code.clone(),
-                        reason: "確認".into(),
-                    }],
-                )
-                .is_ok()
-            });
-        let can_submit = !review.independent_stale
-            && self.cancel.is_none()
-            && !self.starting
-            && self.project.independent_review.is_some()
-            && self.video_source.is_some()
-            && self.project.video_review_digest.is_some()
-            && final_review::approve(&review.report, &review.report.digest, &review.decisions)
-                .is_ok();
-        let mut detail = div().flex().flex_col().gap_2();
-        if let Some(cue) = cue {
-            detail = detail
-                .child(format!("#{}　原文：{}", cue.id, cue.original))
-                .child(format!("目前譯文：{}", cue.translation));
-            if self.project.settings.advanced.review_v5 {
-                if let Some(unit) = self
-                    .project
-                    .review_session
-                    .units
-                    .iter()
-                    .find(|unit| unit.suggestions.iter().any(|item| item.cue_id == cue.id))
-                {
-                    if unit.suggestions.len() > 1 {
-                        detail = detail.child("此操作會一次決定以下整組候選：");
-                        for item in unit.suggestions.iter().filter(|item| item.cue_id != cue.id) {
-                            detail = detail.child(format!(
-                                "#{}：{}（{}）",
-                                item.cue_id, item.replacement, item.reason
-                            ));
-                        }
-                    }
-                }
-            }
-            for suggestion in self.suggestions.iter().filter(|s| s.cue_id == cue.id) {
-                detail = detail.child(format!(
-                    "審校候選：{}（{}）",
-                    suggestion.replacement, suggestion.reason
-                ));
-            }
-        }
-        div()
-            .size_full()
-            .track_focus(&self.focus)
-            .bg(rgb(0xfaf3e7))
-            .text_color(rgb(0x432d26))
-            .font_family("Noto Sans CJK TC")
-            .p_4()
-            .flex()
-            .flex_col()
+            .flex_wrap()
             .gap_2()
             .child(
                 div()
-                    .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("集中終審"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x806d62))
-                            .child("技術全檢 → 目前：集中終審 → 匯出副本"),
-                    ),
-            )
-            .when_some(blind_summary, |page, summary| page.child(div().id("blind_summary").max_h(px(80.)).overflow_y_scroll().child(summary)))
-            .child(div().child(format!(
-                "終審另計 {} 項問題（技術檢查及審校、名詞待確認）；影音同步未驗。修改後須重新檢查。",
-                review.report.findings.len()
-            )))
-            .child(
-                div()
-                    .id("final_terms")
-                    .max_h(px(64.))
-                    .overflow_y_scroll()
-                    .child(format!(
-                        "待定詞表：{}",
-                        self.project
-                            .glossary
-                            .pending
-                            .iter()
-                            .map(|t| format!("{} → {}", t.source, t.preferred))
-                            .collect::<Vec<_>>()
-                            .join("、")
-                    )),
+                    .id("final_auto_critic")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0xffe7cd))
+                    .child(if self.cancel.is_some() {
+                        "停止評讀"
+                    } else {
+                        "開始逐條評讀"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.start_independent_review(cx))),
             )
             .child(
                 div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("final_prev")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("上一頁")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(r) = &mut this.final_review {
-                                    r.selected = r.selected.saturating_sub(50);
-                                    if let Some(i) = finding_index(r, &this.project) {
-                                        this.selected = i;
-                                    }
+                    .id("final_cards_toggle")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0xffe7cd))
+                    .child(if review.cards_enabled {
+                        "字卡補譯：開"
+                    } else {
+                        "字卡補譯：關"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(r) = &mut this.final_review {
+                            r.toggle_cards();
+                        }
+                        if this
+                            .final_review
+                            .as_ref()
+                            .is_some_and(|r| !r.cards_enabled && r.cards_running)
+                        {
+                            if let Some(cancel) = &this.cancel {
+                                cancel.store(true, Ordering::Release);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(review.cards_enabled, |group| {
+                group.child(
+                    div()
+                        .id("final_cards_start")
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xffe7cd))
+                        .child(if self.cancel.is_some() {
+                            "停止字卡掃描"
+                        } else {
+                            "掃描畫面字卡"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.start_screen_cards(cx))),
+                )
+            })
+            .when(review.cards_output.is_some(), |group| {
+                group.child(
+                    div()
+                        .id("final_cards_open")
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xffe7cd))
+                        .child("查看字卡草稿")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(path) = this
+                                .final_review
+                                .as_ref()
+                                .and_then(|r| r.cards_output.as_ref())
+                            {
+                                let path = Path::new(path);
+                                if path.is_dir() {
+                                    cx.open_with_system(path);
+                                } else {
+                                    this.status = "找不到字卡草稿資料夾".into();
                                 }
-                                cx.notify();
-                            })),
-                    )
-                    .child(format!("第 {} 頁", start / 50 + 1))
-                    .child(
-                        div()
-                            .id("final_next")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("下一頁")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(r) = &mut this.final_review {
-                                    if start + 50 < r.report.findings.len() {
-                                        r.selected = start + 50;
-                                        if let Some(i) = finding_index(r, &this.project) {
-                                            this.selected = i;
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(list)
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
-                    .id("final_detail")
-                    .max_h(px(150.))
-                    .overflow_y_scroll()
-                    .child(detail),
+                    .id("final_import_critic")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0xffe7cd))
+                    .child("匯入獨立評讀")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.action("independent_import", cx);
+                    })),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("final_video_prev")
-                            .cursor_pointer()
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("上一句")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected = this.selected.saturating_sub(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(format!(
-                        "看片定位：{}",
-                        self.project
-                            .cues
-                            .get(self.selected)
-                            .map(|c| format!("第 {} 句", c.id))
-                            .unwrap_or_else(|| "沒有字幕".into())
-                    ))
-                    .child(
-                        div()
-                            .id("final_video_next")
-                            .cursor_pointer()
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("下一句")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected = (this.selected + 1)
-                                    .min(this.project.cues.len().saturating_sub(1));
-                                cx.notify();
-                            })),
-                    ),
+                    .id("final_glossary")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0xffe7cd))
+                    .child("核對詞表")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.final_review = None;
+                        this.action("glossary", cx);
+                    })),
             )
+            .child(
+                div()
+                    .id("final_refresh")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0xffe7cd))
+                    .child("重新檢查")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_final_review(cx);
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(buttons)
             .when(review.cards_report.is_some(), |page| {
                 let mut list = div()
                     .id("final_cards_list")
@@ -1435,7 +3137,7 @@ impl Studio {
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some((path, _, _)) = &this.video_source {
-                                        let result = Command::new("ffplay")
+                                        let result = crate::dependencies::command("ffplay")
                                             .args([
                                                 "-autoexit",
                                                 "-ss",
@@ -1458,461 +3160,591 @@ impl Studio {
                 }
                 page.child(list)
             })
-            .child(div().text_sm().child(self.status.clone()))
+    }
+
+    fn final_review_panel(
+        &self,
+        review: &FinalReview,
+        selected: ReviewPanel,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let content = match selected {
+            ReviewPanel::Film => {
+                let mut film = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("全片問題"));
+                if review.film_findings.is_empty() {
+                    film = film.child(review_caption("沒有全片層級的問題"));
+                }
+                film.children(
+                    review
+                        .film_findings
+                        .iter()
+                        .map(|index| self.final_finding_card(review, *index, cx)),
+                )
+                .when_some(self.final_blind_summary(), |film, summary| {
+                    film.child(review_caption(summary))
+                })
+            }
+            ReviewPanel::Terms => {
+                let pending = &self.project.glossary.pending;
+                let confirmed = &self.project.settings.advanced.terms;
+                let mut terms = div().flex().flex_col().gap_1().child(
+                    div().font_weight(gpui::FontWeight::BOLD).child(format!(
+                        "詞表 · 待定 {} 個 · 已採用 {} 個",
+                        pending.len(),
+                        confirmed.len()
+                    )),
+                );
+                for (label, entries) in [("待定", pending), ("已採用", confirmed)] {
+                    if !entries.is_empty() {
+                        terms = terms.child(review_caption(label));
+                    }
+                    for entry in entries {
+                        let mut row = format!("{} → {}", entry.source, entry.preferred);
+                        if !entry.aliases.is_empty() {
+                            row.push_str(&format!("　別名 {}", entry.aliases.join("、")));
+                        }
+                        if !entry.forbidden.is_empty() {
+                            row.push_str(&format!("　不用 {}", entry.forbidden.join("、")));
+                        }
+                        terms = terms.child(div().text_sm().child(row));
+                    }
+                }
+                terms
+            }
+            ReviewPanel::Tools => self.final_review_tools(review, cx),
+            ReviewPanel::Message => div()
+                .text_sm()
+                .line_height(px(22.))
+                .child(self.status.clone()),
+        };
+        div()
+            .id("final_panel")
+            .flex_shrink_0()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_md()
+            .bg(rgb(PAPER))
+            .p_2()
+            .child(
+                div()
+                    .id(match selected {
+                        ReviewPanel::Film => "final_film_findings",
+                        ReviewPanel::Terms => "final_terms",
+                        ReviewPanel::Tools => "final_review_tools",
+                        ReviewPanel::Message => "final_message",
+                    })
+                    .max_h(px(110.))
+                    .overflow_y_scroll()
+                    .track_scroll(&review.browser.panel_scroll)
+                    .child(content),
+            )
+    }
+
+    fn final_bulk_actions(
+        &self,
+        review: &FinalReview,
+        force: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let available = self.final_bulk_available(review);
+        let actions = div()
+            .ml_auto()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2();
+        if let Some(confirmed) = &review.force_confirmation {
+            return div()
+                .ml_auto()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .child(
+                    actions
+                        .child(
+                            review_button(
+                                "final_bulk_confirm",
+                                format!("確認強制通過 {} 句", confirmed.len()),
+                            )
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(0xffffff))
+                            .when(available, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_final_bulk(BulkPass::Force, cx)
+                                }))
+                            })
+                            .when(!available, |button| button.opacity(0.45).cursor_default()),
+                        )
+                        .child(
+                            review_button("final_bulk_cancel", "取消強制通過")
+                                .w(px(148.))
+                                .text_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(review) = &mut this.final_review {
+                                        review.force_confirmation = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("這批有疑點。接受譯文後，其他檢查仍須個別處理。"),
+                );
+        }
+        let safe = review.bulk_rows(false).count();
+        let can_safe = available && safe > 0;
+        let can_force = available && force > 0;
+        let actions = actions.when(!review.bulk_passed.is_empty(), |actions| {
+            actions.child(
+                review_button("final_bulk_undo", "復原本批")
+                    .when(available, |button| {
+                        button.on_click(
+                            cx.listener(|this, _, _, cx| this.apply_final_bulk(BulkPass::Undo, cx)),
+                        )
+                    })
+                    .when(!available, |button| button.opacity(0.45).cursor_default()),
+            )
+        });
+        if safe == 0 && force == 0 {
+            return actions;
+        }
+        actions
+            .child(
+                review_button("final_bulk_safe", format!("通過無爭議 {safe} 句"))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .bg(rgb(GREEN))
+                    .text_color(rgb(0xffffff))
+                    .when(can_safe, |button| {
+                        button.on_click(
+                            cx.listener(|this, _, _, cx| this.apply_final_bulk(BulkPass::Safe, cx)),
+                        )
+                    })
+                    .when(!can_safe, |button| button.opacity(0.45).cursor_default()),
+            )
+            .child(
+                review_button("final_bulk_force", format!("強制通過 {force} 句"))
+                    .w(px(148.))
+                    .text_center()
+                    .text_color(rgb(ACCENT))
+                    .when(can_force, |button| {
+                        button.on_click(
+                            cx.listener(|this, _, _, cx| this.request_force_final_bulk(cx)),
+                        )
+                    })
+                    .when(!can_force, |button| button.opacity(0.45).cursor_default()),
+            )
+    }
+
+    pub(super) fn final_review_page(&self, cx: &mut Context<Self>) -> Div {
+        if self.blind_review_open() {
+            return self.blind_review_page(cx);
+        }
+        let review = self.final_review.as_ref().unwrap();
+        let rows = review.visible_rows();
+        let position = rows
+            .binary_search_by_key(&self.selected, |row| row.index)
+            .ok();
+        let total = review.rows.len();
+        let passed = review.rows.iter().filter(|row| row.passed).count();
+        let disputed = review.disputed_count();
+        let all_passed = total > 0 && total == passed;
+        let complete = all_passed && rows.is_empty();
+        let ratio = if total == 0 {
+            0.
+        } else {
+            passed as f32 / total as f32
+        };
+        let independent = if review.independent_stale {
+            "獨立評讀已過期"
+        } else if let Some(rows) = &self.project.independent_review {
+            if rows.iter().any(|row| row.grade == "未驗") {
+                "獨立評讀仍有未驗"
+            } else {
+                "獨立評讀已完成"
+            }
+        } else {
+            "尚無獨立評讀"
+        };
+        let can_submit = !review.independent_stale
+            && self.cancel.is_none()
+            && !self.starting
+            && self.project.independent_review.is_some()
+            && self.video_source.is_some()
+            && self.project.video_review_digest.is_some()
+            && final_review::approve(&review.report, &review.report.digest, &review.decisions)
+                .is_ok();
+        let source_path = self
+            .video_source
+            .as_ref()
+            .map(|v| v.0.as_str())
+            .or(self.original_path.as_deref());
+        let title = source_path
+            .and_then(|path| Path::new(path).file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "字幕專案".into());
+        let panel = review.browser.panel;
+        let panel_buttons = [
+            (
+                "final_film",
+                format!("全片問題 {}", review.film_findings.len()),
+                ReviewPanel::Film,
+            ),
+            (
+                "final_terms_toggle",
+                format!(
+                    "查看詞表{}",
+                    if panel == Some(ReviewPanel::Terms) {
+                        " ▴"
+                    } else {
+                        " ▾"
+                    }
+                ),
+                ReviewPanel::Terms,
+            ),
+            (
+                "final_tools",
+                format!(
+                    "其他終審操作{}",
+                    if panel == Some(ReviewPanel::Tools) {
+                        " ▴"
+                    } else {
+                        " ▾"
+                    }
+                ),
+                ReviewPanel::Tools,
+            ),
+        ];
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::handle_final_shortcut))
+            .on_key_up(cx.listener(Self::release_final_shortcut))
+            .bg(rgb(0xf5f1eb))
+            .text_color(rgb(INK))
+            .font_family(UI_FONT)
+            .px_4()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
-                    .when(self.video_source.is_some(), |group| {
-                        group.child(
-                            div()
-                                .id("final_play")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child("播放片段")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let index = (!this.project.cues.is_empty())
-                                        .then_some(this.selected.min(this.project.cues.len() - 1));
-                                    let Some((path, cue)) =
-                                        this.video_source.as_ref().and_then(|v| {
-                                            index.and_then(|i| {
-                                                this.project
-                                                    .cues
-                                                    .get(i)
-                                                    .map(|c| (v.0.clone(), c.clone()))
-                                            })
-                                        })
-                                    else {
-                                        this.status = "請選擇字幕問題並載入影片".into();
-                                        cx.notify();
-                                        return;
-                                    };
-                                    let project = this.project.clone();
-                                    let cached = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| r.playback_cache.clone());
-                                    let revision = this.revision;
-                                    if let Some(r) = &mut this.final_review {
-                                        r.playback_digest = None;
-                                    }
-                                    this.status = "播放中，請看完片段".into();
-                                    cx.notify();
-                                    let work = cx.background_executor().spawn(async move {
-                                        let identity = video_identity(&path)?;
-                                        let before = match cached {
-                                            Some((digest, cached_identity))
-                                                if cached_identity == identity =>
-                                            {
-                                                digest
-                                            }
-                                            _ => video_digest(&project, &path)?,
-                                        };
-                                        if identity != video_identity(&path)? {
-                                            return Err("影片已改變".to_string());
-                                        }
-                                        let start =
-                                            cue.start_ms.saturating_sub(3000) as f64 / 1000.0;
-                                        let duration =
-                                            (cue.end_ms.saturating_sub(cue.start_ms) + 6000) as f64
-                                                / 1000.0;
-                                        let status = Command::new("ffplay")
-                                            .args([
-                                                "-autoexit",
-                                                "-ss",
-                                                &start.to_string(),
-                                                "-t",
-                                                &duration.to_string(),
-                                                "-i",
-                                            ])
-                                            .arg(&path)
-                                            .status()
-                                            .map_err(|e| e.to_string())?;
-                                        let after = video_identity(&path)?;
-                                        verify_playback(
-                                            status.success(),
-                                            &format!("{identity:?}"),
-                                            &format!("{after:?}"),
-                                        )?;
-                                        Ok::<_, String>((path, before, identity))
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        let result = work.await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            match result {
-                                                Ok((path, digest, identity))
-                                                    if video_identity(&path).ok()
-                                                        == Some(identity)
-                                                        && this.revision == revision
-                                                        && this
-                                                            .video_source
-                                                            .as_ref()
-                                                            .is_some_and(|v| v.0 == path) =>
-                                                {
-                                                    if let Some(r) = &mut this.final_review {
-                                                        r.playback_cache =
-                                                            Some((digest.clone(), identity));
-                                                        r.playback_digest = Some(digest);
-                                                    }
-                                                    this.status =
-                                                        "播放完成，抽查後可記錄看片結果".into();
-                                                }
-                                                Ok(_) => {
-                                                    this.status = "資料已改變，請重新播放".into()
-                                                }
-                                                Err(error) => {
-                                                    this.status = format!("無法播放：{error}")
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                        )
-                    })
-                    .when(review.playback_digest.is_some(), |group| {
-                        group.child(
-                            div()
-                                .id("final_watched")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child("記錄已抽看")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(digest) = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| r.playback_digest.clone())
-                                    {
-                                        this.project.video_review_digest = Some(digest);
-                                        this.revision += 1;
-                                        this.open_final_review(cx);
-                                        this.status = "已記錄此版本的看片抽查；請儲存進度".into();
-                                    } else {
-                                        this.status = "請先完整播放片段，再記錄看片抽查".into();
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(has_suggestion, |group| {
-                        group.child(
-                            div()
-                                .id("final_accept")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child(if self.project.settings.advanced.review_v5 {
-                                    "採用整組候選"
-                                } else {
-                                    "採用候選"
+                    .flex_shrink_0()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_1()
+                            .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
+                            .child(gui_journey::crew_logo())
+                            .child(div().font_weight(gpui::FontWeight::BOLD).child("字幕小隊")),
+                    )
+                    .child(div().flex().gap_2().children(panel_buttons.into_iter().map(
+                        |(id, label, target)| {
+                            review_button(id, label)
+                                .when(panel == Some(target), |button| {
+                                    button.bg(rgb(ACTIVE)).text_color(rgb(ACCENT))
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(index) = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| finding_index(r, &this.project))
-                                    {
-                                        this.selected = index;
-                                        let revision = this.revision;
-                                        this.journey_decide(true);
-                                        if this.revision != revision {
-                                            this.open_final_review(cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .when(has_suggestion, |group| {
-                        group.child(
-                            div()
-                                .id("final_reject")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child(if self.project.settings.advanced.review_v5 {
-                                    "保留整組原譯"
-                                } else {
-                                    "保留原譯"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(index) = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| finding_index(r, &this.project))
-                                    {
-                                        this.selected = index;
-                                        let revision = this.revision;
-                                        this.journey_decide(false);
-                                        if this.revision != revision {
-                                            this.open_final_review(cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .when(can_edit, |group| {
-                        group.child(
-                            div()
-                                .id("final_edit")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child("修改這句")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(index) = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| finding_index(r, &this.project))
-                                    {
-                                        this.selected = index;
-                                        this.open_editor("edit", cx);
-                                    } else {
-                                        this.status = "請先選擇字幕問題".into();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .when(can_reason, |group| {
-                        group.child(
-                            div()
-                                .id("final_reason")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child("填例外理由")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_editor("final_reason", cx);
-                                })),
-                        )
-                    }),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_final_panel(target, cx)
+                                }))
+                        },
+                    )))
+                    .child(self.close_button(cx)),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap_2()
+                    .items_center()
+                    .gap_3()
+                    .flex_shrink_0()
                     .child(
                         div()
-                            .id("final_back")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("返回工作台")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.final_review = None;
-                                this.journey = gui_journey::Journey::Workbench;
-                                cx.notify();
-                            })),
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .max_w(px(295.))
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("集中終審"),
+                            )
+                            .child(review_caption(title).whitespace_nowrap().text_ellipsis()),
                     )
                     .child(
                         div()
-                            .id("final_auto_critic")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
+                            .w(px(84.))
+                            .h(px(56.))
+                            .flex_shrink_0()
                             .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child(if self.cancel.is_some() {
-                                "停止評讀"
-                            } else {
-                                "開始逐條評讀"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.start_independent_review(cx)),
+                            .overflow_hidden()
+                            .child(gui_cat::cat_scene(5, false)),
+                    )
+                    .child(self.final_bulk_actions(review, disputed, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children(
+                                [
+                                    ("final_all", "全部", total, CueFilter::All),
+                                    ("final_pending", "待審", total - passed, CueFilter::Pending),
+                                    ("final_passed", "已審", passed, CueFilter::Passed),
+                                ]
+                                .into_iter()
+                                .map(
+                                    |(id, name, count, filter)| {
+                                        review_button(id, format!("{name} {count}"))
+                                            .border_color(rgb(0xf5f1eb))
+                                            .bg(rgb(0xf5f1eb))
+                                            .when(review.browser.filter == filter, |button| {
+                                                button
+                                                    .bg(rgb(ACTIVE))
+                                                    .text_color(rgb(ACCENT))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter_final_cues(filter, cx)
+                                            }))
+                                    },
+                                ),
+                            )
+                            .child(
+                                review_button("final_disputed", format!("查看爭議 {disputed} 句"))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .border_color(rgb(ACCENT))
+                                    .bg(rgb(ACTIVE))
+                                    .text_color(rgb(ACCENT))
+                                    .when(review.browser.filter == CueFilter::Disputed, |button| {
+                                        button.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filter_final_cues(CueFilter::Disputed, cx)
+                                    })),
                             ),
                     )
                     .child(
                         div()
-                            .id("final_cards_toggle")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child(if review.cards_enabled {
-                                "字卡補譯：開"
-                            } else {
-                                "字卡補譯：關"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(r) = &mut this.final_review {
-                                    r.toggle_cards();
-                                }
-                                if this
-                                    .final_review
-                                    .as_ref()
-                                    .is_some_and(|r| !r.cards_enabled && r.cards_running)
-                                {
-                                    if let Some(cancel) = &this.cancel {
-                                        cancel.store(true, Ordering::Release);
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .when(review.cards_enabled, |group| {
-                        group.child(
-                            div()
-                                .id("final_cards_start")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child(if self.cancel.is_some() {
-                                    "停止字卡掃描"
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(GREEN))
+                            .child(format!("已審 {passed} / {total} 句"))
+                            .child(
+                                div()
+                                    .w(px(155.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(BORDER))
+                                    .overflow_hidden()
+                                    .child(div().w(gpui::relative(ratio)).h_full().bg(rgb(GREEN))),
+                            ),
+                    ),
+            )
+            .when_some(panel, |page, panel| {
+                page.child(self.final_review_panel(review, panel, cx))
+            })
+            .when(complete, |page| {
+                page.child(
+                    review_card().flex_1().child(
+                        div()
+                            .id("export_summary")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .items_start()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(GREEN))
+                                    .child(format!("{total} 句譯文已全部通過")),
+                            )
+                            .child("可以直接匯出已通過的繁中字幕，保留原時間軸。")
+                            .child(self.passed_export_button(cx).py_2())
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("選用檢查，不影響匯出"),
+                            )
+                            .child(review_caption(format!(
+                                "{}　·　{}　·　{}",
+                                independent,
+                                if self.project.video_review_digest.is_some() {
+                                    "已記錄看片抽查"
                                 } else {
-                                    "掃描畫面字卡"
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.start_screen_cards(cx)),
-                                ),
-                        )
-                    })
-                    .when(review.cards_output.is_some(), |group| {
-                        group.child(
-                            div()
-                                .id("final_cards_open")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .child("查看字卡草稿")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(path) = this
-                                        .final_review
-                                        .as_ref()
-                                        .and_then(|r| r.cards_output.as_ref())
-                                    {
-                                        if let Err(error) =
-                                            Command::new("xdg-open").arg(path).spawn()
-                                        {
-                                            this.status = format!("無法開啟資料夾：{error}");
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                                    "尚未記錄看片抽查"
+                                },
+                                if final_review::approve(
+                                    &review.report,
+                                    &review.report.digest,
+                                    &review.decisions
+                                )
+                                .is_ok()
+                                {
+                                    "規則檢查已通過"
+                                } else {
+                                    "有規則提醒"
+                                }
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(review_button("export_tools", "評讀與看片").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_final_panel(ReviewPanel::Tools, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        review_button("export_review", "查看已審字幕").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.filter_final_cues(CueFilter::Passed, cx)
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
+                )
+            })
+            .when(!complete, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.final_review_list(review, &rows, position, cx))
+                        .child(self.final_detail_card(review, &rows, position, cx)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "問題 {} 項 · {independent} · 影音同步未驗",
+                        review.film_findings.len()
+                            + review.findings_by_id.values().map(Vec::len).sum::<usize>()
+                    ))
+                    .when(!complete, |bar| bar.child("P 接受譯文 · ←／→ 上下句"))
+                    .child(if self.project.video_review_digest.is_some() {
+                        "已記錄看片抽查"
+                    } else {
+                        "未記錄看片抽查"
+                    }),
+            )
+            .child(
+                div()
+                    .id("final_status")
+                    .flex_shrink_0()
+                    .flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
                     .child(
                         div()
-                            .id("final_import_critic")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("匯入獨立評讀")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("independent_import", cx);
-                            })),
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.status.lines().next().unwrap_or_default().to_owned()),
                     )
-                    .child(
-                        div()
-                            .id("final_glossary")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("核對詞表")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.final_review = None;
-                                this.action("glossary", cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("final_save_progress")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("儲存進度")
-                            .on_click(cx.listener(|this, _, _, cx| this.action("save", cx))),
-                    )
-                    .child(
-                        div()
-                            .id("final_refresh")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("重新檢查")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_final_review(cx);
-                            })),
+                    .when(
+                        panel == Some(ReviewPanel::Message)
+                            || self.status.contains('\n')
+                            || self.status.chars().count() > 42,
+                        |bar| {
+                            bar.child(
+                                div()
+                                    .id("toggle_final_message")
+                                    .cursor_pointer()
+                                    .text_color(rgb(ACCENT))
+                                    .child(if panel == Some(ReviewPanel::Message) {
+                                        "可捲動閱讀 · 收合訊息 ▴"
+                                    } else {
+                                        "查看完整訊息 ▾"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_final_panel(ReviewPanel::Message, cx)
+                                    })),
+                            )
+                        },
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
                     .child(
-                        div()
-                            .id("final_draft")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0xffe7cd))
-                            .child("另存草稿")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("export_draft", cx);
-                            })),
+                        self.final_navigation(cx)
+                            .child(
+                                review_button("final_save_progress", "儲存進度").on_click(
+                                    cx.listener(|this, _, _, cx| this.action("save", cx)),
+                                ),
+                            )
+                            .when(!all_passed, |nav| {
+                                nav.child(review_button("final_draft", "另存草稿").on_click(
+                                    cx.listener(|this, _, _, cx| this.action("export_draft", cx)),
+                                ))
+                            })
+                            .when(all_passed && !complete, |nav| {
+                                nav.child(self.passed_export_button(cx))
+                            }),
                     )
-                    .when(can_submit, |group| {
-                        group.child(
-                            div()
-                                .id("final_submit")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xffe7cd))
-                                .bg(rgb(0xad452a))
+                    .when(can_submit, |footer| {
+                        footer.child(
+                            review_button("final_submit", "含稽核紀錄匯出")
+                                .bg(rgb(ACCENT))
                                 .text_color(rgb(0xffffff))
-                                .child("確認並匯出")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request_final_export(cx);
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.request_final_export(cx)),
+                                ),
                         )
                     })
-                    .when(!can_submit, |group| {
-                        group.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0xe5d5c5))
-                                .text_color(rgb(0x806d62))
-                                .child("處理完成後才能匯出"),
-                        )
+                    .when(!can_submit && !all_passed, |footer| {
+                        footer.child(review_caption("所有譯文通過後即可正式匯出 SRT"))
                     }),
             )
     }
@@ -1921,6 +3753,264 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_export_needs_only_current_passes() {
+        let mut project = Project::default();
+        assert!(passed_srt(&project).is_err());
+        project.cues = (1..=2)
+            .map(|id| Cue {
+                id,
+                original: "Hello".into(),
+                translation: "哈囉".into(),
+                start_ms: 1000 * id as u64,
+                end_ms: 1000 * id as u64 + 900,
+                ..Default::default()
+            })
+            .collect();
+        let rendered = final_review::render(&project).unwrap();
+        let digest = "b".repeat(64);
+        project.pass_translations(&rendered, &digest, &[1]).unwrap();
+        assert!(passed_srt(&project).is_err());
+        project.pass_translations(&rendered, &digest, &[2]).unwrap();
+        assert_eq!(passed_srt(&project).unwrap(), srt::export(&rendered, true));
+        assert!(project.video_review_digest.is_none() && project.independent_review.is_none());
+        project.cues[0].translation = "您好".into();
+        assert!(passed_srt(&project).is_err());
+    }
+
+    #[test]
+    fn bulk_pass_leaves_disputed_cues_for_human_review() {
+        let rendered: Vec<_> = (1..=16)
+            .map(|id| Cue {
+                id,
+                translation: if id == 15 { "" } else { "合成譯文" }.into(),
+                ..Default::default()
+            })
+            .collect();
+        let findings = [
+            (2, "cpl_over_16"),
+            (2, "overlap"),
+            (3, "semantic_address"),
+            (4, "review_manual"),
+            (5, "review_failed"),
+            (6, "independent_issue"),
+            (7, "review_unverified"),
+            (8, "unknown_rule"),
+            (9, "review_pending"),
+        ]
+        .into_iter()
+        .map(|(id, code)| Finding {
+            id,
+            code: code.into(),
+            detail: String::new(),
+            inherited: false,
+        })
+        .collect::<Vec<_>>();
+        let mut project = Project::default();
+        project.v11.pending.extend([10, 15]);
+        project.v11.deferred_pending.push(11);
+        project.v11.conflicts.push(subtitle_crew::v11::Evidence {
+            id: 12,
+            quote: String::new(),
+            claim: String::new(),
+            kind: String::new(),
+            entity: String::new(),
+            preferred: String::new(),
+        });
+        let suggestions = [qa::ai::Suggestion {
+            cue_id: 13,
+            evidence: String::new(),
+            reason: String::new(),
+            replacement: String::new(),
+        }];
+        let rows_for = |cues: &[Cue],
+                        findings: &[Finding],
+                        findings_by_id: &HashMap<usize, Vec<usize>>,
+                        stale| {
+            review_rows(
+                cues,
+                |cue| cue.id == 14,
+                index_disputes(
+                    &project,
+                    &suggestions,
+                    findings,
+                    findings_by_id,
+                    cues,
+                    stale,
+                ),
+            )
+        };
+        let (findings_by_id, film_findings) = index_findings(&findings, &rendered, true);
+        let rows = rows_for(&rendered, &findings, &findings_by_id, false);
+        let mut review = FinalReview {
+            report: Report {
+                digest: String::new(),
+                srt: String::new(),
+                findings,
+            },
+            decisions: Vec::new(),
+            selected: 0,
+            independent_stale: false,
+            playback_digest: None,
+            playback_cache: None,
+            cards_enabled: false,
+            cards_output: None,
+            cards_report: None,
+            cards_running: false,
+            blind_choice: None,
+            rendered,
+            rows,
+            findings_by_id,
+            film_findings,
+            browser: ReviewBrowser::default(),
+            shortcut_focus: None,
+            bulk_passed: Vec::new(),
+            force_confirmation: None,
+        };
+        review.browser.filter = CueFilter::Disputed;
+        assert_eq!(review.bulk_targets(false), [1, 2, 16]);
+        assert_eq!(review.bulk_targets(true), (3..=13).collect::<Vec<_>>());
+        let visible_ids = |review: &FinalReview| {
+            review
+                .visible_rows()
+                .into_iter()
+                .map(|row| review.rendered[row.index].id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible_ids(&review), review.bulk_targets(true));
+        assert_eq!(visible_ids(&review).len(), review.disputed_count());
+        assert_eq!(
+            review.rows[11].disputes[0].label(&review.report.findings),
+            "審校分歧"
+        );
+        review.rows[2].passed = true;
+        assert_eq!(nearest_cue(&review.visible_rows(), 2), Some(3));
+        assert_eq!(visible_ids(&review), (4..=13).collect::<Vec<_>>());
+        assert_eq!(visible_ids(&review), review.bulk_targets(true));
+        review.rows[2].passed = false;
+        assert_eq!(visible_ids(&review), (3..=13).collect::<Vec<_>>());
+
+        review.findings_by_id = index_findings(&review.report.findings, &review.rendered, false).0;
+        review.rows = rows_for(
+            &review.rendered,
+            &review.report.findings,
+            &review.findings_by_id,
+            false,
+        );
+        assert_eq!(review.bulk_targets(false), [1, 2, 7, 16]);
+        assert!(!review.bulk_targets(true).contains(&7));
+
+        review.independent_stale = true;
+        review.rows = rows_for(
+            &review.rendered,
+            &review.report.findings,
+            &review.findings_by_id,
+            true,
+        );
+        assert!(review.bulk_targets(false).is_empty());
+        assert_eq!(
+            review.bulk_targets(true),
+            (1..=13).chain([16]).collect::<Vec<_>>()
+        );
+        assert_eq!(visible_ids(&review), review.bulk_targets(true));
+        assert_eq!(
+            review.rows[0].disputes[0].label(&review.report.findings),
+            "評讀已過期"
+        );
+    }
+
+    #[test]
+    fn review_navigation_crosses_pages_and_respects_visible_rows() {
+        let rows: Vec<_> = (0..CUES_PER_PAGE + 2)
+            .map(|index| ReviewRow {
+                index,
+                passed: index == CUES_PER_PAGE,
+                has_translation: true,
+                disputes: vec![DisputeReason::Candidate],
+            })
+            .collect();
+        let all: Vec<_> = rows.iter().collect();
+        let before_page = CUES_PER_PAGE - 1;
+        assert_eq!(adjacent_cue(&all, before_page, true), Some(CUES_PER_PAGE));
+        assert_eq!(adjacent_cue(&all, CUES_PER_PAGE, false), Some(before_page));
+        assert_eq!(adjacent_cue(&all, 0, false), None);
+        assert_eq!(adjacent_cue(&all, CUES_PER_PAGE + 1, true), None);
+
+        let pending: Vec<_> = rows
+            .iter()
+            .filter(|row| CueFilter::Pending.includes(row))
+            .collect();
+        assert_eq!(
+            adjacent_cue(&pending, before_page, true),
+            Some(CUES_PER_PAGE + 1)
+        );
+        assert_eq!(
+            adjacent_cue(&pending, CUES_PER_PAGE, false),
+            Some(before_page)
+        );
+        assert_eq!(adjacent_cue(&pending, CUES_PER_PAGE + 1, true), None);
+        assert_eq!(adjacent_cue(&[], 0, true), None);
+        assert_eq!(
+            nearest_cue(&pending, before_page + 1),
+            Some(CUES_PER_PAGE + 1)
+        );
+        assert_eq!(
+            nearest_cue(&all, CUES_PER_PAGE + 2),
+            Some(CUES_PER_PAGE + 1)
+        );
+        let disputed: Vec<_> = rows
+            .iter()
+            .filter(|row| CueFilter::Disputed.includes(row))
+            .collect();
+        assert_eq!(
+            adjacent_cue(&disputed, before_page, true),
+            Some(CUES_PER_PAGE + 1)
+        );
+        assert_eq!(
+            adjacent_cue(&disputed, CUES_PER_PAGE + 1, false),
+            Some(before_page)
+        );
+    }
+
+    #[test]
+    fn review_shortcuts_require_unmodified_discrete_keys() {
+        let mut keys = [false; 3];
+        let mut event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("p").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            begin_review_shortcut(&mut keys, &event),
+            Some(ReviewShortcut::Pass)
+        );
+        assert_eq!(begin_review_shortcut(&mut keys, &event), None);
+        keys[ReviewShortcut::Pass as usize] = false;
+        event.is_held = true;
+        assert_eq!(begin_review_shortcut(&mut keys, &event), None);
+        keys[ReviewShortcut::Pass as usize] = false;
+        event.is_held = false;
+        event.prefer_character_input = true;
+        assert_eq!(begin_review_shortcut(&mut keys, &event), None);
+        event.prefer_character_input = false;
+        for key in ["ctrl-p", "shift-p", "alt-left", "super-right", "enter"] {
+            keys = [false; 3];
+            event.keystroke = gpui::Keystroke::parse(key).unwrap();
+            assert_eq!(begin_review_shortcut(&mut keys, &event), None, "{key}");
+        }
+        event.keystroke = gpui::Keystroke::parse("left").unwrap();
+        assert_eq!(
+            begin_review_shortcut(&mut keys, &event),
+            Some(ReviewShortcut::Previous)
+        );
+        event.keystroke = gpui::Keystroke::parse("right").unwrap();
+        assert_eq!(
+            begin_review_shortcut(&mut keys, &event),
+            Some(ReviewShortcut::Next)
+        );
+    }
+
     #[test]
     fn blind_digest_survives_project_reload() {
         let mut project = Project::default();
@@ -1940,50 +4030,49 @@ mod tests {
         }
     }
     #[test]
-    fn page_selection_uses_finding_id_and_rejects_global_findings() {
-        let project = Project {
-            cues: (1..=51)
-                .map(|id| subtitle_crew::model::Cue {
-                    id,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let mut review = FinalReview {
-            report: Report {
-                digest: String::new(),
-                srt: String::new(),
-                findings: (1..=51)
-                    .map(|id| final_review::Finding {
-                        id,
-                        code: String::new(),
-                        detail: String::new(),
-                        inherited: false,
-                    })
-                    .collect(),
-            },
-            decisions: vec![],
-            selected: 2,
-            independent_stale: false,
-            playback_digest: None,
-            playback_cache: None,
-            cards_enabled: false,
-            cards_output: None,
-            cards_report: None,
-            cards_running: false,
-            blind_choice: None,
-        };
-        assert!(!review.cards_allowed());
-        review.toggle_cards();
-        assert!(review.cards_allowed());
-        review.toggle_cards();
-        assert!(!review.cards_allowed());
-        assert_eq!(finding_index(&review, &project), Some(2));
-        review.selected = 50;
-        assert_eq!(finding_index(&review, &project), Some(50));
-        review.report.findings[50].id = 0;
-        assert_eq!(finding_index(&review, &project), None);
+    fn rows_cover_cues_once_and_keep_the_next_selection_after_filtering() {
+        let cues: Vec<_> = [15, 2, 15, 20]
+            .into_iter()
+            .map(|id| Cue {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        let rows = review_rows(&cues, |cue| cue.id == 2, HashMap::new());
+        assert_eq!(
+            rows.iter().map(|row| row.index).collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
+        let pending = rows
+            .iter()
+            .filter(|row| CueFilter::Pending.includes(row))
+            .collect::<Vec<_>>();
+        assert_eq!(nearest_cue(&pending, 1), Some(3));
+        assert_eq!(nearest_cue(&pending, 4), Some(3));
+        assert_eq!(nearest_cue(&[], 2), None);
+        let findings: Vec<_> = [0, 2, 31, 2]
+            .into_iter()
+            .map(|id| Finding {
+                id,
+                code: "period".into(),
+                detail: String::new(),
+                inherited: false,
+            })
+            .collect();
+        let (by_cue, by_film) = index_findings(&findings, &cues, false);
+        assert_eq!(by_cue.get(&2), Some(&vec![1, 3]));
+        assert_eq!(by_film, [0, 2]);
+        let unverified = [Finding {
+            code: "review_unverified".into(),
+            ..findings[1].clone()
+        }];
+        assert!(index_findings(&unverified, &cues, false).0.is_empty());
+        assert_eq!(index_findings(&unverified, &cues, true).0[&2], [0]);
+        assert!(can_reason(&findings[1]));
+        assert!(!can_reason(&Finding {
+            code: "review_unverified".into(),
+            ..findings[1].clone()
+        }));
     }
 
     #[test]
@@ -1991,6 +4080,24 @@ mod tests {
         assert!(verify_playback(false, "a", "a").is_err());
         assert!(verify_playback(true, "a", "b").is_err());
         assert!(verify_playback(true, "a", "a").is_ok());
+    }
+
+    #[test]
+    fn playback_identity_detects_replacement_of_same_length() {
+        let root =
+            std::env::temp_dir().join(format!("subtitle-video-identity-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let video = root.join("片段.mp4");
+        let replacement = root.join("另一段.mp4");
+        fs::write(&video, b"first").unwrap();
+        fs::write(&replacement, b"other").unwrap();
+        let path = video.to_str().unwrap();
+        let before = video_identity(path).unwrap();
+        assert_eq!(before, video_identity(path).unwrap());
+        fs::rename(&replacement, &video).unwrap();
+        assert_ne!(before, video_identity(path).unwrap());
+        assert!(video_identity(root.to_str().unwrap()).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -144,7 +144,7 @@ impl Studio {
             .track_focus(&self.focus)
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
-            .font_family("Noto Sans CJK TC")
+            .font_family(UI_FONT)
             .flex()
             .flex_col()
             .child(
@@ -544,7 +544,7 @@ impl Studio {
                                     .id("settings_workbench")
                                     .cursor_pointer()
                                     .text_color(rgb(0xad452a))
-                                    .child("開啟專業編輯 ›")
+                                    .child("前往工作台 ›")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_settings = false;
                                         this.show_tuning = false;

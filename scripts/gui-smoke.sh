@@ -132,12 +132,48 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 980 660
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review-small.png"
-    xdotool mousemove --window "$window" 54 625 click 1
+    xdotool mousemove --window "$window" 290 146 click 1
+    wait_event 'SMOKE_FINAL_FILTER disputed 1'
+    xdotool mousemove --window "$window" 316 238 click 1
+    wait_event 'SMOKE_INLINE edit' 2
+    xdotool key ctrl+a
+    xdotool type --clearmodifiers 'Edited translation revised'
+    xdotool key ctrl+Return
+    wait_event 'SMOKE_INLINE_SAVED edit' 2
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_BULK
+    wait_event 'SMOKE_FINAL_PASS 1 true'
+    sleep .4
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/pass-complete.png"
+    xdotool mousemove --window "$window" 99 292 click 1
+    wait_event SMOKE_PASSED_EXPORT
+    grep -q 'Edited translation revised' "$SMOKE_TMP/final.srt"
+    grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/final.srt"
+    xdotool mousemove --window "$window" 200 146 click 1
+    wait_event 'SMOKE_FINAL_FILTER passed 1'
+    xdotool mousemove --window "$window" 55 636 click 1
+    wait_event 'SMOKE_FINAL_BACK workbench'
+    sleep .5
+    xdotool mousemove --window "$window" 588 50 click 1
+    wait_event 'SMOKE_FINAL_RESUME Passed 1'
+    sleep .5
+    xdotool mousemove --window "$window" 245 636 click 1
+    for n in {1..100}; do [[ -f "$SMOKE_TMP/review.json" ]] && break; sleep .2; done
+    python3 - "$SMOKE_TMP/review.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as file:
+    progress = json.load(file)["final_review_progress"]
+assert list(progress["passes"]) == ["1"] and not progress["decisions"]
+PY
+    xdotool mousemove --window "$window" 422 518 click 1
+    wait_event 'SMOKE_FINAL_PASS 1 false'
+    xdotool mousemove --window "$window" 125 146 click 1
+    wait_event 'SMOKE_FINAL_FILTER pending 1'
+    xdotool mousemove --window "$window" 345 636 click 1
     for n in {1..100}; do [[ -f "$SMOKE_TMP/export.srt" ]] && break; sleep .2; done
     test -f "$SMOKE_TMP/export.srt"
-    grep -q 'Edited translation' "$SMOKE_TMP/export.srt"
+    grep -q 'Edited translation revised' "$SMOKE_TMP/export.srt"
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/export.srt"
-    xdotool mousemove --window "$window" 55 575 click 1
+    xdotool mousemove --window "$window" 55 636 click 1
     xdotool windowsize "$window" 980 660
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"
@@ -286,7 +322,9 @@ case "$*" in
   *'選擇影片或字幕檔'*) echo "$SMOKE_TMP/second.srt";;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
   *'另存原文字幕'*) echo "$SMOKE_TMP/original.srt";;
+  *'儲存專案'*) echo "$SMOKE_TMP/review.json";;
   *'尚未儲存的變更'*) echo '捨棄變更';;
+  *'正式匯出 SRT'*) [[ "$*" != *草稿* && "$*" == *".srt"* ]] || exit 1; echo "$SMOKE_TMP/final.srt";;
   *'輸出譯文 SRT'*) if [[ ${SUBTRANS_JOURNEY_SMOKE:-} ]]; then echo "$SMOKE_TMP/journey-export.srt"; else echo "$SMOKE_TMP/export.srt"; fi;;
   *) exit 1;;
 esac

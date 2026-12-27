@@ -763,7 +763,7 @@ fn preflight(args: &[String]) -> Result<()> {
         project.video_fps = fps;
         project.video_path = Some(args[3].clone());
         project.independent_review = Some(read_rows(&rating.to_string_lossy(), &project, false)?);
-        project.final_review_progress = None;
+        project.clear_final_decisions();
         project.video_review_digest = None;
         fs::write(&staged_project, json(&project)?)?;
         let prepared = scratch.join("prepared");

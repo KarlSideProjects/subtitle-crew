@@ -1,6 +1,16 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+const INVALID_TRANSLATION_PASS: &str = "字幕已變更或無法匯出，請重新核對";
+
+fn validate_final_review_digest(digest: &str) -> Result<(), String> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("終審版本不合法".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cue {
     pub id: usize,
     pub start_ms: u64,
@@ -70,13 +80,184 @@ pub struct Project {
     pub review_session: crate::qa::session::Session,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FinalReviewProgress {
     pub digest: String,
     pub decisions: Vec<crate::final_review::Decision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passes: BTreeMap<usize, String>,
 }
 
 impl Project {
+    /// Check a cue from the current export preview.
+    pub fn translation_passed(&self, rendered: &Cue) -> bool {
+        self.final_review_progress
+            .as_ref()
+            .and_then(|progress| progress.passes.get(&rendered.id))
+            .is_some_and(|saved| {
+                self.translation_pass_fingerprint(rendered)
+                    .is_some_and(|current| &current == saved)
+            })
+    }
+
+    /// `digest` is the current report fingerprint, used to keep exceptions bound to that report.
+    pub fn toggle_translation_pass(
+        &mut self,
+        rendered: &Cue,
+        digest: &str,
+    ) -> Result<bool, String> {
+        validate_final_review_digest(digest)?;
+        let error = || INVALID_TRANSLATION_PASS.to_owned();
+        let index = rendered.id.checked_sub(1).ok_or_else(error)?;
+        let source = self.cues.get(index).ok_or_else(error)?;
+        // 轉繁和統一譯名只用本句、設定與詞表，按 Pass 時不必重算整片。
+        let current = if !source.locked
+            && (self.settings.advanced.review_v6 || self.settings.advanced.review_v9)
+        {
+            crate::final_review::render(&Self {
+                cues: vec![source.clone()],
+                settings: self.settings.clone(),
+                glossary: self.glossary.clone(),
+                ..Default::default()
+            })?
+            .pop()
+            .ok_or_else(error)?
+        } else {
+            source.clone()
+        };
+        if current != *rendered {
+            return Err(error());
+        }
+        let fingerprint = self.validate_translation_pass(rendered)?;
+        let progress = self.translation_pass_progress(digest);
+        if progress.passes.get(&rendered.id) == Some(&fingerprint) {
+            progress.passes.remove(&rendered.id);
+            Ok(false)
+        } else {
+            progress.passes.insert(rendered.id, fingerprint);
+            Ok(true)
+        }
+    }
+
+    /// Record the selected passes from a current export preview, returning only newly passed IDs.
+    pub fn pass_translations(
+        &mut self,
+        rendered: &[Cue],
+        digest: &str,
+        ids: &[usize],
+    ) -> Result<Vec<usize>, String> {
+        let mut passes = self.validate_translation_passes(rendered, digest, ids)?;
+        if let Some(progress) = &self.final_review_progress {
+            passes.retain(|(id, fingerprint)| progress.passes.get(id) != Some(fingerprint));
+        }
+        if passes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let progress = self.translation_pass_progress(digest);
+        let mut added = Vec::with_capacity(passes.len());
+        for (id, fingerprint) in passes {
+            progress.passes.insert(id, fingerprint);
+            added.push(id);
+        }
+        Ok(added)
+    }
+
+    /// Remove the IDs returned by the last batch while its review version still matches.
+    pub fn undo_translation_passes(
+        &mut self,
+        rendered: &[Cue],
+        digest: &str,
+        ids: &[usize],
+    ) -> Result<(), String> {
+        let passes = self.validate_translation_passes(rendered, digest, ids)?;
+        if passes.is_empty() {
+            return Ok(());
+        }
+        let progress = self
+            .final_review_progress
+            .as_mut()
+            .filter(|progress| {
+                progress.digest == digest
+                    && passes
+                        .iter()
+                        .all(|(id, fingerprint)| progress.passes.get(id) == Some(fingerprint))
+            })
+            .ok_or("這批 Pass 已變更，無法撤回")?;
+        for (id, _) in passes {
+            progress.passes.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn validate_translation_passes(
+        &self,
+        rendered: &[Cue],
+        digest: &str,
+        ids: &[usize],
+    ) -> Result<Vec<(usize, String)>, String> {
+        validate_final_review_digest(digest)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if crate::final_review::render(self)?.as_slice() != rendered {
+            return Err(INVALID_TRANSLATION_PASS.into());
+        }
+        let mut seen = HashSet::new();
+        ids.iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .map(|id| {
+                let cue = id
+                    .checked_sub(1)
+                    .and_then(|index| rendered.get(index))
+                    .filter(|cue| cue.id == id)
+                    .ok_or(INVALID_TRANSLATION_PASS)?;
+                Ok((id, self.validate_translation_pass(cue)?))
+            })
+            .collect()
+    }
+
+    fn validate_translation_pass(&self, rendered: &Cue) -> Result<String, String> {
+        if rendered.original.trim().is_empty()
+            || crate::final_review::reading_metrics(rendered).is_none()
+        {
+            return Err(INVALID_TRANSLATION_PASS.into());
+        }
+        self.translation_pass_fingerprint(rendered)
+            .ok_or_else(|| INVALID_TRANSLATION_PASS.to_owned())
+    }
+
+    fn translation_pass_progress(&mut self, digest: &str) -> &mut FinalReviewProgress {
+        let progress = self
+            .final_review_progress
+            .get_or_insert_with(Default::default);
+        if progress.digest != digest {
+            progress.digest = digest.to_owned();
+            progress.decisions.clear();
+        }
+        progress
+    }
+
+    pub fn clear_final_decisions(&mut self) {
+        if let Some(progress) = self.final_review_progress.as_mut() {
+            if progress.passes.is_empty() {
+                self.final_review_progress = None;
+            } else {
+                progress.digest.clear();
+                progress.decisions.clear();
+            }
+        }
+    }
+
+    fn translation_pass_fingerprint(&self, rendered: &Cue) -> Option<String> {
+        let source = self
+            .cues
+            .get(rendered.id.checked_sub(1)?)
+            .filter(|cue| cue.id == rendered.id)?;
+        let bytes = serde_json::to_vec(&(source, rendered)).ok()?;
+        Some(crate::final_review::fingerprint(&bytes))
+    }
+
     pub fn set_film(&mut self, film: Option<crate::film::Film>) {
         if self.film != film {
             self.memory = TranslationMemory::default();

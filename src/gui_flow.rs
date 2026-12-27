@@ -276,13 +276,18 @@ fn workbench_review_value(active_review: bool, incomplete: bool, progress: Strin
 pub(super) fn final_step_text(
     new_case: bool,
     saved: bool,
+    all_passed: bool,
 ) -> (&'static str, &'static str, &'static str) {
     if new_case && !saved {
-        (
-            "終審與匯出",
-            "評讀、看片與匯出",
-            "進入集中終審，技術檢查、獨立評讀與看片",
-        )
+        if all_passed {
+            ("匯出副本", "正式 SRT", "正式匯出 SRT")
+        } else {
+            (
+                "終審與匯出",
+                "評讀、看片與匯出",
+                "集中終審，批次或逐句確認譯文，全數通過即可正式匯出",
+            )
+        }
     } else {
         ("儲存", "另存新檔", "儲存字幕")
     }
@@ -330,16 +335,16 @@ const ROUTE_DETAILS: [[&str; 4]; 7] = [
         "在終審看問題清單。改過字幕要再檢查，原本時間太短也會另外標出。",
     ],
     [
-        "待定譯名、修改建議、技術檢查結果，以及這一版字幕和影片。",
-        "先決定要保留或修改哪些句子，再讓本機模型逐句評讀，或匯入這一版的評讀結果。",
-        "低風險疑點和抽樣一起盲審，先看英中與前後文再看評語。看片頭、密集對話、轉折和片尾；字卡補譯預設關閉。",
-        "審校完成後仍要核對評讀與規則警示，重播一致也不代表譯文正確。還沒看完可以先另存草稿。",
+        "原文、譯文、待定詞、審校建議和檢查結果。",
+        "按「查看爭議」直接改句，或批次通過無爭議的譯文。按 Pass 或 P 逐句接受，「儲存並 Pass」會跳到下一個爭議句。再次確認才能強制通過。",
+        "盲審先對照原文與前後句，再看評語。看片時抽查密集對話和轉折。",
+        "所有譯文通過後即可正式匯出 SRT。評讀、看片與規則提醒不會阻擋匯出。",
     ],
     [
         "目前這一版繁中字幕，以及新案的終審決定。",
-        "把譯文依原來的順序和時間寫成新的 SRT。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
-        "新案會核對評讀、看片和終審決定是否仍適用。改過內容就得重新檢查，舊進度沿用原本的另存方式。",
-        "檔案寫成功才會顯示已存檔。想接著編輯請另存進度，草稿不代表已正式匯出。",
+        "「正式匯出 SRT」會依原來的順序和時間寫入已通過的譯文。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
+        "匯出時會核對每句是否仍為通過的版本。若要保留稽核紀錄，可另做評讀與看片，舊進度沿用原本的另存方式。",
+        "寫入成功後會顯示已正式匯出。想保留編輯紀錄，請另存進度。",
     ],
 ];
 
@@ -353,7 +358,7 @@ fn names_station_skipped(
     loaded && (!names_enabled || step > 2) && scanned == 0 && !complete
 }
 
-fn route_live_station(step: usize, new_case: bool, saved: bool, reviewing: bool) -> usize {
+fn route_live_station(step: usize, needs_final_review: bool, reviewing: bool) -> usize {
     if reviewing {
         return 3;
     }
@@ -362,7 +367,7 @@ fn route_live_station(step: usize, new_case: bool, saved: bool, reviewing: bool)
         2 => 1,
         3 => 2,
         4 | 5 => 3,
-        _ if new_case && !saved => 5,
+        _ if needs_final_review => 5,
         _ => 6,
     }
 }
@@ -381,13 +386,13 @@ fn name_skip_matches_station_status() {
 fn route_station_follows_actual_journey_without_inventing_final_review() {
     assert_eq!(
         (0..=6)
-            .map(|step| route_live_station(step, false, false, false))
+            .map(|step| route_live_station(step, false, false))
             .collect::<Vec<_>>(),
         [0, 0, 1, 2, 3, 3, 6]
     );
-    assert_eq!(route_live_station(6, true, false, false), 5);
-    assert_eq!(route_live_station(6, true, true, false), 6);
-    assert_eq!(route_live_station(3, true, false, true), 3);
+    assert_eq!(route_live_station(6, true, false), 5);
+    assert_eq!(route_live_station(6, false, false), 6);
+    assert_eq!(route_live_station(3, true, true), 3);
 }
 
 fn review_station_complete(
@@ -543,6 +548,20 @@ fn flow_motion(busy: bool, stopping: bool, stopped: bool) -> bool {
 }
 
 impl Studio {
+    fn final_review_status(&self, all_passed: bool) -> &'static str {
+        if all_passed {
+            "譯文已審"
+        } else if self
+            .final_resume
+            .as_ref()
+            .is_some_and(|r| r.revision == self.revision)
+        {
+            "終審中"
+        } else {
+            "待終審"
+        }
+    }
+
     pub(super) fn crew_sidebar(
         &self,
         step: usize,
@@ -555,13 +574,18 @@ impl Studio {
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
+        let all_passed = step == 6 && new_case && self.all_translations_passed();
         let active = (self.starting || self.cancel.is_some())
             && !f.stopped
             && !self
                 .cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed));
-        let live = route_live_station(step, new_case, saved, active && f.reviewing);
+        let live = route_live_station(
+            step,
+            new_case && !saved && !all_passed,
+            active && f.reviewing,
+        );
         let loaded = !self.project.cues.is_empty();
         let names_enabled = self.project.settings.advanced.review_v9
             || self.project.settings.advanced.v11.quality > 0;
@@ -649,8 +673,10 @@ impl Studio {
             } else {
                 "已存檔"
             }
+        } else if all_passed {
+            "可正式匯出 SRT"
         } else if new_case && step == 6 {
-            "待終審"
+            self.final_review_status(all_passed)
         } else {
             "等待下一步"
         };
@@ -749,13 +775,17 @@ impl Studio {
                     ),
             )
             .child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
-                "已翻 {}　未翻 {}　待確認 {} 句　・{}{}",
+                "已翻 {}　未翻 {}　{}　・{}{}",
                 self.project.cues.len().saturating_sub(pending),
                 pending,
-                issues,
+                if all_passed {
+                    "譯文待審 0 句".to_string()
+                } else {
+                    format!("工作台待確認 {issues} 句")
+                },
                 status,
-                if new_case {
-                    "　・終審另計，進入後檢查"
+                if new_case && !all_passed && self.final_resume.is_none() {
+                    "　・終審另計"
                 } else {
                     ""
                 }
@@ -836,9 +866,17 @@ impl Studio {
                 } else if complete {
                     "完成"
                 } else if new_case && step == 6 && !saved && i == 4 {
-                    "進入終審時檢查"
+                    if self
+                        .final_resume
+                        .as_ref()
+                        .is_some_and(|r| r.revision == self.revision)
+                    {
+                        "已檢查"
+                    } else {
+                        "進入終審時檢查"
+                    }
                 } else if new_case && step == 6 && !saved && i == 5 {
-                    "待終審"
+                    self.final_review_status(all_passed)
                 } else if i == live {
                     "目前"
                 } else {
@@ -1106,7 +1144,9 @@ impl Studio {
         let scan = p.glossary.scanned.max(f.scan).min(n);
         let needs_scan = names && !p.glossary.complete && pending > 0;
         let saved = f.exported == Some(self.revision);
-        let final_step = final_step_text(p.original_baseline.is_some(), saved);
+        let all_passed =
+            p.original_baseline.is_some() && pending == 0 && self.all_translations_passed();
+        let final_step = final_step_text(p.original_baseline.is_some(), saved, all_passed);
         let active = self.cancel.is_some() || self.starting;
         let stopping = self
             .cancel
@@ -1179,11 +1219,17 @@ impl Studio {
             (1, "按「整理名詞再翻譯」開始".into())
         } else if pending > 0 {
             (2, format!("還有 {pending} 句  →  繼續補翻"))
+        } else if all_passed && saved {
+            (5, "已正式匯出 SRT".into())
+        } else if all_passed {
+            (5, format!("下一步  →  {}", final_step.2))
         } else if issues > 0 {
             (
                 4,
                 if saved {
                     format!("已存檔，仍有 {issues} 句要檢查")
+                } else if p.original_baseline.is_some() {
+                    format!("檢查 {issues} 句  →  集中終審")
                 } else {
                     format!("檢查 {issues} 句  →  存成字幕")
                 },
@@ -1211,7 +1257,7 @@ impl Studio {
             .into();
         }
         if !active && f.dialog.is_none() && f.error.is_none() && review_incomplete && pending == 0 {
-            hint = "審校未完成，按「AI 檢查」或回到引導重新審校".into();
+            hint = "審校未完成，按「AI 檢查」或「返回引導」重新審校".into();
         }
         if self.no_file {
             hint = "開始後，燈號會跟著進度亮起".into();
@@ -1258,7 +1304,11 @@ impl Studio {
                 && f.dialog.is_none()
                 && !review_incomplete
             {
-                "待終審"
+                if all_passed {
+                    "可正式匯出 SRT"
+                } else {
+                    self.final_review_status(all_passed)
+                }
             } else {
                 "等待"
             }
@@ -1748,10 +1798,21 @@ mod tests {
 
     #[test]
     fn final_review_and_unassigned_branches_are_explicit() {
-        assert_eq!(final_step_text(true, false).0, "終審與匯出");
-        assert!(final_step_text(true, false).2.contains("獨立評讀"));
-        assert_eq!(final_step_text(true, true).0, "儲存");
-        assert_eq!(final_step_text(false, false).2, "儲存字幕");
+        assert_eq!(final_step_text(true, false, false).0, "終審與匯出");
+        assert!(final_step_text(true, false, false)
+            .2
+            .contains("批次或逐句確認譯文"));
+        assert!(ROUTE_DETAILS[5][1].contains("批次通過無爭議的譯文"));
+        assert!(ROUTE_DETAILS[5][1].contains("Pass 或 P"));
+        assert!(ROUTE_DETAILS[5][1].contains("跳到下一個爭議"));
+        assert!(ROUTE_DETAILS[5][1].contains("再次確認才能強制通過"));
+        assert!(ROUTE_DETAILS[5][3].contains("即可正式匯出"));
+        assert_eq!(
+            final_step_text(true, false, true),
+            ("匯出副本", "正式 SRT", "正式匯出 SRT")
+        );
+        assert_eq!(final_step_text(true, true, true).0, "儲存");
+        assert_eq!(final_step_text(false, false, false).2, "儲存字幕");
         assert_eq!(branch_status(true, 0, 0), "未派工");
         assert_eq!(branch_status(false, 0, 0), "等待");
         assert_eq!(branch_status(true, 1, 2), "1/2");

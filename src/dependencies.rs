@@ -1,8 +1,9 @@
 use std::process::{Command, Stdio};
 
-const TOOLS: [(&str, &str); 3] = [
+const TOOLS: &[(&str, &str)] = &[
     ("ffmpeg", "-version"),
     ("ffprobe", "-version"),
+    #[cfg(not(windows))]
     ("zenity", "--version"),
 ];
 
@@ -15,7 +16,7 @@ fn find_missing(mut works: impl FnMut(&str, &str) -> bool) -> Vec<&'static str> 
 
 pub fn missing() -> Vec<&'static str> {
     find_missing(|name, arg| {
-        Command::new(name)
+        command(name)
             .arg(arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -25,6 +26,21 @@ pub fn missing() -> Vec<&'static str> {
     })
 }
 
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
+#[cfg(any(not(windows), test))]
 fn packages(missing: &[&str]) -> Result<Vec<&'static str>, String> {
     let mut result = Vec::new();
     for name in missing {
@@ -40,6 +56,7 @@ fn packages(missing: &[&str]) -> Result<Vec<&'static str>, String> {
     Ok(result)
 }
 
+#[cfg(any(not(windows), test))]
 fn install_with(
     missing: &[&str],
     run: impl FnOnce(&[&str]) -> Result<(), &'static str>,
@@ -66,6 +83,7 @@ fn install_with(
     }
 }
 
+#[cfg(not(windows))]
 pub fn install(tools: &[&str]) -> Result<(), String> {
     install_with(
         tools,
@@ -120,6 +138,14 @@ mod tests {
     #[test]
     fn detects_and_deduplicates() {
         assert_eq!(find_missing(|name, _| name != "ffprobe"), vec!["ffprobe"]);
+        assert_eq!(
+            find_missing(|name, _| name != "zenity"),
+            if cfg!(windows) {
+                vec![]
+            } else {
+                vec!["zenity"]
+            }
+        );
         assert_eq!(
             packages(&["ffmpeg", "ffprobe", "zenity"]).unwrap(),
             vec!["ffmpeg", "zenity"]

@@ -156,6 +156,26 @@ fn metrics_from_lines(lines: &[&str], duration_ms: u64) -> ReadingMetrics {
     }
 }
 
+pub fn validate_translation<'a>(
+    src: &Cue,
+    translation: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    let source_tags: Vec<_> = tags()
+        .find_iter(&src.original)
+        .map(|m| m.as_str())
+        .collect();
+    let output_tags: Vec<_> = tags().find_iter(translation).map(|m| m.as_str()).collect();
+    if source_tags != output_tags {
+        return Err(format!("第 {} 條格式標記不一致", src.id));
+    }
+    let plain = tags().replace_all(translation, "");
+
+    if plain.split('\n').any(|line| line.trim().is_empty()) || plain.contains('\r') {
+        return Err(format!("第 {} 條譯文空白或換行不合法", src.id));
+    }
+    Ok(plain)
+}
+
 pub fn inspect(
     base: &[Cue],
     output: &[Cue],
@@ -186,22 +206,8 @@ pub fn inspect(
         if src.locked && src.translation != cue.translation {
             return Err(format!("第 {} 條鎖定內容遭更動", src.id));
         }
-        let source_tags: Vec<_> = tags()
-            .find_iter(&src.original)
-            .map(|m| m.as_str())
-            .collect();
-        let output_tags: Vec<_> = tags()
-            .find_iter(&cue.translation)
-            .map(|m| m.as_str())
-            .collect();
-        if source_tags != output_tags {
-            return Err(format!("第 {} 條格式標記不一致", src.id));
-        }
-        let plain = tags().replace_all(&cue.translation, "");
+        let plain = validate_translation(src, &cue.translation)?;
         let lines: Vec<_> = plain.split('\n').collect();
-        if lines.iter().any(|line| line.trim().is_empty()) || plain.contains('\r') {
-            return Err(format!("第 {} 條譯文空白或換行不合法", src.id));
-        }
         let english: usize = plain
             .split(|c: char| !c.is_ascii_alphabetic())
             .filter(|w| {
@@ -733,7 +739,7 @@ pub fn format_preview(project: &Project) -> Result<Project, String> {
     }
     if changed {
         result.independent_review = None;
-        result.final_review_progress = None;
+        result.clear_final_decisions();
     }
     Ok(result)
 }

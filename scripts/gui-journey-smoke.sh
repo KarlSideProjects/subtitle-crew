@@ -201,11 +201,27 @@ if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
 else
     wait_event SMOKE_FINAL_REVIEW
     capture final-review
+    xdotool mousemove --window "$window" 125 146 click 1
+    wait_event 'SMOKE_FINAL_FILTER pending 1'
+    xdotool mousemove --window "$window" 160 735 click 1
+    wait_event 'SMOKE_FINAL_BACK guide'
+    sleep 1
+    xdotool mousemove --window "$window" 200 580 click 1
+    wait_event 'SMOKE_FINAL_RESUME Pending 1'
+    sleep .5
+    xdotool mousemove --window "$window" 45 146 click 1
+    wait_event 'SMOKE_FINAL_FILTER all 1'
+    xdotool mousemove --window "$window" 905 26 click 1
+    wait_event 'SMOKE_FINAL_PANEL terms true'
+    xdotool mousemove --window "$window" 905 26 click 1
+    wait_event 'SMOKE_FINAL_PANEL terms false'
     xdotool mousemove --window "$window" 300 245 click 1
+    wait_event 'SMOKE_FINAL_CUE 1'
     wait_event SMOKE_FINAL_SUGGESTION
-    xdotool mousemove --window "$window" 165 622 click 1
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FINAL_PASS
+    xdotool mousemove --window "$window" 645 461 click 1
     wait_event 'SMOKE_JOURNEY_DECIDE reject'
-    xdotool mousemove --window "$window" 55 724 click 1
+    xdotool mousemove --window "$window" 345 735 click 1
 fi
 for n in {1..150}; do [[ -f "$SMOKE_TMP/journey-export.srt" ]] && break; sleep .2; done
 test -f "$SMOKE_TMP/journey-export.srt"

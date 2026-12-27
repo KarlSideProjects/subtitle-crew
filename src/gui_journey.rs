@@ -214,12 +214,13 @@ impl Studio {
         }
         #[cfg(not(test))]
         let _ = stage_name;
+        let all_passed = self.journey == Journey::Done && self.all_translations_passed();
         let page = match self.journey {
             Journey::Home => self.journey_home(cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
             Journey::Working => self.journey_working(cx),
             Journey::Review => self.journey_review(cx),
-            Journey::Done => self.journey_done(cx),
+            Journey::Done => self.journey_done(all_passed, cx),
             Journey::Workbench => unreachable!(),
         };
         let saved = is_saved(
@@ -232,6 +233,8 @@ impl Studio {
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
+            Journey::Done if all_passed => "下一步：正式匯出 SRT",
+            Journey::Done if self.final_resume.is_some() => "下一步：繼續集中終審",
             Journey::Done if self.project.original_baseline.is_some() => "下一步：進入集中終審",
             Journey::Done => "下一步：儲存字幕",
             Journey::Working if (self.flow.error.is_some() || self.job_error) && pending > 0 => {
@@ -253,7 +256,7 @@ impl Studio {
             .flex_col()
             .bg(rgb(0xfaf3e7))
             .text_color(rgb(0x432d26))
-            .font_family("Noto Sans CJK TC")
+            .font_family(UI_FONT)
             .when(self.draft_prompt, |panel| panel.child(self.draft_panel(cx)))
             .when(self.inline_undo == Some(self.revision), |d| {
                 d.child(self.undo_notice(cx))
@@ -288,6 +291,7 @@ impl Studio {
                             .h_full()
                             .on_mouse_down(gpui::MouseButton::Left, drag_window),
                     )
+                    .child(div().mr_5().child(self.close_button(cx)))
                     .child(
                         div()
                             .flex()
@@ -457,7 +461,11 @@ impl Studio {
             })
     }
 
-    fn journey_done(&mut self, cx: &mut Context<Self>) -> Div {
+    fn journey_done(&mut self, all_passed: bool, cx: &mut Context<Self>) -> Div {
+        let resume = self
+            .final_resume
+            .as_ref()
+            .filter(|r| r.revision == self.revision);
         let stale = self.preview_cache.stale_suggestions(
             self.revision,
             &self.project,
@@ -470,6 +478,7 @@ impl Studio {
             self.revision,
             self.output_path.is_some(),
         );
+
         let label = self
             .output_path
             .as_ref()
@@ -481,18 +490,27 @@ impl Studio {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xad452a))
-                    .child("●  翻譯完成"),
-            )
+            .child(div().text_sm().text_color(rgb(0xad452a)).child(
+                if all_passed
+                    && (self.status.starts_with("未匯出")
+                        || self.status.starts_with("操作失敗")
+                        || self.status.starts_with("已取消"))
+                {
+                    self.status.clone()
+                } else {
+                    "●  翻譯完成".into()
+                },
+            ))
             .child(
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
                     .child(if saved {
                         "字幕已存檔！"
+                    } else if all_passed {
+                        "所有譯文已審"
+                    } else if resume.is_some() {
+                        "繼續核對譯文"
                     } else if self.project.original_baseline.is_some() {
                         "翻譯完成，準備終審"
                     } else if stale {
@@ -501,15 +519,19 @@ impl Studio {
                         "太好了，全部確認好了！"
                     }),
             )
-            .child(div().text_sm().text_color(rgb(0x6b584e)).child(
-                if self.project.original_baseline.is_some() {
-                    "進入集中終審，核對技術檢查、獨立評讀、低風險盲審與看片後再匯出。"
-                } else if stale {
-                    "部分建議已過期，原譯保留；可重新審校。"
-                } else {
-                    "字幕已準備好，可以另存新檔。"
-                },
-            ))
+            .child(div().text_sm().text_color(rgb(0x6b584e)).child(if saved {
+                "已儲存字幕，可開啟資料夾查看。"
+            } else if all_passed {
+                "可直接匯出繁中 SRT。評讀與看片可自行選擇。"
+            } else if resume.is_some() {
+                "已保留上次的篩選和句子。可以繼續終審，也可以先儲存進度。"
+            } else if self.project.original_baseline.is_some() {
+                "按「查看爭議」逐句修改，也可一鍵通過無爭議的譯文。全部通過即可正式匯出。"
+            } else if stale {
+                "部分建議已過期，原譯保留；可重新審校。"
+            } else {
+                "字幕已準備好，可以另存新檔。"
+            }))
             .child(
                 div()
                     .rounded_xl()
@@ -522,7 +544,17 @@ impl Studio {
                         div()
                             .text_sm()
                             .text_color(rgb(0x6b584e))
-                            .child(format!("{} 句已翻譯", self.project.cues.len())),
+                            .child(if all_passed {
+                                format!("譯文已審 {} 句　待審 0 句", self.project.cues.len())
+                            } else if let Some(r) = resume {
+                                format!(
+                                    "譯文已審 {} 句　待審 {} 句",
+                                    self.project.cues.len().saturating_sub(r.pending),
+                                    r.pending
+                                )
+                            } else {
+                                format!("{} 句已翻譯", self.project.cues.len())
+                            }),
                     ),
             )
             .child(
@@ -535,13 +567,40 @@ impl Studio {
                     .text_center()
                     .font_weight(FontWeight::BOLD)
                     .py_3()
-                    .child(if self.project.original_baseline.is_some() {
+                    .child(if all_passed {
+                        "正式匯出 SRT"
+                    } else if self.final_resume.is_some() {
+                        "繼續集中終審"
+                    } else if self.project.original_baseline.is_some() {
                         "進入集中終審"
                     } else {
                         "儲存繁中字幕  ↓"
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.action("export", cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.action(
+                            if all_passed {
+                                "export_passed"
+                            } else {
+                                "export"
+                            },
+                            cx,
+                        );
+                    })),
             )
+            .when(all_passed, |panel| {
+                panel.child(
+                    div()
+                        .id("journey_formal_export")
+                        .cursor_pointer()
+                        .rounded_xl()
+                        .bg(rgb(0xffeee3))
+                        .text_color(rgb(0xad452a))
+                        .text_center()
+                        .py_2()
+                        .child("查看終審紀錄")
+                        .on_click(cx.listener(|this, _, _, cx| this.action("export", cx))),
+                )
+            })
             .when(saved, |panel| {
                 panel.child(
                     div()
@@ -550,13 +609,18 @@ impl Studio {
                         .text_sm()
                         .text_color(rgb(0xad452a))
                         .child("開啟資料夾")
-                        .on_click(cx.listener(|this, _, _, _| {
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(parent) = this
                                 .output_path
                                 .as_ref()
                                 .and_then(|p| Path::new(p).parent())
                             {
-                                let _ = Command::new("xdg-open").arg(parent).spawn();
+                                let folder = if parent.as_os_str().is_empty() {
+                                    Path::new(".")
+                                } else {
+                                    parent
+                                };
+                                cx.open_with_system(folder);
                             }
                         })),
                 )
@@ -571,7 +635,7 @@ impl Studio {
                         div()
                             .id("journey_back_review")
                             .cursor_pointer()
-                            .child("開啟專業編輯")
+                            .child("前往工作台")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.journey = Journey::Workbench;
                                 cx.notify();

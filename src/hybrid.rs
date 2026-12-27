@@ -1,6 +1,8 @@
 use crate::{engine::TranslationConfig, model::Cue, srt};
 #[cfg(unix)]
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -32,10 +34,11 @@ fn temporary_dir() -> Result<TempDir, String> {
             "subtitle-crew-{}-{nonce}-{attempt}",
             std::process::id()
         ));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&path) {
+        let created = fs::DirBuilder::new().mode(0o700).create(&path);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        match created {
             Ok(()) => return Ok(TempDir(path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Err("無法建立暫存目錄".into()),
@@ -113,12 +116,17 @@ pub fn command_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SUBTRANS_CMD") {
         return Some(path.into());
     }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
-    Some(data.join("subtitle-crew/llm-subtrans/subtrans"))
+    #[cfg(unix)]
+    {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })?;
+        Some(data.join("subtitle-crew/llm-subtrans/subtrans"))
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 /// Extract only the installed instruction section; this is not the complete runtime prompt.
@@ -127,7 +135,7 @@ pub fn instruction_excerpt() -> Option<String> {
         .ok()?
         .parent()?
         .join("instructions/instructions.txt");
-    let content = fs::read_to_string(path).ok()?;
+    let content = fs::read_to_string(path).ok()?.replace("\r\n", "\n");
     let (_, suffix) = content.split_once("### instructions\n")?;
     let (body, _) = suffix.split_once("\n### ")?;
     let body = body.trim();
@@ -136,11 +144,26 @@ pub fn instruction_excerpt() -> Option<String> {
 }
 
 pub fn available() -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    command_path()
-        .filter(|p| p.is_absolute())
-        .and_then(|p| fs::metadata(p).ok())
-        .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    executable_path().is_some()
+}
+
+fn executable_path() -> Option<PathBuf> {
+    command_path().filter(|path| {
+        if !path.is_absolute() || !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(windows)]
+        {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        }
+    })
 }
 
 pub fn draft(
@@ -158,9 +181,7 @@ pub fn draft(
     if config.endpoint != LOCAL_ENDPOINT || !config.key.is_empty() {
         return Err("混合翻譯僅支援無憑證的本機服務".into());
     }
-    let executable = command_path()
-        .filter(|p| p.is_absolute() && p.is_file())
-        .ok_or("未設定有效的 SUBTRANS_CMD")?;
+    let executable = executable_path().ok_or("未設定有效的 SUBTRANS_CMD")?;
     let dir = temporary_dir()?;
     let input = dir.0.join("input.srt");
     let output = dir.0.join("output.srt");
@@ -178,11 +199,24 @@ pub fn draft(
     }
     fs::write(&input, input_text).map_err(|_| "無法建立暫存字幕")?;
     let mut cmd = Command::new(&executable);
+    cmd.env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        for key in ["SystemRoot", "WINDIR", "PATH"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
+            cmd.env(key, &dir.0);
+        }
+    }
     cmd.current_dir(&dir.0)
-        .env_clear()
         .env("HOME", &dir.0)
-        .env("PATH", "/usr/bin:/bin")
-        .env("LANG", "C.UTF-8")
+        .env("PYTHONUTF8", "1")
         .env("PYTHON_DOTENV_DISABLED", "true")
         .args([input.as_os_str(), "-o".as_ref(), output.as_os_str()])
         .args([
@@ -224,7 +258,9 @@ pub fn draft(
             .ok()
             .and_then(|p| p.parent().map(|p| p.join("instructions/instructions.txt")))
             .ok_or("找不到原版指示檔")?;
-        let default = fs::read_to_string(original).map_err(|_| "找不到原版指示檔")?;
+        let default = fs::read_to_string(original)
+            .map_err(|_| "找不到原版指示檔")?
+            .replace("\r\n", "\n");
         let (prefix, suffix) = default
             .split_once("### instructions\n")
             .ok_or("原版指示檔格式錯誤")?;
@@ -292,6 +328,15 @@ pub fn draft(
                     fn kill(pid: i32, signal: i32) -> i32;
                 }
                 kill(-(child.id() as i32), 9);
+            }
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill.exe")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
             let _ = child.kill();
             let _ = child.wait();

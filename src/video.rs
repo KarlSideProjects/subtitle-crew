@@ -112,7 +112,7 @@ pub fn preferred(tracks: &[Track]) -> Option<usize> {
 pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
     let path = local_path(path)?;
     let output = run(
-        input_options(&mut Command::new("ffprobe"))
+        input_options(&mut crate::dependencies::command("ffprobe"))
             .args(["-show_streams", "-of", "json"])
             .arg(path),
         "ffprobe",
@@ -212,7 +212,7 @@ pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
 pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
     let path = local_path(path)?;
     let output = run(
-        input_options(&mut Command::new("ffmpeg"))
+        input_options(&mut crate::dependencies::command("ffmpeg"))
             .arg("-i")
             .arg(path)
             .args(["-map", &format!("0:{}", track.index), "-f", "srt", "pipe:1"]),
@@ -304,7 +304,7 @@ mod tests {
 pub fn fps(path: &Path) -> Option<(u32, u32)> {
     let path = local_path(path).ok()?;
     let output = run(
-        input_options(&mut Command::new("ffprobe"))
+        input_options(&mut crate::dependencies::command("ffprobe"))
             .args([
                 "-select_streams",
                 "v:0",
@@ -331,7 +331,7 @@ pub fn fps(path: &Path) -> Option<(u32, u32)> {
         return None;
     }
     let frames = run(
-        input_options(&mut Command::new("ffprobe"))
+        input_options(&mut crate::dependencies::command("ffprobe"))
             .args([
                 "-select_streams",
                 "v:0",
