@@ -15,11 +15,16 @@ try {
     $link = "$test\SubtitleCrew\字幕小隊.lnk"
     foreach ($step in '初次安裝','修復','重裝') {
         & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
-        if ($LASTEXITCODE -or !(Test-Path -LiteralPath $link)) { throw "$step 失敗" }
-        $exe = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
-        $dir = Split-Path $exe
-        if ($dir -ne "$test\SubtitleCrew\$((Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12))") {
-            throw '捷徑指向測試目錄以外的位置。'
+        if ($LASTEXITCODE) { throw "$step 失敗" }
+        $id = (Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12)
+        $dir = "$test\SubtitleCrew\$id"
+        $exe = "$dir\subtitle-crew.exe"
+        if (Test-Path -LiteralPath $link) {
+            $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+            if ([Environment]::ExpandEnvironmentVariables($target) -ne $exe) { throw '捷徑目標有誤' }
+        } else {
+            $line = (Get-Content -LiteralPath "$test\SubtitleCrew\字幕小隊.cmd")[-1]
+            if (![Environment]::ExpandEnvironmentVariables($line).EndsWith('"' + $exe + '"')) { throw '啟動檔目標有誤' }
         }
         if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$test/package/subtitle-crew.exe").Hash) {
             throw '捷徑目標與本次建置不符。'

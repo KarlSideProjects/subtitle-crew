@@ -108,8 +108,17 @@ Copy-Item -LiteralPath "$PSScriptRoot\scripts\screen_cards.py" -Destination "$ho
 Copy-Item -LiteralPath "$PSScriptRoot\subtitle-crew.exe" -Destination $exe -Force
 Copy-Item -LiteralPath "$PSScriptRoot\LICENSE" -Destination $homeDir -Force
 $desktop = if ($TestInstall) { $base } else { [Environment]::GetFolderPath('DesktopDirectory') }
-$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\字幕小隊.lnk")
-$link.TargetPath = "$exe"
-$link.WorkingDirectory = "$homeDir"
-$link.Save()
+$target = "%LOCALAPPDATA%\SubtitleCrew\$id\subtitle-crew.exe"
+try {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\字幕小隊.lnk")
+    $link.TargetPath = $target
+    $link.WorkingDirectory = "%LOCALAPPDATA%\SubtitleCrew\$id"
+    $link.Save()
+    if (!(Test-Path -LiteralPath "$desktop\字幕小隊.lnk")) { throw '未建立捷徑' }
+} catch {
+    # WScript.Shell can reject paths outside the system code page.
+    Write-Host '系統無法建立捷徑，改用桌面的「字幕小隊.cmd」啟動。'
+    @('@echo off', ('start "" /D "%LOCALAPPDATA%\SubtitleCrew\' + $id + '" "' + $target + '"')) |
+        Set-Content -LiteralPath "$desktop\字幕小隊.cmd" -Encoding ASCII
+}
 if (!$TestInstall) { Start-Process -FilePath $exe -WorkingDirectory $homeDir }
