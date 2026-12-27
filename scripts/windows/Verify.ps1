@@ -20,7 +20,7 @@ try {
     $legacy = "$test\SubtitleCrew\字幕小隊.cmd"
     @('@echo off','start "" /D "%LOCALAPPDATA%\SubtitleCrew\0123456789AB" "%LOCALAPPDATA%\SubtitleCrew\0123456789AB\subtitle-crew.exe"') |
         Set-Content -LiteralPath $legacy -Encoding ASCII
-    foreach ($step in '初次安裝','修復','重裝') {
+    foreach ($step in '初次安裝','修復語音辨識工具','修復影片工具','重裝') {
         & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$test/package/Install.ps1" -TestInstall
         if ($LASTEXITCODE) { throw "$step 失敗" }
         $id = (Get-FileHash "$test/package/runtime.lock").Hash.Substring(0,12)
@@ -50,6 +50,9 @@ try {
                 ) -Wait -PassThru -RedirectStandardError "$test\expected-error.log"
                 if (!$failed.ExitCode -or (Get-Content -LiteralPath $exe) -ne 'previous') { throw '安裝失敗未還原舊版' }
             } finally { $handle.Dispose() }
+            Remove-Item -LiteralPath "$dir/runtime/Library/bin/whisper-cli.exe"
+        }
+        if ($step -eq '修復語音辨識工具') {
             Remove-Item -LiteralPath "$dir/runtime/Library/bin/ffprobe.exe"
         }
     }
@@ -62,7 +65,7 @@ try {
     if ($LASTEXITCODE -or !(Test-Path "$test\cache\ocr\00000001.tsv")) { throw '影片取樣或字卡工具驗收失敗。' }
     $env:PATH = $oldPath
     $env:TESSDATA_PREFIX = $oldTess
-    if ($SkipWindow) { Write-Host '安裝、修復、重裝及字卡通過，略過開窗。'; return }
+    if ($SkipWindow) { Write-Host '安裝、工具修復、重裝及字卡通過，略過開窗。'; return }
     $app = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
     try {
         for ($i = 0; $i -lt 30; $i++) {

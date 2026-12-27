@@ -20,8 +20,8 @@ try {
     if ($lock[0] -ne '@EXPLICIT' -or ($lock | Select-Object -Skip 1 | Where-Object {
         $_ -cnotmatch '^https://conda\.anaconda\.org/conda-forge/(win-64|noarch)/(?:[\w.+-]|%21)+#[a-f0-9]{64}$'
     })) { throw '依賴清單包含未驗證的來源或雜湊。' }
-    foreach ($name in 'python','tesseract','ffmpeg','vc14_runtime') {
-        if (!($lock -match "/$name-[0-9]")) { throw "缺少 $name" }
+    foreach ($name in 'python','tesseract','ffmpeg','vc14_runtime','whisper.cpp','llvm-openmp') {
+        if (!($lock -match ('/' + [regex]::Escape($name) + '-[0-9]'))) { throw "缺少 $name" }
     }
     $null = [scriptblock]::Create((Get-Content "$PSScriptRoot/Install.ps1" -Raw))
     $stage = New-Item -ItemType Directory -Path "target/$([guid]::NewGuid())"

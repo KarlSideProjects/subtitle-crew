@@ -22,6 +22,8 @@ function Test-Runtime {
         & "$bin\$tool.exe" -version | Out-Null
         if ($LASTEXITCODE) { throw "$tool 無法啟動" }
     }
+    & "$bin\whisper-cli.exe" --version | Out-Null
+    if ($LASTEXITCODE) { throw 'Whisper 語音辨識工具無法啟動' }
     Push-Location -LiteralPath $runtime
     try { $langs = & "$bin\tesseract.exe" --list-langs }
     finally { Pop-Location }
@@ -43,7 +45,7 @@ if (Test-Path -LiteralPath "$runtime\python.exe") {
     try { Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
 }
 if (!$ready) {
-    Write-Host '正在從 conda-forge 下載影片和字卡工具，首次約 292 MB。若中斷，請重新執行 Install.cmd。'
+    Write-Host '正在從 conda-forge 下載影片、字卡和語音辨識工具，首次約 296 MB。若中斷，請重新執行 Install.cmd。'
     $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
     $drive = $null
     try {
