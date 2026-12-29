@@ -9,48 +9,30 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 public static class GuiSmokeNative {
-    [StructLayout(LayoutKind.Sequential)]
-    struct Rect { public int Left, Top, Right, Bottom; }
-
+    delegate bool WindowCallback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
-    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll", SetLastError = true)] static extern bool GetClientRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
 
-    public static bool SizeClient(IntPtr window, int width, int height) {
-        IntPtr oldContext = SetThreadDpiAwarenessContext(new IntPtr(-4));
-        try {
-            Rect outer, client;
-            if (!GetWindowRect(window, out outer) || !GetClientRect(window, out client))
-                throw new Win32Exception();
-            uint dpi = GetDpiForWindow(window);
-            int dx = (int)Math.Round(width * dpi / 96.0) - client.Right;
-            int dy = (int)Math.Round(height * dpi / 96.0) - client.Bottom;
-            if (dx == 0 && dy == 0) return false;
-            const uint noMoveNoZOrderNoActivate = 0x16;
-            if (!SetWindowPos(window, IntPtr.Zero, 0, 0, outer.Right - outer.Left + dx,
-                    outer.Bottom - outer.Top + dy, noMoveNoZOrderNoActivate))
-                throw new Win32Exception();
-            return true;
-        } finally {
-            SetThreadDpiAwarenessContext(oldContext);
-        }
+    public static IntPtr FindDialog(uint pid, string title) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr w, IntPtr unused) {
+            uint owner;
+            GetWindowThreadProcessId(w, out owner);
+            if (owner != pid || !IsWindowVisible(w)) return true;
+            var text = new System.Text.StringBuilder(256);
+            GetWindowText(w, text, text.Capacity);
+            if (text.ToString() != title) return true;
+            found = w;
+            return false;
+        }, IntPtr.Zero);
+        return found;
     }
 
-    public static void Click(IntPtr window, int x, int y) {
-        uint dpi = GetDpiForWindow(window);
-        int px = (int)Math.Round(x * dpi / 96.0);
-        int py = (int)Math.Round(y * dpi / 96.0);
-        int position = px | (py << 16);
-        Post(window, 0x0200, 0, position); // WM_MOUSEMOVE
-        Post(window, 0x0201, 1, position); // WM_LBUTTONDOWN
-        Post(window, 0x0202, 0, position); // WM_LBUTTONUP
-    }
-
+    public static void AcceptFile(IntPtr window) { Post(window, 0x0111, 1, 0); } // WM_COMMAND IDOK
     public static void Close(IntPtr window) { Post(window, 0x0010, 0, 0); } // WM_CLOSE
 
     static void Post(IntPtr window, uint message, int wParam, int lParam) {
@@ -79,6 +61,7 @@ function Wait-AppEvent([string]$Marker, [int]$Count = 1) {
 function Assert-Events([string[]]$Lines) {
     $events = $Lines | Where-Object { $_ -cmatch '^(SMOKE_FILE_LOADED|SMOKE_WINDOWS_[A-Z_]+)$' }
     $expected = @(
+        'SMOKE_WINDOWS_PICKER'
         'SMOKE_FILE_LOADED'
         'SMOKE_WINDOWS_DIRTY'
         'SMOKE_WINDOWS_CLOSE_REQUESTED'
@@ -98,12 +81,8 @@ function Get-DialogProcesses {
 function Wait-Dialog([string]$Title) {
     Wait-Gui $Title {
         foreach ($child in Get-DialogProcesses) {
-            $condition = [Windows.Automation.AndCondition]::new(
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Title),
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$child.ProcessId)
-            )
-            $dialog = [Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $condition)
-            if ($dialog -and !$dialog.Current.IsOffscreen) { return $dialog }
+            $handle = [GuiSmokeNative]::FindDialog($child.ProcessId, $Title)
+            if ($handle -ne [IntPtr]::Zero) { return $handle }
         }
     }
 }
@@ -115,7 +94,8 @@ function Find-Control($Dialog, $Property, [string]$Value) {
 }
 
 function Invoke-Button($Dialog, $Property, [string]$Value) {
-    $button = Find-Control $Dialog $Property $Value
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Dialog)
+    $button = Find-Control $root $Property $Value
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
@@ -147,6 +127,7 @@ try {
         LOCALAPPDATA = $work.FullName
         SUBTRANS_JOURNEY_SMOKE = '1'
         SUBTRANS_WINDOWS_GUI_SMOKE = '1'
+        SUBTRANS_WINDOWS_GUI_FILE = $subtitle
         SUBTRANS_SMOKE_ENDPOINT = 'http://127.0.0.1:12345/v1/chat/completions'
     }
     foreach ($name in $testEnv.Keys) {
@@ -163,15 +144,9 @@ try {
     }
     $homeEvent = 'SMOKE_JOURNEY home'
     Wait-AppEvent $homeEvent
-    $oldHomeCount = @(Get-Content -LiteralPath $log | Where-Object { $_ -ceq $homeEvent }).Count
-    if ([GuiSmokeNative]::SizeClient($main, 1200, 760)) { Wait-AppEvent $homeEvent ($oldHomeCount + 1) }
-    # 首頁座標與桌面驗收共用 1200×760 客戶區配置。
-    [GuiSmokeNative]::Click($main, 200, 538)
+    Wait-AppEvent 'SMOKE_WINDOWS_PICKER'
     $picker = Wait-Dialog '選擇影片或字幕檔'
-    $automationId = [Windows.Automation.AutomationElement]::AutomationIdProperty
-    $filename = Find-Control $picker $automationId '1148'
-    $filename.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($subtitle)
-    Invoke-Button $picker $automationId '1'
+    [GuiSmokeNative]::AcceptFile($picker)
     Wait-AppEvent 'SMOKE_FILE_LOADED'
     Wait-AppEvent 'SMOKE_WINDOWS_DIRTY'
     Wait-AppEvent 'SMOKE_JOURNEY ready'

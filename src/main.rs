@@ -642,6 +642,15 @@ fn dialog(args: &[&str]) -> Option<String> {
         .iter()
         .find_map(|arg| arg.strip_prefix("--filename="))
         .unwrap_or_default();
+    #[cfg(test)]
+    let fixture = std::env::var("SUBTRANS_WINDOWS_GUI_FILE").ok();
+    #[cfg(test)]
+    let filename = if windows_gui_smoke() && kind == "open" {
+        eprintln!("SMOKE_WINDOWS_PICKER");
+        fixture.as_deref().expect("missing synthetic input")
+    } else {
+        filename
+    };
     windows_dialog(kind, title, &[("SUBTRANS_DIALOG_FILENAME", filename)])
 }
 
@@ -5116,6 +5125,14 @@ fn main() {
                     studio.autosave(cx);
                     studio
                 });
+                #[cfg(all(test, windows))]
+                if windows_gui_smoke() {
+                    let home = studio.downgrade();
+                    window.on_next_frame(move |_, cx| {
+                        home.update(cx, |studio, cx| studio.action("choose", cx))
+                            .expect("home window closed before file selection");
+                    });
+                }
                 let weak_studio = studio.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     #[cfg(all(test, windows))]
