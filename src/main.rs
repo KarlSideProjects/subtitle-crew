@@ -39,7 +39,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, io::Write, path::Path};
 use subtitle_crew::model::{Mode, ModelTuning, Project};
 use subtitle_crew::{engine, qa, srt};
@@ -150,10 +150,13 @@ fn new_gui_project() -> Project {
     project
 }
 
+const LOCAL_MODEL_QUERY: &str = "查詢本機模型";
+
 struct Studio {
     ass_panel: Option<gui_ass::Panel>,
     flow: Flow,
     journey: gui_journey::Journey,
+    file_loading: Option<gui_journey::FileLoading>,
     show_settings: bool,
     video_source: Option<(String, Vec<video::Track>, usize)>,
     audio_import: Option<gui_files::AudioImport>,
@@ -188,6 +191,7 @@ struct Studio {
     show_modes: bool,
     show_tuning: bool,
     settings_tip: Option<&'static str>,
+    settings_local_notice: Option<(u64, String)>,
     show_v11_changes: bool,
     no_file: bool,
     file_title: String,
@@ -1075,7 +1079,7 @@ impl Studio {
                         }
                         this.status = format!("已接上本機模型：{model}");
                     }
-                    Err(_) => this.status = "找不到本機模型，請檢查服務或手動設定".into(),
+                    Err(error) => this.status = error,
                 }
                 cx.notify();
             })
@@ -2250,21 +2254,27 @@ impl Studio {
     }
 
     fn close_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let studio = cx.entity().downgrade();
         div()
             .id("close_app")
+            .role(gpui::Role::Button)
+            .aria_label("關閉視窗")
+            .w(px(40.))
+            .h_full()
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xe5d5c5))
-            .bg(rgb(0xfffdf9))
             .text_color(rgb(0x432d26))
-            .text_sm()
-            .hover(|button| button.bg(rgb(0xffe7cd)))
-            .child("關閉程式")
+            .text_xl()
+            .hover(|button| button.bg(rgb(0xad452a)).text_color(rgb(0xffffff)))
+            .child("×")
+            .tooltip(|_, cx| cx.new(|_| CloseWindowTooltip).into())
             .on_click(cx.listener(|this, _, _, cx| this.action("close", cx)))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                studio.update(cx, |this, cx| this.action("close", cx)).ok();
+            })
     }
 
     fn action(&mut self, action: &'static str, cx: &mut Context<Self>) {
@@ -2272,6 +2282,11 @@ impl Studio {
     }
 
     fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if action == "close" && self.inline_editor.is_some() {
+            self.status = "請先儲存或取消目前的編輯，再關閉程式".into();
+            cx.notify();
+            return;
+        }
         if self.series_panel.busy {
             return;
         }
@@ -2436,10 +2451,23 @@ impl Studio {
             "save" => (5, "儲存工作進度"),
             "close" => (5, "關閉程式"),
             "export" | "export_draft" | "export_passed" | "final_export" => (5, "選擇字幕存放位置"),
+            "local" => (2, LOCAL_MODEL_QUERY),
             _ => (2, "調整設定"),
         };
+        if action == "local" {
+            self.settings_local_notice = None;
+        }
         self.flow.log(task);
         self.flow.dialog = Some((station, task));
+        let home_file_load = action == "choose" && self.journey == gui_journey::Journey::Home;
+        #[cfg(test)]
+        let smoke_file = home_file_load && smoke_endpoint().is_some();
+        #[cfg(test)]
+        let smoke_local = action == "local" && smoke_endpoint().is_some();
+        #[cfg(test)]
+        if smoke_local {
+            eprintln!("SMOKE_LOCAL_STARTED");
+        }
         cx.notify();
         let (progress, updates) = std::sync::mpsc::channel();
         let (asr_live, asr_updates) = std::sync::mpsc::channel();
@@ -2562,11 +2590,15 @@ impl Studio {
                 "import" => chosen
                     .or_else(|| dialog(&["--file-selection", "--title=匯入原文 SRT"]))
                     .map(|p| {
+                        let _ = progress.send("讀取字幕檔");
                         let _ = basename.send(gui_film::basename(Path::new(&p)));
                         let _ = original_sender.send(p.clone());
                         fs::read_to_string(&p)
                             .map_err(|e| e.to_string())
-                            .and_then(|data| srt::parse(&data))
+                            .and_then(|data| {
+                                let _ = progress.send("整理字幕");
+                                srt::parse(&data)
+                            })
                             .map(|cues| {
                                 (
                                     Some(Project {
@@ -2610,6 +2642,7 @@ impl Studio {
                             return Err("影片已變更，請重新選擇影片或放棄這次救援".into());
                         }
                         let (cues, track, asr_track) = if action == "video" && tracks.is_empty() {
+                            let _ = progress.send("尋找影片音軌");
                             let audio = video::audio_tracks(path)?;
                             let prior = if let Some(job) = retry_audio.as_ref() {
                                 let known = audio.iter().find(|track| track.index == job.index);
@@ -2667,7 +2700,9 @@ impl Studio {
                                 .find(|track| Some(track.index) == index)
                                 .ok_or("影片沒有可用的字幕軌")?;
                             let _ = progress.send("取出影片字幕");
-                            (video::extract(path, track)?, track.clone(), None)
+                            let cues = video::extract(path, track)?;
+                            let _ = progress.send("整理影片與字幕");
+                            (cues, track.clone(), None)
                         };
                         if let Ok(frame) = dependencies::command("ffmpeg")
                             .args(["-v", "error", "-i"])
@@ -2933,24 +2968,33 @@ impl Studio {
                             .map(|()| (None, "已匯出進階設定".to_string()))
                     })
                 }
-                "local" => Some(subtitle_crew::film::local_model().map(|model| {
-                    let mut updated = project;
-                    updated.settings.endpoint = LOCAL_ENDPOINT.into();
-                    updated.settings.model = model.clone();
-                    (Some(updated), format!("已接上本機模型：{model}"))
-                })),
+                "local" => {
+                    #[cfg(not(test))]
+                    let endpoint = LOCAL_ENDPOINT.to_owned();
+                    #[cfg(test)]
+                    let Some(endpoint) = smoke_endpoint() else {
+                        return Some(Err("未設定驗收用的本機模型服務。".into()));
+                    };
+                    Some(subtitle_crew::film::local_model_at(&endpoint).map(|model| {
+                        let mut updated = project;
+                        updated.settings.endpoint = endpoint;
+                        updated.settings.model = model.clone();
+                        (Some(updated), format!("已接上本機模型：{model}"))
+                    }))
+                }
                 _ => None,
             }
         });
         cx.spawn(async move |this, cx| {
-            let mut audio_tick = None;
+            let mut progress_tick = None;
             loop {
                 if let Ok((file, tracks, select, prior)) = audio_receiver.try_recv() {
-                    audio_tick = Some(std::time::Instant::now());
+                    progress_tick = Some(Instant::now());
                     this.update(cx, |this, cx| {
                         if this.revision != revision || this.audio_import.is_some() {
                             return;
                         }
+                        this.file_loading = None;
                         this.audio_import = Some(gui_files::AudioImport::new(
                             file,
                             tracks,
@@ -2971,11 +3015,11 @@ impl Studio {
                 // Read live values first so their corresponding step labels are already queued.
                 let live = asr_updates.try_iter().last();
                 let next = updates.try_recv();
-                let tick = audio_tick.as_mut().is_some_and(|last| {
+                let tick = progress_tick.as_mut().is_some_and(|last| {
                     if last.elapsed() < Duration::from_secs(1) {
                         return false;
                     }
-                    *last = std::time::Instant::now();
+                    *last = Instant::now();
                     true
                 });
                 if next.is_ok() || live.is_some() || tick {
@@ -2989,13 +3033,27 @@ impl Studio {
                         {
                             return;
                         }
-                        let mut changed = tick && this.audio_import.is_some();
+                        let mut changed =
+                            tick && (this.audio_import.is_some() || this.file_loading.is_some());
                         for label in next.into_iter().chain(updates.try_iter()) {
                             if let Some(audio) = &mut this.audio_import {
                                 audio.advance(label);
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_ASR_DEVICE {label}");
+                                }
+                            } else if home_file_load {
+                                let started = *progress_tick.get_or_insert_with(Instant::now);
+                                if !gui_journey::FileLoading::advance(
+                                    &mut this.file_loading,
+                                    label,
+                                    started,
+                                ) {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                if smoke_file {
+                                    eprintln!("SMOKE_FILE_LOADING {label}");
                                 }
                             }
                             this.flow.log(label);
@@ -3045,6 +3103,7 @@ impl Studio {
                 {
                     return;
                 }
+                this.file_loading = None;
                 let last_device = this
                     .flow
                     .dialog
@@ -3052,6 +3111,8 @@ impl Studio {
                     .and_then(|(_, label)| asr::device_name(label));
                 let audio = this.audio_import.take();
                 let audio_cancelled = audio.is_some() && audio_cancel.load(Ordering::Relaxed);
+                #[cfg(test)]
+                let mut local_succeeded = false;
                 if let Ok(slot) = audio_rescue_receiver.try_recv() {
                     if audio_cancelled || matches!(result, Some(Ok((Some(_), _)))) {
                         let _ = slot.retire();
@@ -3079,6 +3140,10 @@ impl Studio {
                                     "video" | "track" | "series_in" | "glossary" | "edit_names"
                                 ) && (this.cancel.is_some() || this.starting)) =>
                         {
+                            #[cfg(test)]
+                            {
+                                local_succeeded = action == "local";
+                            }
                             let previous = std::mem::replace(&mut this.project, project);
                             if !matches!(action, "open" | "import" | "video" | "track") {
                                 this.record_change(
@@ -3202,6 +3267,32 @@ impl Studio {
                             {
                                 this.journey = this.current_journey();
                             }
+                            #[cfg(all(test, windows))]
+                            if home_file_load && action == "import" && windows_gui_smoke() {
+                                assert!(this.journey == gui_journey::Journey::Ready);
+                                assert_eq!(this.project.cues.len(), 2);
+                                assert!(!project_changed(
+                                    &this.project,
+                                    this.saved_project.as_deref(),
+                                ));
+                                let (id, version) = {
+                                    let first = &this.project.cues[0];
+                                    (first.id, first.version)
+                                };
+                                assert!(engine::apply_translation(
+                                    &mut this.project,
+                                    id,
+                                    version,
+                                    "驗收用未存譯文".into(),
+                                ));
+                                this.revision += 1;
+                                this.preview_cache.invalidate();
+                                assert!(project_changed(
+                                    &this.project,
+                                    this.saved_project.as_deref(),
+                                ));
+                                eprintln!("SMOKE_WINDOWS_DIRTY");
+                            }
                             #[cfg(not(test))]
                             if matches!(action, "import" | "video")
                                 && may_update_local_model(
@@ -3232,6 +3323,10 @@ impl Studio {
                                 {
                                     this.recovery.clear_work(revision);
                                     this.final_review = None;
+                                    #[cfg(all(test, windows))]
+                                    if dirty && windows_gui_smoke() {
+                                        eprintln!("SMOKE_WINDOWS_CLOSE_CONFIRMED");
+                                    }
                                     cx.quit();
                                     return;
                                 }
@@ -3283,6 +3378,10 @@ impl Studio {
                             this.status = message;
                         }
                         Err(error) => {
+                            #[cfg(test)]
+                            if smoke_file && audio.is_none() {
+                                eprintln!("SMOKE_FILE_FAILED");
+                            }
                             this.flow.log(if audio.is_some() {
                                 "語音辨識失敗".into()
                             } else {
@@ -3292,14 +3391,44 @@ impl Studio {
                                 format!("操作失敗：{error}。可重選影片再試，或匯入外掛 SRT")
                             } else if action == "close" {
                                 format!("關閉前儲存失敗：{error}")
+                            } else if action == "local" {
+                                error
                             } else {
                                 format!("操作失敗：{error}")
                             };
                         }
                     }
                 } else {
+                    #[cfg(all(test, windows))]
+                    if action == "close" && windows_gui_smoke() {
+                        assert!(project_changed(
+                            &this.project,
+                            this.saved_project.as_deref()
+                        ));
+                        eprintln!("SMOKE_WINDOWS_CLOSE_CANCELLED");
+                    }
+                    #[cfg(test)]
+                    if smoke_file {
+                        eprintln!("SMOKE_FILE_CANCELLED");
+                    }
                     this.flow.log(format!("{task} · 已取消"));
                     this.status = format!("已取消{task}");
+                }
+                if action == "local" {
+                    this.settings_local_notice = Some((this.revision, this.status.clone()));
+                    #[cfg(test)]
+                    if smoke_local {
+                        let event = if local_succeeded { "SUCCESS" } else { "FAILED" };
+                        let model = this.project.settings.model.as_str();
+                        let endpoint = this.project.settings.endpoint.as_str();
+                        assert!(
+                            matches!(model, "mock" | "mock-alt") && valid_smoke_endpoint(endpoint)
+                        );
+                        eprintln!(
+                            "SMOKE_LOCAL_{event} model={model} endpoint={endpoint} notice={}",
+                            this.status
+                        );
+                    }
                 }
                 cx.notify();
             })
@@ -3309,8 +3438,8 @@ impl Studio {
     }
 }
 
-impl Render for Studio {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Studio {
+    fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(page) = self.update_page(cx) {
             return page;
         }
@@ -3389,20 +3518,12 @@ impl Render for Studio {
             return div()
                 .size_full()
                 .track_focus(&self.focus)
-                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0xfaf3e7))
                 .text_color(rgb(0x432d26))
                 .font_family(UI_FONT)
-                .child(
-                    div()
-                        .absolute()
-                        .top_4()
-                        .right_4()
-                        .child(self.close_button(cx)),
-                )
                 .child(
                     div()
                         .w(px(1120.))
@@ -3789,8 +3910,7 @@ impl Render for Studio {
                                             .text_color(rgb(0x432d26))
                                             .child("字幕小隊"),
                                     ),
-                            )
-                            .child(self.close_button(cx)),
+                            ),
                     )
                     .children(
                         [
@@ -4655,6 +4775,56 @@ impl Render for Studio {
     }
 }
 
+fn needs_window_close_button(decorations: gpui::Decorations, blind_smoke: bool) -> bool {
+    cfg!(target_os = "linux")
+        && (matches!(decorations, gpui::Decorations::Client { .. }) || blind_smoke)
+}
+
+struct CloseWindowTooltip;
+
+impl Render for CloseWindowTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .bg(rgb(0x432d26))
+            .text_color(rgb(0xffffff))
+            .text_sm()
+            .px_2()
+            .py_1()
+            .child("關閉視窗")
+    }
+}
+
+impl Render for Studio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.render_page(window, cx);
+        let blind_smoke = cfg!(test) && std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some();
+        if !needs_window_close_button(window.window_decorations(), blind_smoke) {
+            return page;
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .flex()
+                    .bg(rgb(0xf4e9de))
+                    .border_b_1()
+                    .border_color(rgb(0xe5d5c5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .on_mouse_down(gpui::MouseButton::Left, gui_journey::drag_window),
+                    )
+                    .child(self.close_button(cx)),
+            )
+            .child(div().flex_1().min_h_0().child(page))
+    }
+}
+
 #[cfg(test)]
 fn valid_smoke_endpoint(endpoint: &str) -> bool {
     endpoint
@@ -4669,6 +4839,11 @@ fn smoke_endpoint() -> Option<String> {
     std::env::var("SUBTRANS_SMOKE_ENDPOINT")
         .ok()
         .filter(|endpoint| valid_smoke_endpoint(endpoint))
+}
+
+#[cfg(all(test, windows))]
+fn windows_gui_smoke() -> bool {
+    std::env::var("SUBTRANS_WINDOWS_GUI_SMOKE").as_deref() == Ok("1")
 }
 
 #[cfg(windows)]
@@ -4802,7 +4977,7 @@ fn main() {
                     .as_ref()
                     .map(|project| project.settings.advanced.mode)
                     .unwrap_or(Mode::Full);
-                cx.new(|cx| {
+                let studio = cx.new(|cx| {
                     let mut studio = Studio {
                         focus,
                         dependency_status: None,
@@ -4819,6 +4994,7 @@ fn main() {
                         } else {
                             gui_journey::Journey::Ready
                         },
+                        file_loading: None,
                         video_source: initial_video,
                         audio_import: None,
                         original_path: if no_file { None } else { original_path },
@@ -4855,6 +5031,7 @@ fn main() {
                         show_modes: false,
                         show_tuning: false,
                         settings_tip: None,
+                        settings_local_notice: None,
                         show_v11_changes: false,
                         no_file,
                         file_title,
@@ -4938,7 +5115,18 @@ fn main() {
                     studio.check_updates(cx);
                     studio.autosave(cx);
                     studio
-                })
+                });
+                let weak_studio = studio.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    #[cfg(all(test, windows))]
+                    if windows_gui_smoke() {
+                        eprintln!("SMOKE_WINDOWS_CLOSE_REQUESTED");
+                    }
+                    weak_studio
+                        .update(cx, |studio, cx| studio.action("close", cx))
+                        .is_err()
+                });
+                studio
             },
         )
         .detach_and_log_err(cx);
@@ -4950,6 +5138,22 @@ fn main() {
 mod gui_tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn close_button_is_only_drawn_without_linux_system_decorations() {
+        assert!(!needs_window_close_button(gpui::Decorations::Server, false));
+        let client = gpui::Decorations::Client {
+            tiling: Default::default(),
+        };
+        assert_eq!(
+            needs_window_close_button(client, false),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            needs_window_close_button(gpui::Decorations::Server, true),
+            cfg!(target_os = "linux")
+        );
+    }
 
     #[test]
     fn reload_video_without_track_does_not_choose_subtitles() {

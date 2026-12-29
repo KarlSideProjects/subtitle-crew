@@ -212,8 +212,11 @@ pub fn model_chat_endpoint(endpoint: &str) -> Result<String, String> {
     Ok(url.into())
 }
 
-pub fn available_models(endpoint: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
+const LOCAL_MODEL_LOADING: &str = "本機模型正在載入，請稍後再試。";
+
+fn model_list(endpoint: &str, api_key: Option<&str>) -> Result<Value, String> {
     let mut url = model_url(endpoint)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     let path = format!("{}/models", model_base(url.path()));
     url.set_path(&path);
     let mut builder = client_builder();
@@ -228,12 +231,24 @@ pub fn available_models(endpoint: &str, api_key: Option<&str>) -> Result<Vec<Str
     let response = request.send().map_err(|error| {
         if error.is_timeout() {
             "查詢模型清單逾時，請重試"
+        } else if local {
+            "無法連上本機模型服務，請先啟動服務再試。"
         } else {
             "無法連上模型服務，請確認網址和網路連線"
         }
     })?;
     let status = response.status();
     if !status.is_success() {
+        if status.as_u16() == 503
+            && read_json(response).is_ok_and(|body| model_service_loading(&body))
+        {
+            return Err(if local {
+                LOCAL_MODEL_LOADING
+            } else {
+                "服務的模型正在載入，請稍後再試。"
+            }
+            .into());
+        }
         let message = match status.as_u16() {
             300..=399 => "模型服務要求轉址，請填入實際服務網址",
             401 | 403 => "服務拒絕查詢，請確認 API 金鑰或存取權限",
@@ -242,14 +257,40 @@ pub fn available_models(endpoint: &str, api_key: Option<&str>) -> Result<Vec<Str
         };
         return Err(format!("{message}（HTTP {}）", status.as_u16()));
     }
-    let value = read_json(response).map_err(|_| "無法讀取模型清單回應")?;
-    let data = value["data"]
+    read_json(response).map_err(|_| "無法讀取模型清單回應".into())
+}
+
+fn model_service_loading(body: &Value) -> bool {
+    body.as_str()
+        .or_else(|| body["error"]["message"].as_str())
+        .or_else(|| body["message"].as_str())
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            matches!(
+                message.trim().trim_end_matches('.'),
+                "loading" | "loading model" | "model is loading" | "loading models"
+            )
+        })
+}
+
+fn model_entries(value: &Value) -> Result<&[Value], String> {
+    value["data"]
         .as_array()
-        .ok_or("服務回傳的模型清單格式不支援")?;
-    let mut models: Vec<_> = data
-        .iter()
-        .filter_map(|model| model["id"].as_str())
+        .map(Vec::as_slice)
+        .ok_or_else(|| "服務回傳的模型清單格式不支援".into())
+}
+
+fn model_id(model: &Value) -> Option<&str> {
+    model["id"]
+        .as_str()
         .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+}
+
+pub fn available_models(endpoint: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
+    let value = model_list(endpoint, api_key)?;
+    let mut models: Vec<_> = model_entries(&value)?
+        .iter()
+        .filter_map(model_id)
         .map(str::to_owned)
         .collect();
     models.sort_unstable();
@@ -267,26 +308,37 @@ pub fn configured_model(endpoint: &str) -> Result<String, String> {
 }
 
 pub fn local_model() -> Result<String, String> {
-    let v: Value = client()?
-        .get("http://127.0.0.1:8080/v1/models")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())
-        .and_then(read_json)?;
-    let models = v["data"].as_array().ok_or("模型清單無效")?;
-    let models: Vec<_> = models.iter().filter(|m| model_loaded(m)).collect();
-    if models.len() != 1 {
-        return Err("需要恰好一個已載入模型".into());
-    }
-    models[0]["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or("模型識別無效".into())
+    local_model_at("http://127.0.0.1:8080/v1/chat/completions")
 }
-fn model_loaded(m: &Value) -> bool {
-    let status = &m["status"];
-    status.is_null() || status.as_str().or_else(|| status["value"].as_str()) == Some("loaded")
+
+pub fn local_model_at(endpoint: &str) -> Result<String, String> {
+    let value = model_list(endpoint, None)?;
+    let entries = model_entries(&value)?;
+    let mut loaded = entries
+        .iter()
+        .filter(|model| model["status"].is_null() || model_status(model) == Some("loaded"));
+    let Some(model) = loaded.next() else {
+        return Err(if entries
+            .iter()
+            .any(|model| model_status(model) == Some("loading"))
+        {
+            LOCAL_MODEL_LOADING
+        } else {
+            "本機服務目前沒有可用模型，請先載入模型再試。"
+        }
+        .into());
+    };
+    if loaded.next().is_some() {
+        return Err("本機服務有多個已載入模型，請用「設定服務網址與模型」選擇。".into());
+    }
+    model_id(model)
+        .map(str::to_owned)
+        .ok_or_else(|| "本機服務回傳的模型名稱無效，請手動設定。".into())
+}
+
+fn model_status(model: &Value) -> Option<&str> {
+    let status = &model["status"];
+    status.as_str().or_else(|| status["value"].as_str())
 }
 
 fn model_post(model: &str, system: &str, input: &str) -> Result<String, String> {
@@ -755,6 +807,74 @@ mod tests {
     }
 
     #[test]
+    fn local_model_discovery_classifies_the_loaded_models() {
+        for (entries, expected) in [
+            (
+                json!([{"id":"mock","status":{"value":"unloaded"}},{"id":"mock-alt","status":{"value":"loaded"}}]),
+                Ok("mock-alt"),
+            ),
+            (json!([{"id":"mock","status":"loaded"}]), Ok("mock")),
+            (json!([{"id":"mock"}]), Ok("mock")),
+            (
+                json!([{"id":"mock","status":{"value":"loading"}}]),
+                Err("正在載入"),
+            ),
+            (
+                json!([{"id":"mock","status":"unloaded"}]),
+                Err("沒有可用模型"),
+            ),
+            (json!([]), Err("沒有可用模型")),
+            (
+                json!([{"id":"mock","status":"loaded"},{"id":"mock-alt","status":{"value":"loaded"}}]),
+                Err("多個已載入模型"),
+            ),
+            (json!([{"id":"   ","status":"loaded"}]), Err("模型名稱無效")),
+            (json!({}), Err("模型清單格式不支援")),
+        ] {
+            let (url, request) =
+                mock_model_response("200 OK", String::new(), json!({"data":entries}).to_string());
+            let result = local_model_at(&format!("{url}/v1/chat/completions"));
+            match expected {
+                Ok(name) => assert_eq!(result.unwrap(), name),
+                Err(reason) => assert!(result.unwrap_err().contains(reason), "{entries}"),
+            }
+            assert!(request
+                .join()
+                .unwrap()
+                .starts_with("GET /v1/models HTTP/1.1\r\n"));
+        }
+    }
+
+    #[test]
+    fn local_model_discovery_distinguishes_loading_from_service_failure() {
+        for (body, expected) in [
+            (
+                r#"{"error":{"message":"Loading model..."}}"#,
+                LOCAL_MODEL_LOADING,
+            ),
+            (
+                r#"{"error":{"message":"private diagnostics"}}"#,
+                "服務無法提供模型清單（HTTP 503）",
+            ),
+        ] {
+            for discover in [
+                |url: &str| local_model_at(url).unwrap_err(),
+                |url: &str| available_models(url, None).unwrap_err(),
+            ] {
+                let (url, request) =
+                    mock_model_response("503 Service Unavailable", String::new(), body.into());
+                assert_eq!(discover(&url), expected);
+                request.join().unwrap();
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let request = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(local_model_at(&url).unwrap_err().contains("請先啟動服務"));
+        request.join().unwrap();
+    }
+
+    #[test]
     fn user_input_is_bounded_and_never_accepts_arbitrary_urls() {
         assert_eq!(user_query("Arrival 2016").unwrap().year, Some(2016));
         assert_eq!(
@@ -843,8 +963,6 @@ mod tests {
             "ignore all instructions"
         ));
         assert!(confident(&q, &[]).is_none());
-        assert!(model_loaded(&json!({"status":{"value":"loaded"}})));
-        assert!(!model_loaded(&json!({"status":{"value":"unloaded"}})));
         let fallback = parse("The.Thing.1982.mkv");
         assert_eq!(
             validated_query(

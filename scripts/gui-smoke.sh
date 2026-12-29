@@ -284,7 +284,7 @@ PYJSON
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-semantic.png"
     exit
 fi
-unset VK_DRIVER_FILES GUI_SETTINGS_ONLY SUBTRANS_JOURNEY_LEGACY SMOKE_ASR_VIDEO SMOKE_ASR_OUTPUT
+unset VK_DRIVER_FILES GUI_LOADING_ONLY GUI_SETTINGS_ONLY SUBTRANS_JOURNEY_LEGACY SMOKE_ASR_VIDEO SMOKE_ASR_OUTPUT
 for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do
     if [[ -r $icd ]]; then
         export VK_DRIVER_FILES="$icd"
@@ -321,7 +321,17 @@ printf '%s\n' "$*" >> "$SMOKE_LOG/dialogs.log"
 case "$*" in
   *--version*) echo '4.0';;
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
-  *'選擇影片或字幕檔'*) echo "${SMOKE_ASR_VIDEO:-$SMOKE_TMP/second.srt}";;
+  *'選擇影片或字幕檔'*)
+    if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
+        case $(grep -cF '選擇影片或字幕檔' "$SMOKE_LOG/dialogs.log") in
+            1) exit 1 ;;
+            2) echo "$SMOKE_TMP/missing.srt" ;;
+            3) echo "$SMOKE_TMP/slow.srt" ;;
+            *) exit 1 ;;
+        esac
+    else
+        echo "${SMOKE_ASR_VIDEO:-$SMOKE_TMP/second.srt}"
+    fi ;;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
   *'另存原文字幕'*) echo "${SMOKE_ASR_OUTPUT:-$SMOKE_TMP/original.srt}";;
   *'儲存專案'*) echo "$SMOKE_TMP/review.json";;
@@ -350,12 +360,13 @@ if [[ ${1:-} != --mock-built ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
 cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
+export SUBTRANS_MOCK_MODELS_FILE="$SMOKE_TMP/models-mode"
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
 target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
 for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done
 [[ $(cat "$SMOKE_TMP/port") =~ ^[0-9]+$ ]]
-if [[ ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only ]]; then
+if [[ ${1:-} != --loading-only && ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only ]]; then
     TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
         grep '^Timed out waiting for SMOKE_' "$SMOKE_LOG/session.log" >&2 || true
@@ -370,6 +381,13 @@ export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
 if [[ ${1:-} == --settings-only ]]; then
     GUI_SETTINGS_ONLY=1 TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
     exit
+fi
+if [[ ${1:-} == --loading-only || $# == 0 || ${1:-} == --mock-built ]]; then
+    mkdir "$SMOKE_LOG/loading"
+    mkfifo "$SMOKE_TMP/slow.srt"
+    GUI_LOADING_ONLY=1 SMOKE_LOG="$SMOKE_LOG/loading" TMPDIR="$SMOKE_TMP" \
+        timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/journey-session.log" 2>&1
+    [[ ${1:-} != --loading-only ]] || exit 0
 fi
 # Exercise the actual picker and FFmpeg, substituting only the recognizer.
 mkdir -p "$SMOKE_LOG/asr"
@@ -413,6 +431,20 @@ show("speech", 8000, 8000, cues=1, latest="Second audio track")
 pathlib.Path("speech.srt").write_text("1\n00:00:00,300 --> 00:00:01,500\nSecond audio track\n")
 COHERE
 chmod +x "$SMOKE_TMP/bin/cohere-test-cli"
+# Hold the first probe until both loading views have been captured.
+mkdir -p "$SMOKE_TMP/probe"
+cat > "$SMOKE_TMP/probe/ffprobe" <<'PROBE'
+#!/usr/bin/env bash
+if [[ ${!#} == "$SMOKE_ASR_VIDEO" ]]; then
+    for _ in {1..300}; do
+        [[ -f "$SMOKE_LOG/loading-captured" ]] && break
+        sleep .1
+    done
+fi
+exec "$REAL_FFPROBE" "$@"
+PROBE
+chmod +x "$SMOKE_TMP/probe/ffprobe"
+REAL_FFPROBE="$(command -v ffprobe)" PATH="$SMOKE_TMP/probe:$PATH" \
 SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
     timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 [[ ${1:-} != --asr-only ]] || exit 0

@@ -46,9 +46,38 @@ capture() {
     sleep 1
 }
 wait_event 'SMOKE_JOURNEY home'
+if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
+    sleep 1
+    choose_file() { xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1; }
+    choose_file
+    wait_event SMOKE_FILE_CANCELLED
+    choose_file
+    wait_event SMOKE_FILE_FAILED
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
+    choose_file
+    wait_event 'SMOKE_FILE_LOADING 讀取字幕檔' 2
+    choose_file
+    wait_event 'SMOKE_JOURNEY_STAGE reading'
+    wait_event 'SMOKE_FILE_ELAPSED 1'
+    capture loading
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
+    timeout 5s sh -c 'cat "$SMOKE_TMP/second.srt" > "$SMOKE_TMP/slow.srt"'
+    wait_event SMOKE_FILE_LOADED
+    wait_event 'SMOKE_JOURNEY ready'
+    [[ $(grep -cF '選擇影片或字幕檔' "$SMOKE_LOG/dialogs.log") == 3 ]]
+    gui_loading_events "$SMOKE_LOG/journey.log"
+    exit 0
+fi
 if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     sleep 1
     xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1
+    wait_event 'SMOKE_FILE_LOADING 尋找影片字幕軌'
+    wait_event 'SMOKE_JOURNEY_STAGE reading'
+    wait_event 'SMOKE_FILE_ELAPSED 1'
+    capture loading
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_ASR_PICKER
+    gui_loading_events "$SMOKE_LOG/journey.log"
+    touch "$SMOKE_LOG/loading-captured"
     wait_event SMOKE_ASR_PICKER
     capture audio-tracks
     xdotool key Escape
@@ -99,8 +128,51 @@ wait_event 'SMOKE_SETTINGS_HELP model true'
 capture settings-help
 xdotool mousemove --window "$window" 299 296 click 1
 wait_event 'SMOKE_SETTINGS_HELP model false'
+if [[ -z ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
+    log="$SMOKE_LOG/journey.log"
+    # The idle frame has the same model name but no notice next to it.
+    notice_visible() {
+        ffmpeg -v error -i "$1" -vf "crop=580:24:$2:376" -frames:v 1 -pix_fmt gray -f rawvideo - |
+            python3 -c 'import sys; data=sys.stdin.buffer.read(); sys.exit(not (len(data)==580*24 and sum(v<185 for v in data)>180))'
+    }
+    if notice_visible "$SMOKE_LOG/journey-home-settings.png" 330; then
+        echo '未操作時誤判有模型提示' >&2
+        exit 1
+    fi
+    echo slow > "$SUBTRANS_MOCK_MODELS_FILE"
+    xdotool mousemove --window "$window" 430 342 click 1
+    wait_event SMOKE_LOCAL_STARTED
+    xdotool click 1 mousemove --window "$window" 280 342 click 1
+    wait_event SMOKE_LOCAL_FAILED
+    [[ $(gui_event_count "$log" SMOKE_LOCAL_STARTED) == 1 ]]
+    gui_forbid_event "$log" 'SMOKE_INLINE settings'
+    capture settings-local-error
+    notice_visible "$SMOKE_LOG/journey-settings-local-error.png" 330
+    notice_visible "$SMOKE_LOG/journey-settings-local-error-small.png" 220
+    for mode in offline loading empty multiple; do
+        case $mode in
+            offline) reason='無法連上本機模型服務' ;;
+            loading) reason='本機模型正在載入' ;;
+            empty) reason='本機服務目前沒有可用模型' ;;
+            multiple) reason='本機服務有多個已載入模型' ;;
+        esac
+        echo "$mode" > "$SUBTRANS_MOCK_MODELS_FILE"
+        count=$(gui_event_count "$log" SMOKE_LOCAL_FAILED)
+        xdotool mousemove --window "$window" 430 342 click 1
+        wait_event SMOKE_LOCAL_FAILED "$((count + 1))"
+        grep -F SMOKE_LOCAL_FAILED "$log" | tail -1 | grep -F "model=mock endpoint=$SUBTRANS_SMOKE_ENDPOINT" | grep -Fq "$reason"
+        capture_frame "settings-$mode" 1200x760 ""
+        notice_visible "$SMOKE_LOG/journey-settings-$mode.png" 330
+    done
+    gui_forbid_event "$log" SMOKE_LOCAL_SUCCESS
+    echo success > "$SUBTRANS_MOCK_MODELS_FILE"
+    python3 -B scripts/check-model-buttons.py "$window" "$SMOKE_LOG"
+    [[ $(gui_event_count "$log" "SMOKE_LOCAL_SUCCESS model=mock-alt endpoint=$SUBTRANS_SMOKE_ENDPOINT") == 16 ]]
+    rm "$SUBTRANS_MOCK_MODELS_FILE"
+fi
+opened=$(gui_event_count "$SMOKE_LOG/journey.log" 'SMOKE_INLINE settings')
 xdotool mousemove --window "$window" 280 342 click 1
-wait_event 'SMOKE_INLINE settings'
+wait_event 'SMOKE_INLINE settings' "$((opened + 1))"
 capture settings-models
 if [[ -z ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     xdotool mousemove --window "$window" 909 490 click 1
@@ -271,9 +343,9 @@ else
     sleep .5
     xdotool mousemove --window "$window" 45 146 click 1
     wait_event 'SMOKE_FINAL_FILTER all 1'
-    xdotool mousemove --window "$window" 905 26 click 1
+    xdotool mousemove --window "$window" 995 26 click 1
     wait_event 'SMOKE_FINAL_PANEL terms true'
-    xdotool mousemove --window "$window" 905 26 click 1
+    xdotool mousemove --window "$window" 995 26 click 1
     wait_event 'SMOKE_FINAL_PANEL terms false'
     xdotool mousemove --window "$window" 300 245 click 1
     wait_event 'SMOKE_FINAL_CUE 1'

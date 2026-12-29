@@ -37,8 +37,10 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | --- | --- |
 | 語音辨識、GPU 選擇和進度 | `src/asr.rs#transcribe` |
 | 擷取所選音軌 | `src/video.rs#audio_command` |
+| 首頁讀檔與工站同步 | `src/gui_journey.rs#FileLoading` `src/gui_flow.rs#crew_sidebar` `scripts/gui-journey-smoke.sh` |
 | 選軌與語音進度介面 | `src/gui_files.rs#audio_import_page` |
 | 模型參數與請求 | `src/model.rs#ModelTuning` `src/provider.rs#complete_with_tuning` |
+| 本機模型按鈕與實機驗收 | `src/film.rs#local_model_at` `scripts/check-model-buttons.py` `scripts/test-local-model.sh` |
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |
 | Windows 封裝與原生驗收 | `scripts/windows/Build.ps1` `scripts/windows/Verify.ps1` |
 | Linux 封裝與安裝驗收 | `scripts/linux/build.sh` `scripts/linux/deb-launch.sh` `scripts/linux/verify.sh` |
@@ -55,7 +57,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |
 | 程式碼索引檢查與更新 | `scripts/update-code-index.sh` |
 
-分項驗收用 `./scripts/check.sh` 加 `--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
+分項驗收用 `./scripts/check.sh` 加 `--loading`、`--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
 
 已獲完整模型實測授權時，可用 `./scripts/gpu-matrix.sh --cpu <CPU環境的bin> --cuda <CUDA環境的bin> --rocm <ROCm環境的bin> --amd-fallback <不相容AMD環境的bin>`，各硬體選項均可省略。套件、合成語音工具與驅動請先準備好。報告預設寫到 `target/GPU-matrix.md`，只含已驗證裝置與通過、失敗、未驗證狀態。個別測試的本機日誌留在 `target/gpu-matrix.*`。預期 ROCm 卻轉 CPU 時會判失敗，專用 fallback 測試才允許經檢查後轉 CPU。
 

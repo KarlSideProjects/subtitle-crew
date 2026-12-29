@@ -34,9 +34,17 @@ chmod +x .cargo/bin/cargo
 printf '%s\n' '#!/bin/bash' 'printf "powershell %s\n" "$*" >> calls' > .cargo/bin/powershell.exe
 chmod +x .cargo/bin/powershell.exe
 ln -s /bin/true .cargo/bin/rustfmt
-echo 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
-printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'exit "$GUI"' > scripts/gui-smoke.sh
-printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
+cat > scripts/block-phase.sh <<'SH'
+#!/bin/bash
+case " ${BLOCK_PHASES:-} " in
+    *" $1 "*)
+        timeout 30s bash -c 'echo "$$" > "$1"; exec sleep 30' bash "pid.$1"
+        ;;
+esac
+SH
+printf '%s\n' 'bash scripts/block-phase.sh core' 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'bash scripts/block-phase.sh gui-smoke' 'exit "$GUI"' > scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'bash scripts/block-phase.sh gui-blind-smoke' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
 chmod +x scripts/gui-smoke.sh scripts/gui-blind-smoke.sh scripts/gui-hybrid-smoke.sh scripts/gui-repair-smoke.sh
@@ -72,12 +80,17 @@ for mode in asr settings; do
         expected=$(printf '%s\n' 'cargo test --locked --offline --bin subtitle-crew asr::tests' \
             'cargo test --locked --offline --bin subtitle-crew video::tests' 'gui --asr-only')
     else
-        expected=$(printf '%s\n' 'cargo test --locked --offline --lib tuning' \
+        expected=$(printf '%s\n' 'cargo test --locked --offline --lib -- tuning film::tests' \
             'cargo test --locked --offline --bin subtitle-crew gui_settings::tests' 'gui --settings-only')
     fi
     [[ $(cat calls) == "$expected" ]]
     rm -r target/gui-runs
 done
+
+: > calls
+check_status 99 3 3 --loading
+[[ $(cat calls) == 'gui --loading-only' ]]
+rm -r target/gui-runs
 
 : > calls
 check_status 99 0 0 --ui
@@ -137,3 +150,37 @@ GUI_RUN_ID=../../outside
 if gui_run_dir gui-smoke; then echo 'Accepted invalid run ID' >&2; exit 1; fi
 GUI_RUN_ID=${one%/*}; GUI_RUN_ID=${GUI_RUN_ID##*/}
 if gui_run_dir gui-smoke; then echo 'Overwrote existing suite' >&2; exit 1; fi
+unset GUI_RUN_ID
+
+check_interrupt() {
+    local signal=$1 expected=$2 check started_file run_dir attempt phase pid state status=0
+    shift 2
+    set -m
+    BLOCK_PHASES="$*" CORE=0 GUI=0 ./scripts/check.sh > interrupt.log 2>&1 &
+    check=$!
+    set +m
+    for phase; do
+        started_file="pid.$phase"
+        for attempt in {1..100}; do
+            [[ ! -s $started_file ]] || break
+            kill -0 "$check"
+            sleep .05
+        done
+        [[ -s $started_file ]]
+    done
+    kill "-$signal" "$check"
+    wait "$check" || status=$?
+    [[ $status == "$expected" ]] || { echo "Expected $signal exit $expected, got $status" >&2; exit 1; }
+    run_dir=$(sed -n 's/^GUI 驗收輪次：//p' interrupt.log)
+    grep -qE "^phase=check elapsed=[0-9]+s status=$expected$" "$run_dir/phases.txt"
+    for phase; do
+        grep -qE "^phase=$phase elapsed=[0-9]+s status=143$" "$run_dir/phases.txt"
+        pid=$(cat "pid.$phase")
+        state=$(ps -p "$pid" -o stat= || true)
+        [[ ! $state || $state == Z* ]] || { echo "Process $pid survived $signal during $phase" >&2; exit 1; }
+        rm "pid.$phase"
+    done
+    [[ ! -d $run_dir/gui-hybrid-smoke && ! -d $run_dir/gui-repair-smoke ]]
+}
+check_interrupt TERM 143 gui-smoke core
+check_interrupt INT 130 gui-blind-smoke

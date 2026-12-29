@@ -58,7 +58,31 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         }
     }
     if data.starts_with(b"GET /v1/models ") {
-        return respond(stream, json!({"data":[{"id":"mock"},{"id":"mock-alt"}]}));
+        let mode = env::var_os("SUBTRANS_MOCK_MODELS_FILE")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let models = match mode.trim() {
+            "offline" => return Ok(()),
+            "slow" => {
+                thread::sleep(Duration::from_millis(1500));
+                return Ok(());
+            }
+            "loading" => {
+                return respond(
+                    stream,
+                    "503 Service Unavailable",
+                    json!({"error":{"message":"Loading model"}}),
+                );
+            }
+            "empty" => json!([]),
+            "multiple" => json!([
+                {"id":"mock","status":{"value":"loaded"}},
+                {"id":"mock-alt","status":"loaded"}
+            ]),
+            "success" => json!([{"id":"mock-alt","status":{"value":"loaded"}}]),
+            _ => json!([{"id":"mock"},{"id":"mock-alt"}]),
+        };
+        return respond(stream, "200 OK", json!({"data":models}));
     }
     let (start, length) = expected.unwrap_or((0, 0));
     let request: Value =
@@ -294,12 +318,16 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     if !fast && env::var_os("SUBTRANS_MOCK_LOG").is_none() {
         thread::sleep(Duration::from_secs(2));
     }
-    respond(stream, json!({"choices":[{"message":{"content":result}}]}))
+    respond(
+        stream,
+        "200 OK",
+        json!({"choices":[{"message":{"content":result}}]}),
+    )
 }
 
-fn respond(mut stream: TcpStream, body: Value) -> std::io::Result<()> {
+fn respond(mut stream: TcpStream, status: &str, body: Value) -> std::io::Result<()> {
     let body = body.to_string();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

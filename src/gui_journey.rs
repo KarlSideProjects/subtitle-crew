@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{ExternalPaths, FontWeight};
+use gpui::{Animation, AnimationExt, ExternalPaths, FontWeight};
 
 pub(super) fn drag_window(_: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
     window.start_window_move();
@@ -109,6 +109,50 @@ fn is_saved(exported: Option<u64>, revision: u64, has_path: bool) -> bool {
     exported == Some(revision) && has_path
 }
 
+pub(super) struct FileLoading {
+    label: &'static str,
+    started: Instant,
+    #[cfg(test)]
+    elapsed_reported: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileLoadingStatus {
+    pub(super) label: &'static str,
+    elapsed: u64,
+}
+
+impl FileLoading {
+    pub(super) fn advance(
+        loading: &mut Option<Self>,
+        label: &'static str,
+        started: Instant,
+    ) -> bool {
+        if let Some(current) = loading {
+            return std::mem::replace(&mut current.label, label) != label;
+        }
+        *loading = Some(Self {
+            label,
+            started,
+            #[cfg(test)]
+            elapsed_reported: false,
+        });
+        true
+    }
+
+    fn status(&self, now: Instant) -> FileLoadingStatus {
+        FileLoadingStatus {
+            label: self.label,
+            elapsed: now.duration_since(self.started).as_secs(),
+        }
+    }
+
+    #[cfg(test)]
+    fn report_elapsed(&mut self, status: FileLoadingStatus) -> bool {
+        status.elapsed >= 1 && !std::mem::replace(&mut self.elapsed_reported, true)
+    }
+}
+
 impl Studio {
     pub(super) fn review_incomplete(&self) -> bool {
         review_incomplete(&self.flow, &self.project)
@@ -184,8 +228,17 @@ impl Studio {
                 .cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let loading = self.file_loading.as_mut().map(|loading| {
+            let status = loading.status(Instant::now());
+            #[cfg(test)]
+            if smoke_endpoint().is_some() && loading.report_elapsed(status) {
+                eprintln!("SMOKE_FILE_ELAPSED 1");
+            }
+            status
+        });
         let display = self.studio_display(pending, issues);
         let (step, stage_name) = match self.journey {
+            Journey::Home if loading.is_some() => (1, "reading"),
             Journey::Home => (0, "home"),
             Journey::Ready => (1, "ready"),
             Journey::Working => {
@@ -217,7 +270,7 @@ impl Studio {
         let _ = stage_name;
         let all_passed = self.journey == Journey::Done && self.all_translations_passed();
         let page = match self.journey {
-            Journey::Home => self.journey_home(cx),
+            Journey::Home => self.journey_home(loading, cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
             Journey::Working => self.journey_working(cx),
             Journey::Review => self.journey_review(cx),
@@ -315,7 +368,6 @@ impl Studio {
                             )
                         },
                     )
-                    .child(div().mr_5().child(self.close_button(cx)))
                     .child(
                         div()
                             .flex()
@@ -423,7 +475,10 @@ impl Studio {
                                     .flex_shrink_0()
                                     .rounded_xl()
                                     .overflow_hidden()
-                                    .child(crate::gui_cat::cat_scene(step, active)),
+                                    .child(crate::gui_cat::cat_scene(
+                                        step,
+                                        active || loading.is_some(),
+                                    )),
                             )
                             .child(div().id("journey_panel").w_full().child(page))
                             .children(self.recovery.warning.as_ref().map(|message| {
@@ -432,19 +487,22 @@ impl Studio {
                                     .text_color(rgb(0xa65e16))
                                     .child(message.clone())
                             }))
-                            .child(div().text_sm().text_color(rgb(0x6b584e)).child(next)),
+                            .when(loading.is_none(), |panel| {
+                                panel.child(div().text_sm().text_color(rgb(0x6b584e)).child(next))
+                            }),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.crew_sidebar(step, pending, issues, cx)),
+                            .child(self.crew_sidebar(step, pending, issues, loading, cx)),
                     ),
             )
     }
 
-    fn journey_home(&self, cx: &mut Context<Self>) -> Div {
+    fn journey_home(&self, loading: Option<FileLoadingStatus>, cx: &mut Context<Self>) -> Div {
+        let available = self.flow.dialog.is_none();
         div()
             .w_full()
             .flex()
@@ -470,40 +528,84 @@ impl Studio {
             )
             .children(self.recovery_card(cx))
             .child(self.version_choices(cx))
-            .child(
-                div()
-                    .id("journey_drop")
-                    .w_full()
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        if let Some(path) = paths.paths().first() {
-                            this.action_path(
-                                "choose",
-                                Some(path.to_string_lossy().into_owned()),
-                                cx,
-                            );
-                        }
-                    }))
+            .when_some(loading, |panel, FileLoadingStatus { label, elapsed }| {
+                panel.child(
+                    div()
+                        .id("journey_file_loading")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .rounded_xl()
+                        .bg(rgb(0xad452a))
+                        .text_color(rgb(0xffffff))
+                        .px_3()
+                        .py_3()
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(0xffe7cd))
+                                .with_animation(
+                                    "journey-file-loading",
+                                    Animation::new(Duration::from_millis(1200)).repeat(),
+                                    |dot, t| {
+                                        dot.opacity(0.35 + 0.65 * (t * std::f32::consts::PI).sin())
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().font_weight(FontWeight::BOLD).child(label))
+                                .child(div().text_xs().child(format!("已耗時 {elapsed} 秒"))),
+                        ),
+                )
+            })
+            .when(loading.is_none(), |panel| {
+                panel
                     .child(
                         div()
-                            .id("first_import")
-                            .cursor_pointer()
+                            .id("journey_drop")
                             .w_full()
-                            .rounded_xl()
-                            .bg(rgb(0xad452a))
-                            .text_color(rgb(0xffffff))
-                            .text_center()
-                            .font_weight(FontWeight::BOLD)
-                            .py_3()
-                            .child("選擇影片或字幕檔  →")
-                            .on_click(cx.listener(|this, _, _, cx| this.action("choose", cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x6b584e))
-                    .child("也可以將檔案拖放到這裡。"),
-            )
+                            .when(available, |drop| {
+                                drop.on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                    if let Some(path) = paths.paths().first() {
+                                        this.action_path(
+                                            "choose",
+                                            Some(path.to_string_lossy().into_owned()),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .id("first_import")
+                                    .w_full()
+                                    .rounded_xl()
+                                    .bg(rgb(0xad452a))
+                                    .text_color(rgb(0xffffff))
+                                    .text_center()
+                                    .font_weight(FontWeight::BOLD)
+                                    .py_3()
+                                    .child("選擇影片或字幕檔  →")
+                                    .when(available, |button| {
+                                        button.cursor_pointer().on_click(
+                                            cx.listener(|this, _, _, cx| this.action("choose", cx)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x6b584e))
+                            .child("也可以將檔案拖放到這裡。"),
+                    )
+            })
             .child(
                 div()
                     .id("recovery_cleanup")
@@ -518,7 +620,7 @@ impl Studio {
                         cx.notify();
                     })),
             )
-            .when(self.status != "準備好了", |panel| {
+            .when(loading.is_none() && self.status != "準備好了", |panel| {
                 panel.child(
                     div()
                         .text_sm()
@@ -729,6 +831,35 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loading_status_consistency() {
+        let mut loading = None;
+        let started = Instant::now();
+        let next = started + Duration::from_secs(1);
+        assert!(FileLoading::advance(
+            &mut loading,
+            "尋找影片字幕軌",
+            started
+        ));
+        assert!(!FileLoading::advance(&mut loading, "尋找影片字幕軌", next));
+        let reading = loading.as_mut().unwrap();
+        let before_one_second = reading.status(next - Duration::from_millis(1));
+        assert_eq!(before_one_second.label, "尋找影片字幕軌");
+        assert_eq!(before_one_second.elapsed, 0);
+        assert!(!reading.report_elapsed(before_one_second));
+        let one_second = reading.status(next);
+        assert_eq!(one_second.elapsed, 1);
+        assert!(reading.report_elapsed(one_second));
+        assert!(!reading.report_elapsed(one_second));
+
+        assert!(FileLoading::advance(&mut loading, "取出影片字幕", next));
+        let reading = loading.as_mut().unwrap();
+        let after_stage_change = reading.status(next);
+        assert_eq!(after_stage_change.label, "取出影片字幕");
+        assert_eq!(after_stage_change.elapsed, 1);
+        assert!(!reading.report_elapsed(after_stage_change));
+    }
+
     #[test]
     fn work_steps_follow_actual_stage_and_keep_untranslated_work_open() {
         use crate::gui_cat::CatStage;

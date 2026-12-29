@@ -45,3 +45,12 @@ gui_repair_events() {
     esac
     [[ $actual == "$expected" ]] || { printf '補翻事件順序或內容不符：%s\n' "$log" >&2; return 1; }
 }
+
+gui_loading_events() {
+    awk '
+        /^SMOKE_FILE_(CANCELLED|FAILED|LOADED)$/ { last = ""; elapsed = 0 }
+        /^SMOKE_FILE_LOADING / { if (last == $0) exit 1; last = $0; seen++ }
+        /^SMOKE_FILE_ELAPSED 1$/ { if (!last || elapsed++) exit 1; ticks++ }
+        END { if (!seen || !ticks) exit 1 }
+    ' "$1"
+}

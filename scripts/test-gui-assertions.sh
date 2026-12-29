@@ -57,3 +57,10 @@ printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未
 gui_repair_events "$log" cancel
 sed -i '5i SMOKE_INLINE_SAVED edit' "$log"
 if gui_repair_events "$log" cancel 2>/dev/null; then exit 1; fi
+
+printf '%s\n' 'SMOKE_FILE_LOADING 讀取字幕檔' 'SMOKE_FILE_ELAPSED 1' 'SMOKE_FILE_LOADING 整理字幕' 'SMOKE_FILE_LOADED' > "$log"
+gui_loading_events "$log"
+for mutation in '1p' '2p' '2d' '1d' '2a SMOKE_FILE_LOADING 讀取字幕檔'; do
+    sed "$mutation" "$log" > "$tmp/bad"
+    if gui_loading_events "$tmp/bad"; then exit 1; fi
+done

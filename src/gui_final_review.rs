@@ -1581,9 +1581,7 @@ impl Studio {
                             .flex_col()
                             .child(div().text_lg().child("一起核對字幕"))
                             .child("先看原文、譯文和前後句，再記錄判定"),
-                    )
-                    .child(div().flex_1())
-                    .child(self.close_button(cx)),
+                    ),
             )
             .child(div().text_sm().child(format!(
                 "盲審進度　{} / {}",
@@ -3522,8 +3520,7 @@ impl Studio {
                                     this.toggle_final_panel(target, cx)
                                 }))
                         },
-                    )))
-                    .child(self.close_button(cx)),
+                    ))),
             )
             .child(
                 div()

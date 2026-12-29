@@ -377,8 +377,29 @@ impl Studio {
             })
     }
 
+    fn model_settings_blocker(&self) -> Option<&'static str> {
+        if self
+            .flow
+            .dialog
+            .is_some_and(|(_, task)| task == LOCAL_MODEL_QUERY)
+        {
+            Some("正在查詢本機模型…")
+        } else if self.cancel.is_some() || self.starting {
+            Some("工作進行中，設定暫時無法修改。")
+        } else if self.flow.dialog.is_some() || self.series_panel.busy {
+            Some("請等目前操作結束，再修改模型設定。")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> Div {
-        let busy = self.cancel.is_some() || self.starting;
+        let model_blocker = self.model_settings_blocker();
+        let model_notice = self
+            .settings_local_notice
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .map(|(_, message)| message.as_str());
         div()
             .size_full()
             .track_focus(&self.focus)
@@ -546,28 +567,34 @@ impl Studio {
                                     .map(|(id, label)| {
                                         div()
                                             .id(id)
-                                            .cursor_pointer()
                                             .px_3()
                                             .py_2()
                                             .rounded_md()
                                             .bg(rgb(0xfaf3e7))
                                             .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.cancel.is_none() && !this.starting {
-                                                    this.action(id, cx);
-                                                }
-                                            }))
+                                            .when(model_blocker.is_some(), |button| button.opacity(0.45).cursor_default())
+                                            .when(model_blocker.is_none(), |button| button.cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.model_settings_blocker().is_none() {
+                                                        this.settings_local_notice = None;
+                                                        this.action(id, cx);
+                                                    }
+                                                })))
                                     }),
                                 ),
                             )
-                            .child(div().text_sm().child(format!(
-                                "目前模型：{}",
-                                if self.project.settings.model.is_empty() {
-                                    "尚未設定"
-                                } else {
-                                    &self.project.settings.model
-                                }
-                            )))
+                            .child(div().flex().flex_wrap().gap_2().text_sm()
+                                .child(div().min_w_0().child(format!(
+                                    "目前模型：{}",
+                                    if self.project.settings.model.is_empty() {
+                                        "尚未設定"
+                                    } else {
+                                        &self.project.settings.model
+                                    }
+                                )))
+                                .children(model_blocker.or(model_notice).map(|notice| {
+                                    div().min_w_0().text_color(rgb(0x6b584e)).child(notice.to_owned())
+                                })))
                             .child(
                                 div()
                                     .id("settings_advanced_toggle")
@@ -680,9 +707,6 @@ impl Studio {
                                         })),
                                 )
                             })
-                            .when(busy, |view| {
-                                view.child(div().text_sm().child("工作進行中，設定暫時無法修改。"))
-                            })
                             .child(self.settings_help("progress", "工作進度", "儲存進度可保留目前工作，下次用開啟進度接續。例如翻譯到一半先存檔，之後再開啟。", cx))
                             .child(
                                 div().flex().flex_wrap().gap_2().children(
@@ -716,7 +740,9 @@ impl Studio {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().text_sm().child(self.status.clone())),
+                            .when(model_notice != Some(self.status.as_str()), |view| {
+                                view.child(div().text_sm().child(self.status.clone()))
+                            }),
                     ),
             )
     }

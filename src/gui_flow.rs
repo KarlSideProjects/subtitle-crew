@@ -698,6 +698,7 @@ impl Studio {
         step: usize,
         pending: usize,
         issues: usize,
+        loading: Option<gui_journey::FileLoadingStatus>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use inspect::Tab;
@@ -795,6 +796,8 @@ impl Studio {
             && (f.error.is_some() || review_failed || review_incomplete || manual);
         let status = if stopping {
             "正在取消，進度會保留"
+        } else if let Some(loading) = loading {
+            loading.label
         } else if active {
             "正在處理"
         } else if f.stopped {
@@ -818,6 +821,12 @@ impl Studio {
         } else {
             "等待下一步"
         };
+        #[cfg(test)]
+        if let Some(loading) = loading {
+            assert_eq!(status, loading.label);
+            assert_eq!(step, 1);
+            assert_eq!(live, 0);
+        }
         let mut panel = div()
             .id("crew_sidebar")
             .border_1()
@@ -1002,7 +1011,9 @@ impl Studio {
                 } else {
                     None
                 };
-                let value = if let Some(status) = review_override {
+                let value = if i == 0 && loading.is_some() {
+                    "進行中"
+                } else if let Some(status) = review_override {
                     status
                 } else if skipped {
                     "略過"
