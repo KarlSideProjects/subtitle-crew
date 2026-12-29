@@ -37,6 +37,16 @@ pub fn fingerprint(data: &[u8]) -> String {
 }
 
 pub fn render(project: &Project) -> Result<Vec<Cue>, String> {
+    let mut cues = render_words(project)?;
+    for cue in &mut cues {
+        if !cue.locked {
+            cue.translation = srt::display_translation(cue);
+        }
+    }
+    Ok(cues)
+}
+
+fn render_words(project: &Project) -> Result<Vec<Cue>, String> {
     let mut copy = if project.settings.advanced.review_v9 || project.settings.advanced.review_v6 {
         crate::opencc::finalize(project)?
     } else {
@@ -131,8 +141,11 @@ impl ReadingMetrics {
 }
 
 pub fn reading_metrics(cue: &Cue) -> Option<ReadingMetrics> {
+    reading_metrics_for_text(cue, &srt::translated_text(cue))
+}
+
+pub fn reading_metrics_for_text(cue: &Cue, plain: &str) -> Option<ReadingMetrics> {
     let duration_ms = cue.end_ms.checked_sub(cue.start_ms).filter(|d| *d > 0)?;
-    let plain = srt::plain_text(&cue.translation);
     if plain.trim().is_empty() {
         return None;
     }
@@ -174,7 +187,14 @@ pub fn validate_translation<'a>(
 }
 
 pub fn export_text(id: usize, translation: &str) -> Result<String, String> {
-    let plain = srt::plain_text(translation);
+    require_export_text(id, srt::plain_text(translation))
+}
+
+pub fn cue_export_text(cue: &Cue) -> Result<String, String> {
+    require_export_text(cue.id, srt::translated_text(cue))
+}
+
+fn require_export_text(id: usize, plain: String) -> Result<String, String> {
     if plain.trim().is_empty() {
         return Err(format!("第 {id} 條譯文匯出後沒有文字，請先修改這句"));
     }
@@ -225,7 +245,7 @@ fn inspect_cues(
     }
     let mut items = Vec::new();
     for (i, (src, cue)) in base.iter().zip(output).enumerate() {
-        let plain = match export_text(cue.id, &cue.translation) {
+        let plain = match cue_export_text(cue) {
             Ok(plain) => plain,
             Err(detail) if allow_untranslated => {
                 items.push(Finding {
@@ -742,7 +762,7 @@ pub fn format_preview(project: &Project) -> Result<Project, String> {
     static DIALOGUE: OnceLock<Regex> = OnceLock::new();
     let ellipsis = ELLIPSIS.get_or_init(|| Regex::new(r"\.{2,}|⋯+|…{2,}").unwrap());
     let dialogue = DIALOGUE.get_or_init(|| Regex::new(r"^(\s*[-－])\s+").unwrap());
-    let rendered = render(project)?;
+    let rendered = render_words(project)?;
     let mut result = project.clone();
     let mut changed = false;
     for (original, copy) in project.cues.iter().zip(&rendered) {
@@ -802,6 +822,54 @@ mod reading_tests {
             end_ms: duration,
             ..Cue::default()
         }
+    }
+
+    #[test]
+    fn voice_output_matches_ass_srt_and_reading_metrics() {
+        let cue = Cue {
+            id: 1,
+            original: "<i>いやあああああ</i>".into(),
+            translation: "<i>不要啊啊啊啊啊</i>".into(),
+            start_ms: 1250,
+            end_ms: 3010,
+            ..Default::default()
+        };
+        let mut locked = cue.clone();
+        locked.id = 2;
+        locked.start_ms = 3500;
+        locked.end_ms = 4500;
+        locked.locked = true;
+        let project = Project {
+            cues: vec![cue.clone(), locked.clone()],
+            ..Default::default()
+        };
+        let rendered = render(&project).unwrap();
+        assert_eq!(rendered[0].translation, "<i>不要——！</i>");
+        assert_eq!(rendered[1], locked);
+        assert_eq!(project.cues[0], cue);
+        assert_eq!(cue_export_text(&cue).unwrap(), "不要——！");
+        assert_eq!(reading_metrics(&cue).unwrap().characters, 5);
+        assert_eq!(reading_metrics(&locked).unwrap().characters, 7);
+
+        let output = srt::parse(&srt::export(&project.cues, true)).unwrap();
+        assert_eq!(
+            (output[0].id, output[0].start_ms, output[0].end_ms),
+            (1, 1250, 3010)
+        );
+        assert_eq!(output[0].original, "不要——！");
+        assert_eq!(output[1].original, "不要啊啊啊啊啊");
+        let original = srt::parse(&srt::export(&project.cues, false)).unwrap();
+        assert_eq!(original[0].original, cue.original);
+        let style = crate::ass::Style::default();
+        assert_eq!(
+            crate::ass::layout(&cue, crate::ass::Track::Original, style),
+            "いやー！"
+        );
+        let track = crate::ass::Track::Both;
+        assert_eq!(crate::ass::layout(&cue, track, style), "不要——！\nいやー！");
+        assert!(crate::ass::encode(&rendered, style, track)
+            .unwrap()
+            .contains(",,不要——！\\Nいやー！\n"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use subtitle_crew::{
     ass::{self, Style, Track},
     final_review,
     model::Cue,
-    srt::plain_text,
+    srt::{plain_text, translated_text},
 };
 
 pub(super) struct Panel {
@@ -125,7 +125,7 @@ impl Studio {
             }
         };
         let index = self.selected.min(cues.len() - 1);
-        let track = if plain_text(&cues[index].translation).is_empty() {
+        let track = if translated_text(&cues[index]).is_empty() {
             Track::Original
         } else {
             Track::Translated
@@ -332,12 +332,11 @@ impl Studio {
                     };
                     if !formal {
                         cues.retain(|cue| {
-                            !plain_text(if track == Track::Original {
-                                &cue.original
+                            if track == Track::Original {
+                                !plain_text(&cue.original).is_empty()
                             } else {
-                                &cue.translation
-                            })
-                            .is_empty()
+                                !translated_text(cue).is_empty()
+                            }
                         });
                     }
                     write_new(&path, ass::encode(&cues, style, track)?)
@@ -387,9 +386,7 @@ impl Studio {
         let s = p.style;
         let cue = &p.cues[p.index];
         let demo = ass::layout(cue, p.track, s);
-        let mut display = cue.clone();
-        display.translation = demo.clone();
-        let stats = final_review::reading_metrics(&display).map_or_else(
+        let stats = final_review::reading_metrics_for_text(cue, &demo).map_or_else(
             || "這句沒有可預覽的文字".into(),
             |m| {
                 let rate = m.characters as f64 * 1000. / m.duration_ms as f64;

@@ -25,3 +25,5 @@ pub mod final_review;
 pub mod blind_audit;
 
 pub mod series;
+
+pub mod voice;

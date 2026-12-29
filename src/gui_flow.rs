@@ -314,6 +314,9 @@ fn branch_status(seen: bool, done: usize, count: usize) -> String {
     }
 }
 
+const VOICE_RULE: &str =
+    "橘皮會在翻譯前後精簡連續長音，例如把「啊啊啊啊啊」寫成「啊——！」。保留台詞、原文檔和時間軸。";
+
 const ROUTE_DETAILS: [[&str; 4]; 7] = [
     [
         "外掛 SRT、影片內嵌字幕，或從所選音軌辨識出的字幕。",
@@ -1173,7 +1176,7 @@ impl Studio {
                             .text_sm()
                             .text_color(rgb(0xad452a))
                             .child(route.translation_detail),
-                    )
+                    ).child(div().text_sm().child(VOICE_RULE))
                 })
                 .when(selected == 3, |v| {
                     v.child(
@@ -1265,6 +1268,7 @@ impl Studio {
                 .when(f.method_tab == methods::Tab::Rules, |v| {
                     v.child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("確定性檢查（deterministic）"))
                         .child(div().text_sm().child("相同輸入、設定和程式版本會得到相同檢查結果；模型輸出並非固定。規則只標出可辨識問題，仍需人工判斷。"))
+                        .when(selected == 2, |v| v.child(div().text_sm().child(VOICE_RULE)))
                         .child(div().text_sm().child(methods::rules(selected, loaded && !new_case, names_skipped, route.review_off, route.smart, self.project.settings.advanced.hybrid_draft)))
                         .when(selected == 4 && !(loaded && !new_case), |v| v.child(div().text_sm().child(subtitle_crew::final_review::reading_rules_text())))
                 })
@@ -1886,7 +1890,7 @@ impl Studio {
                             step_names.get(i).copied().unwrap_or("流程"),
                             hint,
                             match i {
-                                2 => format!(" · {}", route.translation_detail),
+                                2 => format!(" · {} · 翻譯前後精簡連續長音", route.translation_detail),
                                 3 => format!(" · {}", route.review_detail),
                                 _ => String::new(),
                             }

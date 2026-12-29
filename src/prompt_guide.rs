@@ -50,6 +50,7 @@ pub fn templates(
             }
             text.push_str(&format!(" Translate into {}.{}{}{}{} Mode: 【模式】. Additional instructions: 【指示資料】. 【單句提示】 Context: 【片介】 {summaries}. Neighbouring subtitles: {neighbours}. Terms: 【詞表】. Characters: 【角色】. Subtitles: 【字幕】", engine::translation_target(settings), if settings.review_v8 { engine::GUIDE_GLOSSARY } else { "" }, engine::GUIDE_TRANSLATE, engine::memory_instruction(settings), engine::GUIDE_TRANSLATE_RULES));
             out.push(("翻譯字幕", text));
+            out.push(("遇到連續長音時", engine::GUIDE_VOICE.to_owned()));
             if engine::compares_draft(settings, mode) {
                 out.push(("校訂初稿", data(qa::v10::GUIDE_DRAFT)));
                 out.push((
@@ -199,6 +200,9 @@ mod tests {
             ..Default::default()
         };
         let translation = &templates(2, &s, Mode::Full)[0].1;
+        assert!(templates(2, &s, Mode::Full)
+            .iter()
+            .any(|(_, prompt)| prompt == engine::GUIDE_VOICE));
         assert!(translation.contains(engine::translation_target(&s)));
         assert!(translation.contains(engine::GUIDE_TRANSLATE_RULES));
         assert!(translation.contains(engine::memory_instruction(&s)));

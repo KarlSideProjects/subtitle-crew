@@ -190,6 +190,7 @@ pub fn draft(
         .enumerate()
         .map(|(i, cue)| Cue {
             id: i + 1,
+            original: crate::voice::source(&cue.original),
             ..cue.clone()
         })
         .collect();
@@ -363,7 +364,12 @@ pub fn draft(
                     return Err("翻譯已取消".into());
                 }
                 let data = fs::read(output).map_err(|_| "無法讀取翻譯輸出")?;
-                return validate_output(&local, &data);
+                let translations = validate_output(&local, &data)?;
+                return Ok(cues
+                    .iter()
+                    .zip(translations)
+                    .map(|(cue, text)| crate::engine::finish_voice_translation(cue, &text))
+                    .collect());
             }
             Ok(None) => thread::sleep(Duration::from_millis(30)),
             Err(_) => {

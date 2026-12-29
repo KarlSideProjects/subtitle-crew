@@ -68,9 +68,9 @@ pub fn format_time(ms: u64) -> String {
     )
 }
 
-pub fn plain_text(input: &str) -> String {
+pub(crate) fn markup() -> &'static Regex {
     static MARKUP: OnceLock<Regex> = OnceLock::new();
-    let markup = MARKUP.get_or_init(|| {
+    MARKUP.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)",
             r"</?(?:[bius]|font)(?:[\t ][^<>\r\n]*)?/?>",
@@ -78,9 +78,12 @@ pub fn plain_text(input: &str) -> String {
             r"|\{\\[^{}\r\n]+\}",
         ))
         .expect("valid subtitle markup regex")
-    });
+    })
+}
+
+pub fn plain_text(input: &str) -> String {
     // An empty line inside an SRT cue would split it into separate blocks.
-    markup
+    markup()
         .replace_all(input, "")
         .replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -90,11 +93,23 @@ pub fn plain_text(input: &str) -> String {
         .join("\n")
 }
 
+pub(crate) fn display_translation(cue: &Cue) -> String {
+    if cue.locked {
+        cue.translation.clone()
+    } else {
+        crate::voice::translated(&cue.translation)
+    }
+}
+
+pub fn translated_text(cue: &Cue) -> String {
+    plain_text(&display_translation(cue))
+}
+
 pub fn export(cues: &[Cue], translated: bool) -> String {
     cues.iter()
         .filter_map(|cue| {
             let text = if translated {
-                let text = plain_text(&cue.translation);
+                let text = translated_text(cue);
                 if text.is_empty() {
                     return None;
                 }

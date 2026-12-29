@@ -135,7 +135,11 @@ impl Project {
             .pop()
             .ok_or_else(error)?
         } else {
-            source.clone()
+            let mut current = source.clone();
+            if !current.locked {
+                current.translation = crate::srt::display_translation(&current);
+            }
+            current
         };
         if current != *rendered {
             return Err(error());

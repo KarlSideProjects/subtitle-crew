@@ -62,12 +62,12 @@ impl Style {
 
 pub fn text(c: &Cue, track: Track) -> String {
     match track {
-        Track::Original => c.original.clone(),
-        Track::Translated => c.translation.trim_end_matches(['\r', '\n']).to_owned(),
+        Track::Original => crate::voice::source(&c.original),
+        Track::Translated => crate::srt::display_translation(c),
         Track::Both => format!(
             "{}\n{}",
-            c.translation.trim_end_matches(['\r', '\n']),
-            c.original
+            crate::srt::display_translation(c),
+            crate::voice::source(&c.original)
         ),
     }
 }

@@ -173,7 +173,7 @@ fn review_rows(
         .map(|(index, cue)| ReviewRow {
             index,
             passed: passed(cue),
-            has_translation: final_review::export_text(cue.id, &cue.translation).is_ok(),
+            has_translation: final_review::cue_export_text(cue).is_ok(),
             disputes: disputes.remove(&cue.id).unwrap_or_default(),
         })
         .collect()
@@ -395,7 +395,7 @@ fn review_badge(passed: bool) -> Div {
 }
 
 fn export_translation(cue: &Cue) -> String {
-    final_review::export_text(cue.id, &cue.translation).unwrap_or_else(|_| "尚無譯文".into())
+    final_review::cue_export_text(cue).unwrap_or_else(|_| "尚無譯文".into())
 }
 
 impl FinalReview {
@@ -3909,6 +3909,48 @@ mod tests {
         assert!(passed_srt(&project).is_err());
         project.original_baseline.as_mut().unwrap()[0].start_ms += 1;
         project.cues[0].translation = "您好".into();
+        assert!(passed_srt(&project).is_err());
+    }
+
+    #[test]
+    fn shortened_voice_requires_pass_on_current_output() {
+        let cue = Cue {
+            id: 1,
+            original: "ああああああ".into(),
+            translation: "ああああああ".into(),
+            start_ms: 1000,
+            end_ms: 2500,
+            ..Default::default()
+        };
+        let digest = "b".repeat(64);
+        let old_pass = final_review::fingerprint(&serde_json::to_vec(&(&cue, &cue)).unwrap());
+        let mut project = Project {
+            cues: vec![cue.clone()],
+            original_baseline: Some(vec![cue.clone()]),
+            final_review_progress: Some(subtitle_crew::model::FinalReviewProgress {
+                digest: digest.clone(),
+                passes: [(cue.id, old_pass)].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(passed_srt(&project).is_err());
+        let rendered = final_review::render(&project).unwrap();
+        assert_eq!(export_translation(&rendered[0]), "啊——！");
+        assert!(project
+            .toggle_translation_pass(&rendered[0], &digest)
+            .unwrap());
+        let output = srt::parse(&passed_srt(&project).unwrap()).unwrap();
+        assert_eq!(output[0].original, "啊——！");
+        assert_eq!(project.cues[0], cue);
+        project.cues[0].locked = true;
+        assert!(passed_srt(&project).is_err());
+        let locked = final_review::render(&project).unwrap();
+        assert_eq!(export_translation(&locked[0]), cue.translation);
+        assert!(project
+            .toggle_translation_pass(&locked[0], &digest)
+            .unwrap());
+        project.cues[0].translation = "手改的發聲".into();
         assert!(passed_srt(&project).is_err());
     }
 

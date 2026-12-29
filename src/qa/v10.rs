@@ -163,14 +163,14 @@ pub fn context(cues: &[Cue], start: usize, end: usize) -> String {
     let source = |slice: &[Cue]| {
         slice
             .iter()
-            .map(|c| c.original.as_str())
+            .map(|c| crate::voice::source(&c.original))
             .collect::<Vec<_>>()
             .join("\n")
     };
     let terms: Vec<_> = previous[previous.len().saturating_sub(8)..]
         .iter()
         .filter(|c| !c.translation.is_empty())
-        .map(|c| json!([c.original, c.translation]))
+        .map(|c| json!([crate::voice::source(&c.original), c.translation]))
         .collect();
     json!({"before":source(previous),"after":source(next),"recent_dialogue":terms}).to_string()
 }
