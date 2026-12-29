@@ -1563,6 +1563,12 @@ impl Studio {
         };
         let step_names: Vec<&str> = steps.iter().map(|step| step.0).collect();
         let running = active || f.dialog.is_some();
+        let show_message = !running
+            && !f.stopped
+            && (f.error.is_some()
+                || review_failed
+                || review_incomplete
+                || (issues > 0 && !all_passed));
         div()
             .w_full()
             .flex_shrink_0()
@@ -1587,6 +1593,7 @@ impl Studio {
                             .child("即時流程"),
                     )
                     .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if !running && !f.stopped && (f.error.is_some() || review_failed) { "● 系統錯誤".into() } else if !running && !f.stopped && !saved && !all_passed && state == crate::gui_studio::WorkflowState::NeedsDecision { "● 待人工確認".into() } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
+                    .when(show_message, |row| row.child(self.flow_message_trigger(cx)))
                     .child(div().flex_1())
                     .when(
                         self.journey == crate::gui_journey::Journey::Workbench
@@ -1888,9 +1895,8 @@ impl Studio {
                         hint
                     }),
             )
-            .when(!running && !f.stopped && (f.error.is_some() || review_failed || review_incomplete || (issues > 0 && !all_passed)), |panel| {
-                panel.child(self.flow_message_trigger(cx))
-                    .when(f.message_open, |panel| panel.child(self.flow_message_details(review_failed, review_incomplete, if all_passed { 0 } else { issues })))
+            .when(show_message && f.message_open, |panel| {
+                panel.child(self.flow_message_details(review_failed, review_incomplete, if all_passed { 0 } else { issues }))
             })
             .when(f.expanded, |view| {
                 view.child(
