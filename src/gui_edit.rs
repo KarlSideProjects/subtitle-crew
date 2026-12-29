@@ -509,9 +509,7 @@ impl Studio {
             "edit" => {
                 let cue = updated.cues[self.selected].clone();
                 if self.final_review.is_some() && self.can_edit_translation(self.selected) {
-                    if let Err(message) =
-                        subtitle_crew::final_review::validate_translation(&cue, &first)
-                    {
+                    if let Err(message) = subtitle_crew::final_review::export_text(cue.id, &first) {
                         self.status = message;
                         cx.notify();
                         return;

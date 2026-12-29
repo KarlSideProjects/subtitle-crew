@@ -1,5 +1,7 @@
 use crate::model::Cue;
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 fn timestamp(value: &str) -> Result<u64, String> {
     let parts: Vec<&str> = value.trim().split([':', ',']).collect();
@@ -66,21 +68,47 @@ pub fn format_time(ms: u64) -> String {
     )
 }
 
+pub fn plain_text(input: &str) -> String {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    let markup = MARKUP.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)",
+            r"</?(?:[bius]|font)(?:[\t ][^<>\r\n]*)?/?>",
+            r"|&lt;/?(?:[bius]|font)(?:[\t ](?:[^&\r\n]|&(?:quot|apos|amp|#[0-9]+|\#x[0-9a-f]+);)*)?/?&gt;",
+            r"|\{\\[^{}\r\n]+\}",
+        ))
+        .expect("valid subtitle markup regex")
+    });
+    // An empty line inside an SRT cue would split it into separate blocks.
+    markup
+        .replace_all(input, "")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn export(cues: &[Cue], translated: bool) -> String {
     cues.iter()
-        .map(|cue| {
-            format!(
+        .filter_map(|cue| {
+            let text = if translated {
+                let text = plain_text(&cue.translation);
+                if text.is_empty() {
+                    return None;
+                }
+                std::borrow::Cow::Owned(text)
+            } else {
+                std::borrow::Cow::Borrowed(cue.original.as_str())
+            };
+            Some(format!(
                 "{}\n{} --> {}\n{}\n\n",
                 cue.id,
                 format_time(cue.start_ms),
                 format_time(cue.end_ms),
-                if translated {
-                    // An extra line ending would become part of the next cue's index.
-                    cue.translation.trim_end_matches(['\r', '\n'])
-                } else {
-                    &cue.original
-                }
-            )
+                text
+            ))
         })
         .collect()
 }
@@ -173,6 +201,29 @@ mod tests {
         assert_eq!(result[1].original, "再見。");
         assert!(cues[0].translation.ends_with("\r\n"));
         assert_eq!(export(&cues, false), input);
+    }
+
+    #[test]
+    fn translation_export_removes_only_subtitle_markup_and_empty_lines() {
+        let input = concat!(
+            "1\n00:00:00,000 --> 00:00:00,500\nUntranslated\n\n",
+            "2\n00:00:00,500 --> 00:00:01,000\nMissing translation\n\n",
+            "5\n00:00:01,250 --> 00:00:03,010\n<i>Original</i>\n\n",
+        );
+        let mut cues = parse(input).unwrap();
+        cues[1].translation = "<i> </i>".into();
+        cues[2].translation = "<I>你好</I> <font color=\"red\">朋友</font>\r\n<i> </i>\r\n{\\i1}&lt;font color=&quot;red&quot;&gt;留下&lt;/font&gt; 2 < 3 > 1 <代碼>".into();
+        let translation = &cues[2].translation;
+        let output = parse(&export(&cues, true)).unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].original, "你好 朋友\n留下 2 < 3 > 1 <代碼>");
+        assert_eq!(
+            (output[0].id, output[0].start_ms, output[0].end_ms),
+            (5, 1250, 3010)
+        );
+        assert_eq!(export(&cues, false), input);
+        assert!(translation.contains("<I>你好</I>"));
+        assert!(plain_text("<i> </i>\n{\\i0}").is_empty());
     }
 
     #[test]

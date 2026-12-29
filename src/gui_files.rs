@@ -535,7 +535,11 @@ impl Studio {
             .p_2()
             .bg(rgb(0xfff4e8))
             .text_color(rgb(0x432d26))
-            .child(format!("還有 {pending} 句未翻譯"))
+            .child(if pending == 0 {
+                "無法開啟終審".into()
+            } else {
+                format!("還有 {pending} 句未翻譯")
+            })
             .child(
                 div()
                     .id("draft_back")
@@ -545,7 +549,11 @@ impl Studio {
                     .rounded_md()
                     .bg(rgb(0xad452a))
                     .text_color(rgb(0xffffff))
-                    .child("返回補翻")
+                    .child(if pending == 0 {
+                        "關閉提示"
+                    } else {
+                        "返回補翻"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.draft_prompt = false;
                         if let Some(index) = this
@@ -572,5 +580,8 @@ impl Studio {
                         this.action("export_draft", cx);
                     })),
             )
+            .when(pending == 0, |panel| {
+                panel.child(div().w_full().text_sm().child(self.status.clone()))
+            })
     }
 }

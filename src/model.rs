@@ -105,8 +105,10 @@ impl Project {
             .as_ref()
             .and_then(|progress| progress.passes.get(&rendered.id))
             .is_some_and(|saved| {
-                self.translation_pass_fingerprint(rendered)
-                    .is_some_and(|current| &current == saved)
+                crate::final_review::reading_metrics(rendered).is_some()
+                    && self
+                        .translation_pass_fingerprint(rendered)
+                        .is_some_and(|current| &current == saved)
             })
     }
 

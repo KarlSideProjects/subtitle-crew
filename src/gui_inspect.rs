@@ -95,8 +95,11 @@ fn classifier_preview(cue: &subtitle_crew::model::Cue) -> String {
         .unwrap_or_else(|| "未發現固定量詞提示；仍需人工確認。".into())
 }
 
-fn audit_label(stage: &str, code: &str) -> &'static str {
+pub(super) fn audit_label(stage: &str, code: &str) -> &'static str {
     match (stage, code) {
+        ("review", "parse_error") => "審校回覆格式無法讀取",
+        ("review", "invalid_response") => "審校回覆未通過驗證",
+        ("review", "request_error") => "審校請求未完成，請檢查模型服務或設定",
         ("detection", "proposed") => "發現修正候選",
         ("detection", "no_proposal") => "檢查後沒有修正候選",
         ("detection", "invalid_then_empty") => "首次回覆無效，重試沒有候選；需人工確認",
@@ -127,7 +130,7 @@ fn unit_status(unit: &qa::session::UnitResult) -> &'static str {
     if unit.needs_retry() && unit.audit.is_empty() {
         "舊紀錄未完成"
     } else if unit.needs_retry() {
-        "技術失敗，需重新審校"
+        "系統錯誤，需重新審校"
     } else if !unit.pending.is_empty() {
         "需人工確認"
     } else if !unit.suggestions.is_empty() {
@@ -749,7 +752,7 @@ mod tests {
             stage: "guard".into(),
             code: "rejected".into(),
         });
-        assert_eq!(unit_status(&unit), "技術失敗，需重新審校");
+        assert_eq!(unit_status(&unit), "系統錯誤，需重新審校");
         assert_eq!(audit_label("blind", "both"), "盲評認為兩版皆可");
         assert_eq!(
             audit_label("detection", "no_proposal"),

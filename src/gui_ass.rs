@@ -4,6 +4,7 @@ use subtitle_crew::{
     ass::{self, Style, Track},
     final_review,
     model::Cue,
+    srt::plain_text,
 };
 
 pub(super) struct Panel {
@@ -124,7 +125,7 @@ impl Studio {
             }
         };
         let index = self.selected.min(cues.len() - 1);
-        let track = if cues[index].translation.trim().is_empty() {
+        let track = if plain_text(&cues[index].translation).is_empty() {
             Track::Original
         } else {
             Track::Translated
@@ -322,17 +323,22 @@ impl Studio {
                     if this.revision != revision || this.starting || this.cancel.is_some() {
                         return Err("專案已改變，請重新預覽".into());
                     }
-                    let cues = if formal {
+                    let mut cues = if formal {
                         gui_final_review::passed_cues(&this.project)?
                     } else if track == Track::Original {
                         this.project.cues.clone()
                     } else {
                         final_review::render(&this.project)?
                     };
-                    if track != Track::Original
-                        && cues.iter().any(|c| c.translation.trim().is_empty())
-                    {
-                        return Err("還有未翻句，請先完成翻譯或選原文".into());
+                    if !formal {
+                        cues.retain(|cue| {
+                            !plain_text(if track == Track::Original {
+                                &cue.original
+                            } else {
+                                &cue.translation
+                            })
+                            .is_empty()
+                        });
                     }
                     write_new(&path, ass::encode(&cues, style, track)?)
                 })();

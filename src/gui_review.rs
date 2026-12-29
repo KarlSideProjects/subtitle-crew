@@ -401,24 +401,12 @@ review_v7"
                         }
                         Ok(ReviewEvent::Unit(ids, prompt, result)) => {
                             done += 1;
-                            if result.as_ref().map_or(true, |outcome| {
-                                !snapshot.settings.advanced.review_v10
-                                    && !outcome.unresolved.is_empty()
-                            }) {
-                                failed += 1;
-                            }
                             this.update(cx, |this, cx| {
                                 if this
                                     .cancel
                                     .as_ref()
                                     .is_some_and(|flag| flag.load(Ordering::Relaxed))
                                 {
-                                    if result
-                                        .as_ref()
-                                        .is_ok_and(|outcome| outcome.unresolved.is_empty())
-                                    {
-                                        failed += 1;
-                                    }
                                     return;
                                 }
                                 this.flow.review("審校中", done, total);
@@ -426,12 +414,6 @@ review_v7"
                                     review_prompt(&this.project, *id, &this.review_model)
                                 });
                                 if current.as_deref() != Some(prompt.as_str()) {
-                                    if result
-                                        .as_ref()
-                                        .is_ok_and(|outcome| outcome.unresolved.is_empty())
-                                    {
-                                        failed += 1;
-                                    }
                                     if !this.job_error {
                                         this.status = "審校內容已變更，結果已略過".into();
                                     }
@@ -441,11 +423,7 @@ review_v7"
                                 }
                                 match result {
                                     Ok(outcome) => {
-                                        let complete = this.project.settings.advanced.review_v10
-                                            || outcome.unresolved.is_empty();
-                                        if complete {
-                                            retried_ids.extend(ids.iter().copied());
-                                        }
+                                        retried_ids.extend(ids.iter().copied());
                                         let suggestions = outcome.verified;
                                         if this.project.settings.advanced.review_v5 {
                                             let signature = qa::session::signature(&prompt);
@@ -462,17 +440,8 @@ review_v7"
                                                 prompt: qa::session::signature(&prompt),
                                                 model: model.clone(),
                                                 audit: outcome.audit,
-                                                pending: if this
-                                                    .project
-                                                    .settings
-                                                    .advanced
-                                                    .review_v10
-                                                {
-                                                    outcome.unresolved.clone()
-                                                } else {
-                                                    vec![]
-                                                },
-                                                succeeded: complete,
+                                                pending: outcome.unresolved.clone(),
+                                                succeeded: true,
                                                 suggestions: suggestions.clone(),
                                             },
                                         );
@@ -482,9 +451,6 @@ review_v7"
                                             this.suggestions.push(suggestion);
                                         }
                                         if !outcome.unresolved.is_empty() {
-                                            if !complete {
-                                                this.job_error = true;
-                                            }
                                             this.status = format!(
                                                 "字幕 {:?} 仍需人工確認，可在集中終審處理",
                                                 outcome.unresolved
@@ -494,6 +460,7 @@ review_v7"
                                         }
                                     }
                                     Err(error) => {
+                                        failed += 1;
                                         this.project.review_session.record(
                                             qa::session::UnitResult {
                                                 ids: ids.clone(),
@@ -511,6 +478,8 @@ review_v7"
                                         );
                                         this.job_error = true;
                                         this.status = format!("字幕 {:?} 審校失敗：{}", ids, error);
+                                        this.flow.error_station = Some(3);
+                                        this.flow.error = Some(this.status.clone());
                                     }
                                 }
                                 this.revision += 1;
@@ -610,7 +579,7 @@ pub(crate) fn issue_ids(
                     unit.ids.contains(&cue.id)
                         && ((project.settings.advanced.review_v11
                             && unit.pending.contains(&cue.id))
-                            || ((unit.needs_retry() || unit.pending.contains(&cue.id))
+                            || (unit.pending.contains(&cue.id)
                                 && (!project.settings.advanced.review_v5
                                     || unit.ids.iter().all(|id| {
                                         project
@@ -799,7 +768,7 @@ mod issue_tests {
         assert!(issue_ids(&project, &report, &[suggestion], &prompts, "").is_empty());
     }
     #[test]
-    fn failed_review_is_an_issue_until_context_changes() {
+    fn system_errors_are_separate_from_manual_pending() {
         let mut project = Project::default();
         project.settings.model = "model".into();
         project.cues.push(Cue {
@@ -819,6 +788,17 @@ mod issue_tests {
             succeeded: false,
             suggestions: vec![],
         });
+        assert!(issue_ids(
+            &project,
+            &qa::Report::default(),
+            &[],
+            &Default::default(),
+            ""
+        )
+        .is_empty());
+        let unit = &mut project.review_session.units[0];
+        unit.succeeded = true;
+        unit.pending.push(1);
         assert!(issue_ids(
             &project,
             &qa::Report::default(),

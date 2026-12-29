@@ -541,18 +541,11 @@ fn preserve_unresolved(project: &mut Project, unit: &qa::session::UnitResult, mo
 }
 
 fn export_translation(project: &Project) -> Result<String, String> {
-    if project.settings.advanced.review_v9 {
-        let mut copy = subtitle_crew::opencc::finalize(project)?;
-        subtitle_crew::glossary::harmonize(&mut copy)?;
-        Ok(srt::export(&copy.cues, true))
-    } else if project.settings.advanced.review_v6 {
-        Ok(srt::export(
-            &subtitle_crew::opencc::finalize(project)?.cues,
-            true,
-        ))
-    } else {
-        Ok(srt::export(&project.cues, true))
+    let output = srt::export(&subtitle_crew::final_review::render(project)?, true);
+    if output.is_empty() {
+        return Err("目前沒有可輸出的譯文".into());
     }
+    Ok(output)
 }
 
 fn stage_v5(project: &Project, suggestions: &[qa::ai::Suggestion]) -> Option<Project> {
@@ -2125,13 +2118,8 @@ impl Studio {
                                         prompt: qa::session::signature(&decorated),
                                         model,
                                         audit,
-                                        pending: if snapshot.settings.advanced.review_v10 {
-                                            unresolved.clone()
-                                        } else {
-                                            vec![]
-                                        },
-                                        succeeded: snapshot.settings.advanced.review_v10
-                                            || unresolved.is_empty(),
+                                        pending: unresolved.clone(),
+                                        succeeded: true,
                                         suggestions: suggestions.clone(),
                                     });
                                     for suggestion in suggestions {
@@ -2141,10 +2129,6 @@ impl Studio {
                                             .retain(|old| old.cue_id != suggestion.cue_id);
                                         this.suggestions.push(suggestion);
                                     }
-                                    this.flow.failed += usize::from(
-                                        !snapshot.settings.advanced.review_v10
-                                            && !unresolved.is_empty(),
-                                    );
                                     this.status = if unresolved.is_empty() {
                                         "審校結果已記錄"
                                     } else {
@@ -5486,6 +5470,19 @@ mod gui_tests {
         assert_eq!(project.cues[0].translation, "简体");
         project.settings.advanced.review_v6 = false;
         assert!(!export_translation(&project).unwrap().contains("簡體"));
+    }
+
+    #[test]
+    fn draft_srt_rejects_a_project_with_no_visible_translations() {
+        let project = Project {
+            cues: vec![Cue {
+                id: 1,
+                translation: "<i> </i>".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(export_translation(&project).is_err());
     }
 
     #[test]

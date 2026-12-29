@@ -76,7 +76,7 @@ pub fn text(c: &Cue, track: Track) -> String {
 pub fn layout(c: &Cue, track: Track, style: Style) -> String {
     let budget = 2240 / usize::from(style.normalized().size);
     let mut lines = Vec::new();
-    let source = text(c, track).replace("\r\n", "\n").replace('\r', "\n");
+    let source = crate::srt::plain_text(&text(c, track));
     for mut line in source.split('\n') {
         loop {
             let mut units = 0;
@@ -132,6 +132,10 @@ pub fn encode(cues: &[Cue], style: Style, track: Track) -> Result<String, String
         return Err("目前沒有可輸出的字幕".into());
     }
     for c in cues {
+        let line = layout(c, track, s);
+        if line.is_empty() {
+            continue;
+        }
         if c.end_ms <= c.start_ms || c.end_ms >= 36_000_000 {
             return Err(format!("第 {} 句超出 ASS 時間範圍，請改用 SRT", c.id));
         }
@@ -142,9 +146,7 @@ pub fn encode(cues: &[Cue], style: Style, track: Track) -> Result<String, String
             return Err("ASS 無法表示十小時以上的時間碼，請改用 SRT".into());
         }
         // Neutralize override blocks and literal ASS escape sequences in untrusted text.
-        let line = layout(c, track, s)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
+        let line = line
             .replace('\0', "�")
             .replace('\\', "\\\u{2060}")
             .replace('{', "\\{")
@@ -196,5 +198,31 @@ mod tests {
         assert_eq!(layout.replace('\n', ""), cue.translation);
         cue.end_ms = 36_000_000;
         assert!(encode(&[cue], s, Track::Original).is_err());
+    }
+
+    #[test]
+    fn overlay_and_export_keep_dialogue_without_markup() {
+        let cue = Cue {
+            id: 5,
+            start_ms: 1250,
+            end_ms: 3010,
+            translation: "<i>你好</i> <b>朋友</b>\n<i> </i>".into(),
+            original: "{\\an8}&lt;i&gt;Hello&lt;/i&gt; 2 < 3".into(),
+            ..Default::default()
+        };
+        let style = Style::default();
+        assert_eq!(layout(&cue, Track::Both, style), "你好 朋友\nHello 2 < 3");
+        let empty = Cue {
+            id: 6,
+            start_ms: 3500,
+            end_ms: 4500,
+            translation: "<i> </i>".into(),
+            ..Default::default()
+        };
+        let ass = encode(&[cue, empty], style, Track::Both).unwrap();
+        assert_eq!(ass.matches("Dialogue: ").count(), 1);
+        assert!(ass.ends_with(
+            "Dialogue: 0,0:00:01.25,0:00:03.01,Default,,0,0,0,,你好 朋友\\NHello 2 < 3\n"
+        ));
     }
 }

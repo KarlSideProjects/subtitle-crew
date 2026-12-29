@@ -132,11 +132,8 @@ impl ReadingMetrics {
 
 pub fn reading_metrics(cue: &Cue) -> Option<ReadingMetrics> {
     let duration_ms = cue.end_ms.checked_sub(cue.start_ms).filter(|d| *d > 0)?;
-    let plain = tags().replace_all(&cue.translation, "");
-    if plain.trim().is_empty()
-        || plain.contains('\r')
-        || plain.split('\n').any(|line| line.trim().is_empty())
-    {
+    let plain = srt::plain_text(&cue.translation);
+    if plain.trim().is_empty() {
         return None;
     }
     let lines: Vec<_> = plain.split('\n').collect();
@@ -176,22 +173,28 @@ pub fn validate_translation<'a>(
     Ok(plain)
 }
 
+pub fn export_text(id: usize, translation: &str) -> Result<String, String> {
+    let plain = srt::plain_text(translation);
+    if plain.trim().is_empty() {
+        return Err(format!("第 {id} 條譯文匯出後沒有文字，請先修改這句"));
+    }
+    Ok(plain)
+}
+
 pub fn inspect(
     base: &[Cue],
     output: &[Cue],
     fps: Option<(u32, u32)>,
 ) -> Result<Vec<Finding>, String> {
+    inspect_cues(base, output, fps, false)
+}
+
+pub fn validate_baseline(base: &[Cue], output: &[Cue]) -> Result<(), String> {
     if base.is_empty() || base.len() != output.len() {
         return Err("字幕條數不一致或為空".into());
     }
-    if fps.is_some_and(|(n, d)| n == 0 || d == 0) {
-        return Err("幀率必須大於零".into());
-    }
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
     for (i, (src, cue)) in base.iter().zip(output).enumerate() {
-        if !seen.insert(src.id)
-            || src.id != i + 1
+        if src.id != i + 1
             || i.checked_sub(1)
                 .is_some_and(|previous| src.start_ms < base[previous].start_ms)
             || src.id != cue.id
@@ -206,7 +209,35 @@ pub fn inspect(
         if src.locked && src.translation != cue.translation {
             return Err(format!("第 {} 條鎖定內容遭更動", src.id));
         }
-        let plain = validate_translation(src, &cue.translation)?;
+    }
+    Ok(())
+}
+
+fn inspect_cues(
+    base: &[Cue],
+    output: &[Cue],
+    fps: Option<(u32, u32)>,
+    allow_untranslated: bool,
+) -> Result<Vec<Finding>, String> {
+    validate_baseline(base, output)?;
+    if fps.is_some_and(|(n, d)| n == 0 || d == 0) {
+        return Err("幀率必須大於零".into());
+    }
+    let mut items = Vec::new();
+    for (i, (src, cue)) in base.iter().zip(output).enumerate() {
+        let plain = match export_text(cue.id, &cue.translation) {
+            Ok(plain) => plain,
+            Err(detail) if allow_untranslated => {
+                items.push(Finding {
+                    id: cue.id,
+                    code: "translation_empty".into(),
+                    detail,
+                    inherited: false,
+                });
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let lines: Vec<_> = plain.split('\n').collect();
         let english: usize = plain
             .split(|c: char| !c.is_ascii_alphabetic())
@@ -377,8 +408,25 @@ fn review_signature(
 }
 
 pub fn assess(base: &[Cue], project: &Project, fps: Option<(u32, u32)>) -> Result<Report, String> {
+    assess_cues(base, project, fps, false)
+}
+
+pub fn assess_preview(
+    base: &[Cue],
+    project: &Project,
+    fps: Option<(u32, u32)>,
+) -> Result<Report, String> {
+    assess_cues(base, project, fps, true)
+}
+
+fn assess_cues(
+    base: &[Cue],
+    project: &Project,
+    fps: Option<(u32, u32)>,
+    allow_untranslated: bool,
+) -> Result<Report, String> {
     let cues = render(project)?;
-    let mut findings = inspect(base, &cues, fps)?;
+    let mut findings = inspect_cues(base, &cues, fps, allow_untranslated)?;
     let mut semantic_cues = cues.clone();
     for cue in &mut semantic_cues {
         cue.locked = false;
@@ -871,6 +919,7 @@ mod reading_tests {
         assert!(reading_metrics(&cue("一", 7001)).unwrap().long());
         assert!(reading_metrics(&cue("", 1000)).is_none());
         assert!(reading_metrics(&cue("一", 0)).is_none());
-        assert!(reading_metrics(&cue("一\n", 1000)).is_none());
+        assert_eq!(reading_metrics(&cue("一\r\n\n二", 1000)).unwrap().lines, 2);
+        assert!(reading_metrics(&cue("&lt;i&gt;&lt;/i&gt;", 1000)).is_none());
     }
 }

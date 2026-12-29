@@ -345,12 +345,12 @@ impl Overlay<'_> {
             format!("h-text_h-{}", s.margin)
         };
         for (i, c) in self.cues.iter().enumerate() {
+            let text = subtitle_crew::ass::layout(c, self.track, s);
+            if text.is_empty() {
+                continue;
+            }
             let file = format!("line{i}.txt");
-            std::fs::write(
-                self.dir.join(&file),
-                subtitle_crew::ass::layout(c, self.track, s),
-            )
-            .map_err(|e| e.to_string())?;
+            std::fs::write(self.dir.join(&file), text).map_err(|e| e.to_string())?;
             filters.push(format!("drawtext=fontfile='{font}':textfile={file}:expansion=none:fontsize={}:fontcolor=0x{:06x}:box=1:boxcolor=0x{:06x}@{:.2}:boxborderw=3:x=(w-text_w)/2:y={y}:enable='gte(t,{:.3})*lt(t,{:.3})'",s.size,s.ink,s.paper,s.opacity as f64/100.,c.start_ms as f64/1000.,c.end_ms as f64/1000.));
         }
         Ok(filters.join(","))
@@ -379,7 +379,7 @@ pub fn review_playback_command(
         let speed = overlay.speed;
         let origin = start - seek;
         let filter = overlay.filter()?;
-        command.current_dir(overlay.dir);
+        command.current_dir(overlay.dir).arg("-sn");
         vf.push_str(&format!(
             ",setpts=PTS-({origin:.6})/TB,{filter},setpts=(PTS-{seek:.6}/TB)/{speed}"
         ));
@@ -586,6 +586,21 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(extract(&video, &found[1]).unwrap()[0].original, "second");
         assert!(audio_tracks(&video).unwrap_err().contains("沒有音軌"));
+        #[cfg(target_os = "linux")]
+        {
+            let cues = extract(&video, &found[0]).unwrap();
+            let overlay = Overlay {
+                dir: &dir,
+                style: Default::default(),
+                track: subtitle_crew::ass::Track::Original,
+                cues: &cues,
+                speed: 1.,
+            };
+            let preview = review_playback_command(&video, None, None, 0, 2_000, Some(overlay));
+            assert!(preview.unwrap().get_args().any(|arg| arg == "-sn"));
+            let playback = review_playback_command(&video, None, None, 0, 2_000, None);
+            assert!(!playback.unwrap().get_args().any(|arg| arg == "-sn"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -617,7 +632,7 @@ mod tests {
             id: 1,
             start_ms: 500,
             end_ms: 1500,
-            translation: "字幕測試".into(),
+            translation: "<i>字幕</i>{\\b1}&lt;b&gt;測試&lt;/b&gt;".into(),
             ..Default::default()
         };
         let overlay = Overlay {
@@ -628,6 +643,9 @@ mod tests {
             speed: 1.,
         };
         let filter = overlay.filter().unwrap();
+        assert!(std::fs::read_to_string(dir.path().join("preview.ass"))
+            .unwrap()
+            .ends_with(",,字幕測試\n"));
         let result = Command::new("ffmpeg")
             .current_dir(dir.path())
             .args([

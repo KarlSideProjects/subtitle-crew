@@ -883,7 +883,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cues
         .iter()
         .filter(|c| {
-            sample.as_ref().is_none_or(|ids| ids.contains(&c.id)) && c.translation.trim().is_empty()
+            sample.as_ref().is_none_or(|ids| ids.contains(&c.id))
+                && srt::plain_text(&c.translation).is_empty()
         })
         .map(|c| c.id)
         .collect();
@@ -901,7 +902,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 a.id != b.id
                     || a.start_ms != b.start_ms
                     || a.end_ms != b.end_ms
-                    || a.original.trim() != b.translation.trim()
+                    || a.original != srt::plain_text(&b.translation)
             })
         {
             return Err("Exported subtitles do not round-trip".into());
@@ -1098,7 +1099,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 a.id != b.id
                     || a.start_ms != b.start_ms
                     || a.end_ms != b.end_ms
-                    || a.original.trim() != b.translation.trim()
+                    || a.original != srt::plain_text(&b.translation)
             })
         {
             return Err("Final subtitles do not round-trip".into());
@@ -1156,7 +1157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     a.id != b.id
                         || a.start_ms != b.start_ms
                         || a.end_ms != b.end_ms
-                        || a.original.trim() != b.translation.trim()
+                        || a.original != srt::plain_text(&b.translation)
                 })
             {
                 return Err("Sample draft does not round-trip".into());

@@ -47,6 +47,7 @@ pub(super) struct Flow {
     pub exported: Option<u64>,
     pub dialog: Option<(usize, &'static str)>,
     pub error: Option<String>,
+    message_open: bool,
     pub(super) error_station: Option<usize>,
     pub(super) last_station: Option<usize>,
 }
@@ -120,7 +121,7 @@ impl Flow {
         self.stopped = stopped;
         self.failed = failed;
         self.log(format!(
-            "{} · 已處理 {} 組，{} 組需再看",
+            "{} · 已處理 {} 組，{} 組出錯",
             if stopped {
                 "停止審校"
             } else {
@@ -251,7 +252,7 @@ fn flow_status(
     } else if flow.stopped {
         "● 已取消，進度已保留"
     } else if flow.error.is_some() {
-        "● 錯誤"
+        "● 系統錯誤"
     } else if review_incomplete {
         "● 審校未完成"
     } else if saved {
@@ -263,11 +264,21 @@ fn flow_status(
     }
 }
 
-fn workbench_review_value(active_review: bool, incomplete: bool, progress: String) -> String {
+fn workbench_review_value(
+    active_review: bool,
+    failed: bool,
+    incomplete: bool,
+    manual: bool,
+    progress: String,
+) -> String {
     if active_review {
         progress
+    } else if failed {
+        "系統錯誤".into()
     } else if incomplete {
         "未完成".into()
+    } else if manual {
+        "待人工確認".into()
     } else {
         progress
     }
@@ -417,6 +428,7 @@ fn review_completion_requires_all_translation_and_enabled_review() {
     assert!(!review_station_complete(0, false, false, false, true, true));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn review_station_status(
     reviewing: bool,
     active: bool,
@@ -425,15 +437,23 @@ fn review_station_status(
     failed: bool,
     stopped: bool,
     complete: bool,
+    incomplete: bool,
+    manual: bool,
 ) -> &'static str {
     if reviewing {
         "進行中"
     } else if stopped {
         "已停止"
     } else if failed && !active {
-        "失敗"
+        "系統錯誤"
+    } else if incomplete && !active {
+        "審校未完成"
     } else if complete {
-        "完成"
+        if manual {
+            "待人工確認"
+        } else {
+            "完成"
+        }
     } else if !seen && finished {
         "未派工"
     } else {
@@ -454,31 +474,39 @@ fn current_station_failed(
 #[test]
 fn review_station_failure_and_completion_are_distinct() {
     assert_eq!(
-        review_station_status(true, true, true, true, true, false, false),
+        review_station_status(true, true, true, true, true, false, false, true, true),
         "進行中"
     );
     assert_eq!(
-        review_station_status(false, false, true, true, true, false, true),
-        "失敗"
+        review_station_status(false, false, true, true, true, false, true, true, true),
+        "系統錯誤"
     );
     assert_eq!(
-        review_station_status(false, false, true, true, true, true, true),
+        review_station_status(false, false, true, true, true, true, true, true, true),
         "已停止"
     );
     assert_eq!(
-        review_station_status(false, false, true, true, false, false, true),
+        review_station_status(false, false, true, true, false, false, true, false, false),
         "完成"
     );
     assert_eq!(
-        review_station_status(false, false, false, true, false, false, false),
+        review_station_status(false, false, true, true, false, false, true, false, true),
+        "待人工確認"
+    );
+    assert_eq!(
+        review_station_status(false, false, true, true, false, false, false, true, false),
+        "審校未完成"
+    );
+    assert_eq!(
+        review_station_status(false, false, false, true, false, false, false, false, false),
         "未派工"
     );
     assert_eq!(
-        review_station_status(false, false, false, false, false, false, false),
+        review_station_status(false, false, false, false, false, false, false, false, false),
         "待處理"
     );
     assert_eq!(
-        review_station_status(false, true, true, false, true, false, false),
+        review_station_status(false, true, true, false, true, false, false, true, true),
         "待處理"
     );
     assert!(!current_station_failed(true, 2, 2, Some(2), true));
@@ -499,7 +527,7 @@ fn saved_review_status(
     if active || incomplete || stopped || error || seen_event || units.is_empty() {
         None
     } else if units.iter().any(|unit| !unit.pending.is_empty()) {
-        Some("有待確認")
+        Some("待人工確認")
     } else {
         Some("有審校紀錄")
     }
@@ -523,7 +551,7 @@ fn saved_review_status_distinguishes_pending_and_live_work() {
     unit.pending.push(1);
     assert_eq!(
         saved_review_status(false, false, false, false, false, &[unit.clone()]),
-        Some("有待確認")
+        Some("待人工確認")
     );
     assert_eq!(
         saved_review_status(true, false, false, false, false, &[unit.clone()]),
@@ -548,6 +576,106 @@ fn flow_motion(busy: bool, stopping: bool, stopped: bool) -> bool {
 }
 
 impl Studio {
+    pub(super) fn review_system_error(&self) -> bool {
+        let flow = &self.flow;
+        flow.failed > 0
+            || flow.smart.failed > 0
+            || (flow.error_station == Some(3) && flow.error.is_some())
+            || self.saved_review_error().is_some()
+    }
+
+    fn saved_review_error(&self) -> Option<&'static str> {
+        if self.project.settings.advanced.review_v11 {
+            return None;
+        }
+        self.project
+            .review_session
+            .units
+            .iter()
+            .rev()
+            .find_map(|unit| {
+                if !unit.needs_retry()
+                    || !unit.ids.iter().any(|id| {
+                        self.project
+                            .cues
+                            .iter()
+                            .any(|cue| cue.id == *id && !cue.locked)
+                    })
+                {
+                    return None;
+                }
+                unit.audit
+                    .iter()
+                    .find(|audit| audit.stage == "review")
+                    .map(|audit| inspect::audit_label(&audit.stage, &audit.code))
+            })
+    }
+
+    fn flow_message_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("flow_message_tip")
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(0xad452a))
+            .child(if self.flow.message_open {
+                "收合詳細訊息 ▴"
+            } else {
+                "查看詳細訊息 ▾"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.flow.message_open = !this.flow.message_open;
+                #[cfg(test)]
+                if smoke_endpoint().is_some() {
+                    eprintln!(
+                        "SMOKE_FLOW_MESSAGE {}",
+                        if this.flow.message_open {
+                            "open"
+                        } else {
+                            "closed"
+                        }
+                    );
+                }
+                cx.notify();
+            }))
+    }
+
+    fn flow_message_details(
+        &self,
+        review_failed: bool,
+        review_incomplete: bool,
+        issues: usize,
+    ) -> impl IntoElement {
+        let saved_error = self.saved_review_error();
+        let error = self.flow.error.as_deref().or(saved_error).or_else(|| {
+            if review_failed {
+                Some("審校工作出錯。可先檢查模型服務，再接續審校。")
+            } else {
+                review_incomplete.then_some("上次審校尚未完成，進度已保留。可以接續審校。")
+            }
+        });
+        div()
+            .id("flow_message_detail")
+            .flex_shrink_0()
+            .max_h(px(80.))
+            .overflow_y_scroll()
+            .rounded_md()
+            .bg(rgb(0xfff8ef))
+            .p_2()
+            .text_sm()
+            .when_some(error, |detail, error| {
+                detail.child(div().child(error.to_owned()))
+            })
+            .when(
+                review_failed && self.flow.error.is_none() && saved_error.is_some(),
+                |detail| detail.child(div().child("進度已保留。請接續審校未完成的部分。")),
+            )
+            .when(issues > 0, |detail| {
+                detail.child(div().child(format!(
+                    "有 {issues} 句待人工確認。請對照原文或審校建議，再決定要保留或修改譯文。"
+                )))
+            })
+    }
+
     fn final_review_status(&self, all_passed: bool) -> &'static str {
         if all_passed {
             "譯文已審"
@@ -598,11 +726,12 @@ impl Studio {
         );
         let review_seen =
             f.total > 0 || f.smart.total > 0 || !self.project.review_session.units.is_empty();
-        let review_failed =
-            self.review_incomplete() || (f.error_station == Some(3) && f.error.is_some());
+        let review_incomplete = self.review_incomplete();
+        let review_failed = self.review_system_error();
+        let manual = issues > 0 && !all_passed;
         let saved_review = saved_review_status(
             active,
-            review_failed,
+            review_incomplete,
             f.stopped,
             f.error.is_some(),
             f.total > 0 || f.smart.total > 0,
@@ -657,15 +786,19 @@ impl Studio {
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let show_message = !active
+            && !stopping
+            && !f.stopped
+            && (f.error.is_some() || review_failed || review_incomplete || manual);
         let status = if stopping {
             "正在取消，進度會保留"
         } else if active {
             "正在處理"
         } else if f.stopped {
             "已取消，進度已保留"
-        } else if f.error.is_some() {
-            "發生錯誤，請查看左側訊息"
-        } else if review_failed {
+        } else if f.error.is_some() || review_failed {
+            "系統錯誤"
+        } else if review_incomplete {
             "審校未完成，請查看並重試"
         } else if saved {
             if new_case {
@@ -675,6 +808,8 @@ impl Studio {
             }
         } else if all_passed {
             "可正式匯出 SRT 或 ASS"
+        } else if manual {
+            "待人工確認"
         } else if new_case && step == 6 {
             self.final_review_status(all_passed)
         } else {
@@ -746,6 +881,7 @@ impl Studio {
                             }),
                         ),
                     )
+                    .when(show_message, |row| row.child(self.flow_message_trigger(cx)))
                     .child(
                         div()
                             .id("crew_flow_collapse")
@@ -789,7 +925,14 @@ impl Studio {
                 } else {
                     ""
                 }
-            )));
+            )))
+            .when(show_message && f.message_open, |panel| {
+                panel.child(self.flow_message_details(
+                    review_failed,
+                    review_incomplete,
+                    if manual { issues } else { 0 },
+                ))
+            });
         if f.inspect.tab != Tab::Route {
             return if self.show_flow_details {
                 panel.child(self.inspector_body(cx))
@@ -798,7 +941,10 @@ impl Studio {
             };
         }
         let sidebar = div()
+            .id("route_stations")
             .w(px(150.))
+            .min_h_0()
+            .overflow_y_scroll()
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -816,7 +962,7 @@ impl Studio {
                         f.error.is_some()
                             || f.failed > 0
                             || f.smart.failed > 0
-                            || f.review_restart_needed,
+                            || review_incomplete,
                         if route.smart {
                             f.smart.total > 0 && f.smart.completed == f.smart.total
                         } else {
@@ -839,10 +985,14 @@ impl Studio {
                     review_failed,
                     review_seen && f.stopped,
                     complete,
+                    review_incomplete,
+                    manual,
                 );
                 let review_override = if i == 3 && !skipped {
                     saved_review.or(match review_status {
-                        "進行中" | "失敗" | "已停止" => Some(review_status),
+                        "進行中" | "系統錯誤" | "審校未完成" | "待人工確認" | "已停止" => {
+                            Some(review_status)
+                        }
                         "未派工" if !skipped => Some(review_status),
                         _ => None,
                     })
@@ -862,7 +1012,7 @@ impl Studio {
                     f.error_station,
                     f.error.is_some(),
                 ) {
-                    "失敗"
+                    "系統錯誤"
                 } else if complete {
                     "完成"
                 } else if new_case && step == 6 && !saved && i == 4 {
@@ -884,6 +1034,7 @@ impl Studio {
                 };
                 div()
                     .id(("route_station", i))
+                    .flex_shrink_0()
                     .relative()
                     .when(i < 6, |row| {
                         row.child(
@@ -1155,6 +1306,7 @@ impl Studio {
         let reviewing = f.reviewing && active;
         let smart_running = active && route.smart && f.smart.total > 0 && f.last_station == Some(3);
         let review_incomplete = self.review_incomplete();
+        let review_failed = !active && !f.stopped && self.review_system_error();
         let state = self.workflow_state(pending, issues);
         let current = if let Some((station, _)) = f.dialog {
             station
@@ -1344,7 +1496,9 @@ impl Studio {
                     route.review,
                     workbench_review_value(
                         reviewing || smart_running,
+                        review_failed,
                         review_incomplete,
+                        review_done && issues > 0 && !all_passed,
                         if f.smart.total > 0 {
                             format!("{}/{} 句", f.smart.completed, f.smart.total)
                         } else {
@@ -1384,7 +1538,9 @@ impl Studio {
                     route.review,
                     workbench_review_value(
                         reviewing,
+                        review_failed,
                         review_incomplete,
+                        review_done && issues > 0 && !all_passed,
                         if f.total > 0 {
                             format!("{}/{} 組", f.done, f.total)
                         } else if route.review_off {
@@ -1430,7 +1586,7 @@ impl Studio {
                             .text_color(rgb(0x432d26))
                             .child("即時流程"),
                     )
-                    .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
+                    .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if !running && !f.stopped && (f.error.is_some() || review_failed) { "● 系統錯誤".into() } else if !running && !f.stopped && !saved && !all_passed && state == crate::gui_studio::WorkflowState::NeedsDecision { "● 待人工確認".into() } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
                     .child(div().flex_1())
                     .when(
                         self.journey == crate::gui_journey::Journey::Workbench
@@ -1732,6 +1888,10 @@ impl Studio {
                         hint
                     }),
             )
+            .when(!running && !f.stopped && (f.error.is_some() || review_failed || review_incomplete || (issues > 0 && !all_passed)), |panel| {
+                panel.child(self.flow_message_trigger(cx))
+                    .when(f.message_open, |panel| panel.child(self.flow_message_details(review_failed, review_incomplete, if all_passed { 0 } else { issues })))
+            })
             .when(f.expanded, |view| {
                 view.child(
                     div()
@@ -1826,12 +1986,26 @@ mod tests {
         };
         assert_eq!(flow_status(&flow, false, true, false, true), "● 審校未完成");
         assert_eq!(flow_status(&flow, true, true, false, true), "● 進行中");
-        assert_eq!(workbench_review_value(false, true, "等待".into()), "未完成");
         assert_eq!(
-            workbench_review_value(true, true, "1/2 組".into()),
+            workbench_review_value(false, false, true, false, "等待".into()),
+            "未完成"
+        );
+        assert_eq!(
+            workbench_review_value(false, true, true, true, "等待".into()),
+            "系統錯誤"
+        );
+        assert_eq!(
+            workbench_review_value(false, false, false, true, "等待".into()),
+            "待人工確認"
+        );
+        assert_eq!(
+            workbench_review_value(true, true, true, true, "1/2 組".into()),
             "1/2 組"
         );
-        assert_eq!(workbench_review_value(false, false, "等待".into()), "等待");
+        assert_eq!(
+            workbench_review_value(false, false, false, false, "等待".into()),
+            "等待"
+        );
         flow.failed = 0;
         assert_eq!(flow_status(&flow, false, true, false, false), "● 已存檔");
         assert_eq!(flow_status(&flow, false, false, false, false), "● 尚未開始");

@@ -305,12 +305,17 @@ impl Studio {
                                 display.title
                             }),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xad452a))
-                            .child(format!("●  {}", state.status())),
-                    ),
+                    .child(div().text_sm().text_color(rgb(0xad452a)).child(format!(
+                        "●  {}",
+                        if !active
+                            && !self.flow.stopped
+                            && (self.flow.error.is_some() || self.review_system_error())
+                        {
+                            "系統錯誤"
+                        } else {
+                            state.status()
+                        }
+                    ))),
             )
             .child(
                 div()
