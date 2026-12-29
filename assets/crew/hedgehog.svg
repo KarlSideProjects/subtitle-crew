@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 497 421 421" fill="#fff4de" stroke="#502713" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+<g id="hedgehog" data-p="215 790" data-a="3">
+<g id="hedgehog_accents" data-p="75 560" data-a="2" fill="none">
+<path d="M40 563L55 581M63 543L81 562M95 525L103 541"/>
+</g>
+<g id="hedgehog_tail" data-p="300 790" data-a="6">
+<path fill="#a2583a" d="M298 760C314 768 327 780 325 793C323 804 313 810 299 812"/>
+</g>
+<g id="hedgehog_spines_back" data-p="230 690" data-a="-2">
+<path fill="#8c4a31" d="M170 690L180 610C190 588 217 583 229 601C246 591 265 603 266 617C284 612 297 627 293 641C311 643 317 659 309 669C322 676 323 691 313 699L250 740Z"/>
+<path fill="none" d="M207 622C218 617 229 622 233 631M250 634C261 632 270 638 272 647"/>
+</g>
+<g id="hedgehog_paper_left" data-p="100 685" data-a="-4">
+<path d="M39 636L93 595L139 660L86 704Z"/>
+<path fill="none" stroke="#8b6a55" stroke-width="5" d="M56 637L87 614M65 650L103 622M74 662L103 641"/>
+</g>
+<g id="hedgehog_paper_top" data-p="165 655" data-a="4">
+<path d="M114 573L190 555L202 635L132 650Z"/>
+<path fill="none" stroke="#8b6a55" stroke-width="5" d="M132 584L176 575M134 597L184 587M137 611L180 602M140 623L167 617"/>
+</g>
+<g id="hedgehog_paper_front" data-p="150 698" data-a="-3">
+<path d="M108 653L164 628L184 687L132 710Z"/>
+<path fill="none" stroke="#8b6a55" stroke-width="5" d="M125 658L158 644M130 670L164 656M136 682L155 674"/>
+</g>
+<g id="hedgehog_spines_front" data-p="155 790" data-a="2">
+<path fill="#a2583a" d="M184 680C172 691 151 703 137 696C129 678 105 675 95 687C77 676 50 688 53 710C36 716 29 739 43 752C31 767 36 789 52 795C43 814 56 833 75 832C75 851 96 862 112 852C119 873 143 881 160 870L210 850V710Z"/>
+<path fill="none" d="M94 710C79 708 69 717 70 730M124 731C108 727 96 737 99 751M82 762C68 762 61 773 66 785M126 775C110 772 101 783 105 796M99 814C89 819 88 830 95 837M143 814C129 813 121 824 127 836"/>
+</g>
+<g id="hedgehog_foot_left" data-p="172 862" data-a="4">
+<path d="M160 846C151 862 145 878 153 887C164 897 181 887 188 870L200 850"/>
+</g>
+<g id="hedgehog_foot_right" data-p="262 860" data-a="-4">
+<path d="M240 850L249 872C254 887 272 890 279 880C285 871 277 861 272 852L270 840"/>
+</g>
+<path stroke="none" d="M165 735H300V800L270 850H175Z"/>
+<path d="M160 750C148 757 151 767 158 772C147 780 149 791 157 796C147 806 150 816 158 820C149 830 152 842 160 847C160 860 172 867 187 866C210 873 237 870 254 864C287 854 306 824 305 785"/>
+<g id="hedgehog_head" data-p="230 770" data-a="4">
+<g id="hedgehog_ear_left" data-p="184 700" data-a="-5">
+<path fill="#f29a91" d="M170 715C155 697 163 679 180 680C193 680 201 688 202 700"/>
+</g>
+<g id="hedgehog_ear_right" data-p="245 663" data-a="5">
+<path fill="#f29a91" d="M226 670C219 651 230 637 243 639C257 641 262 653 257 668"/>
+</g>
+<path d="M160 758C149 750 151 738 160 734C154 724 160 713 170 712C172 699 183 693 193 695C197 680 210 673 220 675C239 660 268 661 286 674C307 688 316 710 312 731C309 754 298 772 286 782"/>
+<path stroke="none" d="M165 735L300 730L280 790L170 785Z"/>
+<circle cx="205" cy="747" r="19" fill="#f9b4ac" stroke="none"/>
+<path fill="#f9b4ac" stroke="none" d="M307 698C294 692 282 700 283 712C285 724 298 727 308 720Z"/>
+<g id="hedgehog_eyes" data-blink="1" data-p="256 706" fill="#502713" stroke="none">
+<circle cx="228" cy="717" r="7"/>
+<circle cx="283" cy="694" r="7"/>
+</g>
+<g id="hedgehog_mouth" data-p="264 718" data-a="2">
+<path fill="#ef6f68" stroke-width="6" d="M255 724C256 737 262 743 269 741C277 738 278 728 274 717L265 718Z"/>
+<path fill="none" stroke-width="6" d="M246 719C250 727 262 727 265 716C270 723 281 719 280 709"/>
+<path fill="#502713" stroke-width="5" d="M259 708L267 705L265 711Z"/>
+</g>
+</g>
+<g id="hedgehog_arm" data-p="245 785" data-a="-7">
+<g id="hedgehog_comb" data-p="295 767" data-a="-6">
+<path fill="#8fc0a0" stroke-width="7" d="M289 751L342 709C351 702 361 706 367 713L376 724L368 731L360 723L355 727L362 739L354 745L345 734L340 738L347 751L339 757L330 746L325 750L331 764L323 769L314 758L309 762L314 775L306 780Z"/>
+</g>
+<path stroke="none" d="M239 779C250 766 272 762 287 766C302 770 304 784 292 789L266 807Z"/>
+<path fill="none" d="M239 779C250 766 272 762 287 766C302 770 304 784 292 789C280 791 271 797 266 807"/>
+</g>
+</g>
+</svg>

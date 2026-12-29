@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>小隊動作自檢</title>
+<h1>小隊動作自檢</h1>
+<p id="status" role="status">檢查中…</p>
+<pre id="errors"></pre>
+<script src="poses.js"></script>
+<script type="module">
+  const names = ['pelican', 'crab', 'cat', 'owl', 'hedgehog', 'squirrel', 'firefly'];
+  const actions = ['idle', 'start', 'work', 'wait', 'retry', 'done', 'error'];
+  const loops = new Set(['idle', 'work', 'wait']);
+  const frames = Array.from({ length: 36 }, (_, index) => index);
+  const number = /(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)/gi;
+  const serializer = new XMLSerializer();
+  const progress = (action, frame) => frame / (loops.has(action) ? 36 : 35);
+
+  function samePose(left, right) {
+    const a = left.split(number);
+    const b = right.split(number);
+    return a.length === b.length && a.every((piece, index) =>
+      piece === b[index] || (index % 2 === 1 && Math.abs(Number(piece) - Number(b[index])) <= 1e-6));
+  }
+
+  function capture(svg, name, action, t) {
+    const label = `${name} / ${action}（t=${t.toFixed(4)}）`;
+    try {
+      pose(svg, name, action, t);
+    } catch (error) {
+      throw new Error(`${label} ${error.message}`);
+    }
+    if (/NaN|Infinity|undefined/.test(serializer.serializeToString(svg))) {
+      throw new Error(`${label} 含無效數值`);
+    }
+    const visible = svg.cloneNode(true);
+    for (const node of visible.querySelectorAll('*')) {
+      if (node.getAttribute('opacity') === '0' || node.style?.opacity === '0' ||
+          node.getAttribute('display') === 'none' || node.style?.display === 'none' ||
+          node.getAttribute('visibility') === 'hidden' || node.style?.visibility === 'hidden') node.remove();
+    }
+    if (!visible.querySelector('path, rect, circle, ellipse, polygon, polyline, line, use')) {
+      throw new Error(`${label} 缺少可見的圖形`);
+    }
+    return serializer.serializeToString(visible);
+  }
+
+  async function check(name) {
+    const response = await fetch(`${name}.svg`);
+    if (!response.ok) throw new Error(`${name}.svg 讀取失敗（HTTP ${response.status}）`);
+    const source = new DOMParser().parseFromString(await response.text(), 'image/svg+xml').documentElement;
+    if (source.localName !== 'svg') throw new Error(`${name}.svg 格式錯誤`);
+    const fresh = (action, t) => capture(source.cloneNode(true), name, action, t);
+    const expected = new Map();
+    for (const action of actions) {
+      const poses = frames.map(frame => fresh(action, progress(action, frame)));
+      if (!poses.some(current => !samePose(current, poses[0]))) throw new Error(`${name} / ${action} 沒有動作`);
+      if (loops.has(action) && !samePose(poses[0], fresh(action, 1))) {
+        throw new Error(`${name} / ${action} 循環的起點與終點不同`);
+      }
+      expected.set(action, poses);
+    }
+    const reused = source.cloneNode(true);
+    for (const index of frames) {
+      const frame = (index * 17 + 11) % frames.length;
+      for (const offset of actions.keys()) {
+        const action = actions[(index + offset) % actions.length];
+        const current = capture(reused, name, action, progress(action, frame));
+        if (!samePose(current, expected.get(action)[frame])) {
+          throw new Error(`${name} / ${action} 第 ${frame + 1} 格跳播後與單獨播放不同`);
+        }
+      }
+    }
+  }
+
+  const results = await Promise.allSettled(names.map(check));
+  const failures = results.filter(result => result.status === 'rejected');
+  document.querySelector('#status').textContent = failures.length
+    ? `${failures.length} 個角色未通過。`
+    : `通過 ${names.length} 個角色、${actions.length} 種動作，每種 ${frames.length} 格。`;
+  document.querySelector('#errors').textContent = failures.map(result => result.reason.message).join('\n');
+  document.title = failures.length ? 'error' : 'ready';
+</script>
+</html>

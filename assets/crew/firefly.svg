@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="987 33 356 356" fill="#fff4de" stroke="#502713" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+<g id="firefly" data-p="1180 220" data-a="3">
+<g id="firefly-wing-upper" data-p="1218 203" data-a="10">
+<path d="M1216 208C1211 180 1221 145 1246 136C1267 130 1283 146 1277 165C1270 187 1240 194 1216 208Z" stroke-width="7"/>
+</g>
+<g id="firefly-wing-lower" data-p="1220 208" data-a="-8">
+<path d="M1218 210C1230 184 1257 163 1279 167C1299 172 1299 200 1284 212C1265 226 1238 219 1218 210Z" stroke-width="7"/>
+</g>
+<g id="firefly-abdomen" data-p="1192 240" data-a="5">
+<g id="firefly-glow" data-p="1213 257" data-a="4" fill="none">
+<path d="M1268 240L1282 236M1270 257L1286 259M1265 273L1277 284M1176 297L1169 308M1193 305L1190 319M1212 304L1216 314" stroke="#fbdc3f" stroke-width="11"/>
+<path d="M1268 240L1282 236M1270 257L1286 259M1265 273L1277 284M1176 297L1169 308M1193 305L1190 319M1212 304L1216 314" stroke-width="4"/>
+</g>
+<circle cx="1213" cy="255" r="38" fill="#fde03c" stroke-width="7"/>
+<path d="M1237 240C1243 250 1242 262 1236 270" fill="none" stroke="#fff3a0" stroke-width="5"/>
+</g>
+<g id="firefly-body" data-p="1172 232" data-a="2">
+<path d="M1143 218C1144 235 1143 249 1149 256C1153 261 1158 257 1160 254C1158 266 1167 271 1173 264C1178 252 1192 246 1207 238L1207 210Z" fill="#bddac0" stroke-width="7"/>
+</g>
+<g id="firefly-arm-right" data-p="1200 224" data-a="-8">
+<path d="M1190 215C1202 216 1210 205 1220 206C1231 209 1229 224 1220 230C1208 238 1194 239 1181 234" fill="#bddac0" stroke-width="7"/>
+</g>
+<g id="firefly-arm-left" data-p="1142 224" data-a="8">
+<g id="firefly-flag" data-p="1105 216" data-a="6">
+<path d="M1102 130L1106 218" fill="none" stroke-width="7"/>
+<path d="M1102 130L1035 160L1104 182Z" fill="#ed5550" stroke-width="7"/>
+</g>
+<path d="M1148 211C1134 214 1124 210 1115 206C1103 202 1094 209 1096 219C1100 231 1130 235 1149 231" fill="#bddac0" stroke-width="7"/>
+</g>
+<g id="firefly-head" data-p="1166 228" data-a="4">
+<g id="firefly-antenna-left" data-p="1145 158" data-a="7">
+<path d="M1146 160C1145 147 1141 135 1133 127" fill="none" stroke-width="7"/>
+<circle cx="1130" cy="124" r="11" fill="#fde03c" stroke-width="7"/>
+</g>
+<g id="firefly-antenna-right" data-p="1185 158" data-a="-7">
+<path d="M1185 160C1190 145 1189 131 1182 118" fill="none" stroke-width="7"/>
+<circle cx="1180" cy="114" r="11" fill="#fde03c" stroke-width="7"/>
+</g>
+<path d="M1116 194C1116 166 1137 150 1165 150C1195 150 1215 168 1215 194C1215 220 1194 235 1165 235C1136 235 1116 220 1116 194Z" fill="#bddac0" stroke-width="7"/>
+<g fill="#f9aaa5" stroke="none">
+<ellipse cx="1131" cy="198" rx="10" ry="11"/>
+<circle cx="1189" cy="195" r="11"/>
+</g>
+<g id="firefly-eyes" data-blink="1" data-p="1158 183">
+<g fill="#502713" stroke="none">
+<circle cx="1144" cy="184" r="5"/>
+<circle cx="1171" cy="182" r="5"/>
+</g>
+</g>
+<g id="firefly-mouth" data-p="1158 191" data-a="2">
+<path d="M1151 193C1152 203 1155 210 1160 210C1166 209 1167 200 1166 191L1158 190Z" fill="#8b2e23" stroke-width="4"/>
+<path d="M1155 203C1158 198 1163 198 1165 202C1163 210 1157 210 1155 203Z" fill="#f58b86" stroke="none"/>
+<path d="M1146 190C1147 197 1156 197 1158 189C1161 196 1170 195 1171 188" fill="none" stroke-width="4"/>
+<path d="M1155 184H1160L1158 187Z" fill="#502713" stroke-width="3"/>
+</g>
+</g>
+</g>
+</svg>

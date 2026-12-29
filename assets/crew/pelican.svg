@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="30 129 421 421" fill="#fff4de" stroke="#502713" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+<g id="pelican" data-p="205 420" data-a="3">
+<g id="pelican_accents" data-p="240 215" data-a="2" fill="none">
+<path d="M197 199L215 214M222 168L237 192M276 157L271 184"/>
+</g>
+<g id="pelican_tail" data-p="145 445" data-a="6">
+<path fill="#fbe9a6" d="M160 418C140 420 130 428 128 430C116 410 84 414 83 435C83 449 96 454 107 451C89 460 91 480 110 481C121 482 127 475 131 471C138 480 150 481 165 474"/>
+</g>
+<g id="pelican_leg_left" data-p="166 480" data-a="4">
+<path fill="#f59a35" d="M156 472V494C146 503 138 518 149 522C156 524 161 519 164 517C169 523 183 525 186 517C188 507 180 499 175 494V472"/>
+</g>
+<g id="pelican_leg_right" data-p="221 478" data-a="-4">
+<path fill="#f59a35" d="M211 472V494C202 503 197 518 207 522C214 524 219 519 222 517C228 523 242 524 244 516C246 506 238 499 231 494V472"/>
+</g>
+<g id="pelican_wing_right" data-p="255 425" data-a="-9">
+<path fill="#fbe9a6" d="M250 388C264 412 281 432 306 433C322 434 343 427 344 443C344 456 329 460 317 456C324 469 309 477 296 467C297 482 281 482 275 470C268 481 249 476 249 465"/>
+</g>
+<path fill="#fbe9a6" stroke="none" d="M160 400L195 295H275L262 395L215 440Z"/>
+<path fill="#fbe9a6" d="M166 395C140 405 130 425 132 446C135 474 160 488 194 487C234 486 260 456 262 420C262 404 254 393 257 375"/>
+<g id="pelican_head" data-p="235 365" data-a="4">
+<path fill="#fbe9a6" d="M214 372C228 359 226 344 219 330C211 315 205 303 205 283C205 243 235 218 273 218C314 218 341 246 340 283C339 320 260 340 257 384"/>
+<circle cx="254" cy="295" r="17" fill="#f9b4ac" stroke="none"/>
+<g id="pelican_beak_lower" data-p="287 312" data-a="5">
+<path fill="#f28c28" d="M285 307C271 325 260 352 266 373C288 391 344 395 376 385C393 379 402 366 402 352C362 368 306 344 285 307Z"/>
+</g>
+<g id="pelican_beak_upper" data-p="300 308" data-a="-2">
+<path fill="#f9a03f" d="M285 307C300 311 318 307 328 300C356 312 402 333 402 352C398 365 371 364 350 358C321 349 299 331 285 307Z"/>
+</g>
+<g id="pelican_eyes" data-blink="1" data-p="302 287" fill="#502713" stroke="none">
+<circle cx="289" cy="284" r="7"/>
+<circle cx="316" cy="290" r="7"/>
+</g>
+</g>
+<g id="pelican_wing_left" data-p="205 365" data-a="10">
+<path fill="#fbe9a6" d="M205 312C202 282 194 254 174 240C151 225 120 234 118 262C95 257 76 275 79 296C81 312 93 322 107 324C85 328 73 344 81 361C88 377 105 376 112 374C116 394 144 401 166 394"/>
+<path fill="none" d="M214 372C228 359 226 344 219 330"/>
+</g>
+</g>
+</svg>

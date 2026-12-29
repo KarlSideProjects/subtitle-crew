@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="300 689 336 336" fill="#fff4de" stroke="#502713" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+<g id="crab" data-p="465 910" data-a="3">
+<g id="crabLegsL" data-p="385 940" data-a="4" fill="#ed5145">
+<g id="crabLegL1" data-p="380 920" data-a="5">
+<path d="M388 911C359 898 330 912 330 932C331 948 343 947 349 937C358 926 371 929 386 937Z"/>
+</g>
+<g id="crabLegL2" data-p="382 942" data-a="-5">
+<path d="M379 929C350 933 335 955 342 976C349 989 360 981 361 969C364 957 379 954 397 954Z"/>
+</g>
+<g id="crabLegL3" data-p="396 960" data-a="5">
+<path d="M386 950C372 968 374 991 389 994C402 995 404 982 412 969L411 950Z"/>
+</g>
+</g>
+<g id="crabLegsR" data-p="545 940" data-a="-4" fill="#ed5145">
+<g id="crabLegR1" data-p="550 920" data-a="-5">
+<path d="M540 910C558 900 583 919 582 943C580 962 565 961 562 948C559 936 551 933 538 937Z"/>
+</g>
+<g id="crabLegR2" data-p="546 942" data-a="5">
+<path d="M546 930C568 940 580 967 568 984C558 994 549 986 549 974C547 962 538 957 526 955Z"/>
+</g>
+<g id="crabLegR3" data-p="520 962" data-a="-5">
+<path d="M526 949C537 968 535 994 520 997C506 998 508 981 499 970L501 951Z"/>
+</g>
+</g>
+<g id="crabClawL" data-p="380 890" data-a="7">
+<path fill="#ed5145" d="M364 900C360 887 361 879 366 873C338 870 323 845 329 819C335 794 362 783 377 791C389 797 391 809 389 821C400 805 420 804 427 820C434 842 414 868 388 874L400 890Z"/>
+</g>
+<g id="crabClawR" data-p="550 895" data-a="-7">
+<g id="scissors" data-p="544 795" data-a="4">
+<g id="scissorBladeR" data-p="544 795" data-a="7">
+<path fill="#d9d7d5" stroke-width="7" d="M534 802L584 743Q597 731 609 738Q600 758 550 804L520 825L512 818Z"/>
+<path fill="#b9685a" fill-rule="evenodd" stroke-width="7" d="M517 815C501 811 484 819 485 832C488 847 508 848 517 836C523 829 523 821 517 815ZM506 823C512 825 510 834 503 835C495 836 494 826 499 823Z"/>
+</g>
+<g id="scissorBladeL" data-p="544 795" data-a="-7">
+<path fill="#f0eeeb" stroke-width="7" d="M528 789C521 757 531 731 547 716C555 742 552 772 554 791L563 829L547 834Z"/>
+<circle cx="544" cy="795" r="4" fill="#502713" stroke="none"/>
+</g>
+</g>
+<path fill="#ed5145" d="M530 896L534 884C512 869 507 842 519 829C529 819 545 824 552 838C552 820 568 808 583 817C602 829 606 855 595 874C588 887 577 892 567 893L562 914Z"/>
+</g>
+<g id="crabBody" data-p="465 965" data-a="2">
+<path fill="#ed5145" d="M465 846C518 844 559 875 562 916C563 959 522 982 465 982C408 982 368 957 369 915C371 873 414 848 465 846Z"/>
+<path stroke="none" d="M417 972C421 940 440 926 468 926C494 926 510 943 513 971Q466 984 417 972Z"/>
+<g id="crabCheeks" stroke="none" fill="#ff9d93">
+<circle cx="398" cy="917" r="17"/>
+<circle cx="518" cy="900" r="16"/>
+</g>
+<g id="crabEyes" data-blink="1" data-p="462 876" fill="#502713" stroke="none">
+<circle cx="433" cy="879" r="7"/>
+<circle cx="492" cy="873" r="7"/>
+</g>
+<g id="crabMouth" data-p="464 886" data-a="2" stroke-width="5">
+<path fill="#ff9d93" d="M455 890C454 903 460 911 467 909C475 907 476 897 474 887L464 889Z"/>
+<path fill="none" d="M446 885C447 894 462 895 464 883C468 892 481 890 481 880"/>
+<path fill="#502713" d="M459 878L468 877L464 883Z"/>
+</g>
+</g>
+</g>
+</svg>

@@ -26,6 +26,7 @@ pub(super) struct Flow {
     expanded: bool,
     selected: Option<usize>,
     route_selected: Option<usize>,
+    route_preview: (u64, Option<std::time::Instant>),
     method_tab: methods::Tab,
     pub(super) smart: subtitle_crew::smart::Progress,
     pub(super) translation_counts: Option<(usize, usize, usize, usize)>,
@@ -386,6 +387,21 @@ fn route_live_station(step: usize, needs_final_review: bool, reviewing: bool) ->
     }
 }
 
+fn station_is_working(station: usize, working: Option<usize>, status: &str) -> bool {
+    working == Some(station) && matches!(status, "目前" | "進行中")
+}
+
+#[test]
+fn station_motion_follows_work_and_keeps_other_statuses_still() {
+    assert!(station_is_working(0, Some(0), "進行中"));
+    assert!(station_is_working(2, Some(2), "目前"));
+    assert!(!station_is_working(2, None, "目前"));
+    assert!(!station_is_working(2, Some(3), "目前"));
+    for status in ["完成", "略過", "系統錯誤", "已停止"] {
+        assert!(!station_is_working(2, Some(2), status));
+    }
+}
+
 #[test]
 fn name_skip_matches_station_status() {
     assert!(names_station_skipped(true, false, 1, 0, false));
@@ -578,6 +594,16 @@ fn flow_motion(busy: bool, stopping: bool, stopped: bool) -> bool {
     busy && !stopping && !stopped
 }
 
+fn workbench_character(node: usize, final_node: usize, needs_final_review: bool) -> usize {
+    if node != final_node {
+        node
+    } else if needs_final_review {
+        5
+    } else {
+        6
+    }
+}
+
 impl Studio {
     pub(super) fn review_system_error(&self) -> bool {
         let flow = &self.flow;
@@ -707,12 +733,11 @@ impl Studio {
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
         let all_passed = step == 6 && new_case && self.all_translations_passed();
-        let active = (self.starting || self.cancel.is_some())
-            && !f.stopped
-            && !self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let active = (self.starting || self.cancel.is_some()) && !f.stopped && !stopping;
         let live = route_live_station(
             step,
             new_case && !saved && !all_passed,
@@ -786,10 +811,6 @@ impl Studio {
                 "確認後可另存字幕副本。",
             ];
         }
-        let stopping = self
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed));
         let show_message = !active
             && !stopping
             && !f.stopped
@@ -952,6 +973,23 @@ impl Studio {
                 panel
             };
         }
+        let working = if loading.is_some() && !stopping {
+            Some(0)
+        } else {
+            f.last_station.filter(|&station| active && station == live)
+        };
+        let can_preview = !active
+            && !stopping
+            && !f.stopped
+            && loading.is_none()
+            && f.dialog.is_none()
+            && f.error.is_none()
+            && !review_failed
+            && !review_incomplete;
+        let preview = f.route_preview.1.and_then(|started| {
+            (can_preview && started.elapsed() < gui_cat::STATION_DURATION)
+                .then_some(f.route_preview.0)
+        });
         let sidebar = div()
             .id("route_stations")
             .w(px(150.))
@@ -1046,6 +1084,7 @@ impl Studio {
                 } else {
                     "待處理"
                 };
+                let checked = matches!(value, "完成" | "已檢查");
                 div()
                     .id(("route_station", i))
                     .flex_shrink_0()
@@ -1054,8 +1093,8 @@ impl Studio {
                         row.child(
                             div()
                                 .absolute()
-                                .left(px(19.))
-                                .top(px(30.))
+                                .left(px(25.))
+                                .top(px(46.))
                                 .bottom(px(-8.))
                                 .w(px(2.))
                                 .bg(rgb(0xead9c8)),
@@ -1068,47 +1107,68 @@ impl Studio {
                     .bg(rgb(if i == selected { 0xffeee3 } else { 0xfffdf9 }))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            .absolute()
+                            .left(px(5.))
+                            .top(px(6.))
+                            .child(gui_cat::station_character(
+                                i,
+                                px(42.),
+                                station_is_working(i, working, value),
+                                preview.filter(|_| f.route_selected == Some(i)),
+                            ))
                             .child(
                                 div()
-                                    .size(px(24.))
+                                    .absolute()
+                                    .bottom(px(0.))
+                                    .right(px(0.))
+                                    .size(px(14.))
                                     .rounded_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(rgb(if i == live {
-                                        0xad452a
-                                    } else if complete {
+                                    .bg(rgb(if checked {
                                         0xd5efe5
+                                    } else if i == live {
+                                        0xad452a
                                     } else {
                                         0xf0e1cf
                                     }))
-                                    .text_color(rgb(if i == live { 0xffffff } else { 0x59443a }))
-                                    .text_xs()
-                                    .child(if complete {
+                                    .text_color(rgb(if i == live && !checked {
+                                        0xffffff
+                                    } else {
+                                        0x59443a
+                                    }))
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .child(if checked {
                                         "✓".to_string()
                                     } else {
                                         (i + 1).to_string()
                                     }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(title),
                             ),
                     )
                     .child(
                         div()
-                            .pl(px(32.))
+                            .pl(px(44.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .pl(px(44.))
                             .text_xs()
                             .text_color(rgb(0x806d62))
                             .child(value),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.flow.route_selected = Some(i);
+                        let (sequence, started) = &mut this.flow.route_preview;
+                        *sequence = sequence.wrapping_add(1);
+                        *started = can_preview.then(std::time::Instant::now);
                         this.show_flow_details = true;
                         #[cfg(test)]
                         if smoke_endpoint().is_some() {
@@ -1440,7 +1500,7 @@ impl Studio {
         let v11 = route.smart;
         let loaded = !self.no_file && n > 0;
         let translated = loaded && pending == 0;
-        let scan_done = loaded && (!names || p.glossary.complete);
+        let scan_done = loaded && names && p.glossary.complete;
         let review_done = translated
             && !route.review_off
             && !active
@@ -1577,6 +1637,8 @@ impl Studio {
             ]
         };
         let step_names: Vec<&str> = steps.iter().map(|step| step.0).collect();
+        let last_node = steps.len() - 1;
+        let needs_final_review = p.original_baseline.is_some() && !saved && !all_passed;
         let running = active || f.dialog.is_some();
         let show_message = !running
             && !f.stopped
@@ -1667,8 +1729,10 @@ impl Studio {
                     )
                     .children(steps.into_iter().enumerate().map(
                         |(i, (title, value, complete, _))| {
-                            let busy = running && i == step;
+                            let station = if i == last_node { 5 } else { i };
+                            let busy = running && station == step && value != "略過";
                             let moving = flow_motion(busy, stopping, f.stopped);
+                            let complete = complete && value != "待人工確認";
                             let color = if i == 3 && review_incomplete && !busy {
                                 0xc78335
                             } else if busy {
@@ -1744,26 +1808,42 @@ impl Studio {
                                                             |halo, t| halo.opacity(0.25 + 0.5 * (t * std::f32::consts::PI).sin()),
                                                         )
                                                 }))
-                                                .child(div()
-                                                .size(px(36.))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(rgb(color))
-                                                .text_color(rgb(if busy || complete {
-                                                    0xfffdf9
-                                                } else {
-                                                    0x432d26
-                                                }))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .child(if busy {
-                                                    "…".to_string()
-                                                } else if complete {
-                                                    "✓".to_string()
-                                                } else {
-                                                    (i + 1).to_string()
-                                                })
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .size(px(36.))
+                                                        .rounded_full()
+                                                        .bg(rgb(0xfffdf9))
+                                                        .child(gui_cat::station_character(
+                                                            workbench_character(i, last_node, needs_final_review),
+                                                            px(36.),
+                                                            moving,
+                                                            None,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom(px(0.))
+                                                                .right(px(0.))
+                                                                .size(px(14.))
+                                                                .rounded_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .bg(rgb(color))
+                                                                .text_color(rgb(if busy || complete {
+                                                                    0xfffdf9
+                                                                } else {
+                                                                    0x432d26
+                                                                }))
+                                                                .text_size(px(10.))
+                                                                .line_height(px(12.))
+                                                                .child(if complete && !busy {
+                                                                    "✓".to_string()
+                                                                } else {
+                                                                    (i + 1).to_string()
+                                                                }),
+                                                        ),
                                                 )
                                         )
                                         .child(
@@ -1997,6 +2077,15 @@ mod tests {
         assert_eq!(branch_status(true, 0, 0), "未派工");
         assert_eq!(branch_status(false, 0, 0), "等待");
         assert_eq!(branch_status(true, 1, 2), "1/2");
+    }
+
+    #[test]
+    fn workbench_character_follows_short_and_legacy_routes() {
+        assert_eq!(workbench_character(3, 4, true), 3);
+        assert_eq!(workbench_character(4, 4, true), 5);
+        assert_eq!(workbench_character(4, 4, false), 6);
+        assert_eq!(workbench_character(4, 5, false), 4);
+        assert_eq!(workbench_character(5, 5, false), 6);
     }
 
     #[test]

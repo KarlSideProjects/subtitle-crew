@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="689 637 368 368" fill="#fff4de" stroke="#502713" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+<g id="owl" data-p="878 900" data-a="3">
+<g id="owlBody" data-p="875 889" data-a="0">
+<ellipse cx="875" cy="867" rx="132" ry="103" fill="#d7b3cc"/>
+<g id="owlFoot0" data-p="818 961" data-a="4">
+<ellipse cx="818" cy="965" rx="28" ry="16" fill="#ffd64b"/>
+</g>
+<g id="owlFoot1" data-p="925 961" data-a="4">
+<ellipse cx="925" cy="965" rx="28" ry="16" fill="#ffd64b"/>
+</g>
+</g>
+<g id="owlHead" data-p="866 820" data-a="-7">
+<path d="M752 747Q733 690 792 708Q831 664 904 682Q965 630 954 708C1050 812 991 886 866 884Q678 892 752 747Z" fill="#dfbfd8"/>
+<circle cx="832" cy="803" r="68" fill="#fff3e3"/>
+<circle cx="928" cy="789" r="68" fill="#fff3e3"/>
+<path d="M830 797l20 6 -16 10" fill="none"/>
+<circle cx="933" cy="790" r="12" fill="#512410"/>
+<g id="beak" data-p="882 808" data-a="6">
+<path d="M867 802Q886 787 902 805L883 827Z" fill="#ffcf45"/>
+</g>
+<circle cx="802" cy="825" r="12" fill="#ffafa6" stroke="none"/>
+</g>
+<g id="owlWing" data-p="994 861" data-a="11">
+<path d="M1007 878L976 840" fill="#ffc93c" stroke-width="20"/>
+<g id="glass" data-p="939 778" data-a="6">
+<circle cx="939" cy="778" r="66" fill="none" stroke-width="22"/>
+<circle cx="939" cy="778" r="66" fill="none" stroke="#ffe158" stroke-width="11"/>
+<circle cx="939" cy="778" r="55" fill="#fff9f230"/>
+<path d="M905 761q10 -21 32 -19" fill="none" stroke="white"/>
+</g>
+<circle cx="996" cy="854" r="19" fill="#d4acca"/>
+</g>
+<g id="owlLeft" data-p="760 848" data-a="-6">
+<circle cx="761" cy="857" r="27" fill="#d4acca"/>
+</g>
+</g>
+</svg>

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>字幕小隊動畫圖集</title>
+<style>
+  body { margin: 24px; background: #fff8e9; color: #502713; font: 16px system-ui, sans-serif; }
+  canvas {
+    display: block;
+    background: conic-gradient(#efdcc4 25%, #fffaf1 0 50%, #efdcc4 0 75%, #fffaf1 0) 0 0 / 16px 16px;
+  }
+  #preview { max-width: 100%; height: auto; }
+  .atlas { margin-top: 16px; overflow: auto; max-height: 65vh; }
+  a, button { margin-inline-end: 12px; }
+</style>
+<h1>字幕小隊動畫圖集</h1>
+<p id="status" role="status">正在繪製角色動畫…</p>
+<canvas id="preview" width="672" height="96" aria-label="鵜鶘、刺蝟、螃蟹、橘貓、貓頭鷹、松鼠與螢火蟲的動畫預覽"></canvas>
+<p><button id="play" type="button" disabled>暫停預覽</button><a id="download" download="stations.png" hidden>下載 stations.png</a></p>
+<div class="atlas"><canvas id="sheet" width="3456" height="672" aria-label="36 格、7 列動畫圖集"></canvas></div>
+<script type="module">
+  const names = ['pelican', 'hedgehog', 'crab', 'cat', 'owl', 'squirrel', 'firefly'];
+  const size = 96;
+  const frames = 36;
+  const fps = 15;
+  const sheet = document.querySelector('#sheet');
+  const atlas = sheet.getContext('2d', { willReadFrequently: true });
+  const preview = document.querySelector('#preview').getContext('2d');
+  const status = document.querySelector('#status');
+  const play = document.querySelector('#play');
+  const download = document.querySelector('#download');
+  const serializer = new XMLSerializer();
+  const emphasis = new Set(['hedgehog_arm', 'cat-arm-left', 'cat-arm-right', 'scissorBladeL', 'scissorBladeR']);
+
+  async function renderRow(name, row) {
+    const response = await fetch(name + '.svg');
+    if (!response.ok) throw new Error(name + '.svg 無法讀取（HTTP ' + response.status + '）');
+    const svg = new DOMParser().parseFromString(await response.text(), 'image/svg+xml').documentElement;
+    if (svg.localName !== 'svg' || !svg.hasAttribute('viewBox')) throw new Error(name + '.svg 缺少有效的 SVG 或 viewBox');
+    svg.setAttribute('width', size);
+    svg.setAttribute('height', size);
+
+    const parts = [...svg.querySelectorAll('[data-p]')].map(node => ({
+      node,
+      pivot: node.dataset.p.trim().split(/[ ,]+/).map(Number),
+      angle: Number(node.dataset.a ?? 0),
+      original: node.getAttribute('transform') ?? '',
+    }));
+    if (!parts.some(part => part.angle !== 0)) throw new Error(name + '.svg 缺少會動的圖層');
+
+    for (let frame = 0; frame < frames; frame++) {
+      // 首格保留原始姿勢。動作幅度在一輪的首尾回到零。
+      if (frame > 0) {
+        const t = frame * 2 * Math.PI / frames;
+        const power = 1.18 * Math.min(1, Math.sin(t / 2) * 3);
+        const wave = Math.sin(t * 2 + row * .9);
+        const blink = Math.cos(t + row + 1) > .989;
+        for (const { node, pivot: [x, y], angle, original } of parts) {
+          const a = angle * power * wave * (emphasis.has(node.id) ? 1.7 : 1);
+          let motion = 'rotate(' + a + ' ' + x + ' ' + y + ')';
+          if (node.hasAttribute('data-blink') && blink) {
+            motion = 'translate(0 ' + y + ') scale(1 .13) translate(0 ' + (-y) + ')';
+          }
+          if (node.id === 'squirrelArm') {
+            motion = 'translate(' + (-12 * power * wave) + ' ' + (-18 * power * wave) + ') ' + motion;
+          }
+          if (node.id === 'firefly') {
+            motion = 'translate(' + (25 * power * Math.sin(t)) + ' ' + (29 * power * Math.cos(t)) + ') ' + motion;
+          }
+          if (node.id === 'firefly-glow') node.style.opacity = 1 - .4 * power * (1 - wave);
+          node.setAttribute('transform', motion + ' ' + original);
+        }
+      }
+
+      const source = new Blob([serializer.serializeToString(svg)], { type: 'image/svg+xml' });
+      const url = URL.createObjectURL(source);
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        atlas.drawImage(image, frame * size, row * size, size, size);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+
+  function checkSheet() {
+    const { width, height } = sheet;
+    if (width !== frames * size || height !== names.length * size) throw new Error('圖集尺寸錯誤');
+    const { data } = atlas.getImageData(0, 0, width, height);
+    for (let row = 0; row < names.length; row++) {
+      let moved = false;
+      for (let frame = 0; frame < frames; frame++) {
+        let hasArt = false;
+        let hasTransparency = false;
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const idle = ((row * size + y) * width + x) * 4 + 3;
+            const alpha = data[idle + frame * size * 4];
+            if (alpha && (x === 0 || y === 0 || x === size - 1 || y === size - 1)) {
+              throw new Error(names[row] + " 第 " + frame + " 格碰到邊界");
+            }
+            hasArt ||= alpha === 255;
+            hasTransparency ||= alpha === 0;
+            moved ||= alpha !== data[idle];
+          }
+        }
+        if (!hasArt || !hasTransparency) throw new Error(names[row] + ' 第 ' + frame + ' 格缺少圖案或透明背景');
+      }
+      if (!moved) throw new Error(names[row] + ' 的畫面沒有動作');
+    }
+  }
+
+  function previewFrame(frame) {
+    preview.clearRect(0, 0, preview.canvas.width, size);
+    for (let row = 0; row < names.length; row++) {
+      preview.drawImage(sheet, frame * size, row * size, size, size, row * size, 0, size, size);
+    }
+  }
+
+  try {
+    await Promise.all(names.map(renderRow));
+    checkSheet();
+    const png = await new Promise(resolve => sheet.toBlob(resolve));
+    if (!png) throw new Error('無法建立 PNG');
+    download.href = URL.createObjectURL(png);
+    download.hidden = false;
+
+    let animation;
+    let start = performance.now();
+    let playing = true;
+    function tick(now) {
+      previewFrame(Math.floor(Math.max(0, now - start) * fps / 1000) % frames);
+      animation = requestAnimationFrame(tick);
+    }
+    previewFrame(0);
+    animation = requestAnimationFrame(tick);
+    play.disabled = false;
+    play.onclick = () => {
+      playing = !playing;
+      play.textContent = playing ? '暫停預覽' : '播放預覽';
+      if (playing) {
+        start = performance.now();
+        animation = requestAnimationFrame(tick);
+      } else {
+        cancelAnimationFrame(animation);
+      }
+    };
+    status.textContent = '圖集完成。每格 96 × 96 像素，預覽每秒 15 格。';
+    document.title = 'ready';
+  } catch (error) {
+    status.textContent = '產生圖集失敗。' + error.message;
+    document.title = 'error';
+    console.error(error);
+  }
+</script>
+</html>

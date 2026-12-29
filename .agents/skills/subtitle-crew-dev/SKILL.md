@@ -1,6 +1,6 @@
 ---
 name: subtitle-crew-dev
-description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌與本機模型驗收。
+description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、小隊角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌與本機模型驗收。
 ---
 
 # 字幕小隊開發
@@ -15,6 +15,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 - **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。只有完全沒有內嵌字幕才列音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。相容 AMD 環境以 `COHERE_EXPECT_DEVICE=rocm` 驗證。裝置取自計算測試及辨識結果，禁止只按顯卡名稱標記加速。NVIDIA 環境分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。使用者未主動查詢，不得送出檔名。
+- **小夥伴、分層 SVG、動畫原型與圖集**　先讀[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)。全隊共用的新動作先用現行橘貓驗證，再擴充和複審全隊。分開回報原型、美術審查與正式介面接線結果。
 - **缺譯、續跑、跨片或片介比較**　讀[跨片對照](references/跨片對照.md)和 README「評分與版本選擇」。
 - **第十一版、抽樣、調參、早停、平行驗收**　讀[校訂驗收](references/校訂驗收.md)和對應驗收段落。
 - **錯譯、重播、防護**　按主題與輪次讀[回歸案例](references/回歸案例.md)和 docs/experiments/README.md。新案例記入相關參考文件。

@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小隊動作預覽｜字幕小隊</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f8f1e5;
+      --panel: #fffaf2;
+      --ink: #4b2b20;
+      --muted: #765546;
+      --accent: #923b2e;
+      --edge: #dfcbb8;
+      --selected: #f5e0d3;
+      font: 16px/1.5 system-ui, "Noto Sans TC", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: radial-gradient(ellipse at 25% 0%, #fffaf2, transparent 72%), var(--paper);
+    }
+    main { width: min(1136px, calc(100% - 64px)); margin: auto; padding: 26px 0 24px; }
+    h1, h2, p { margin: 0; }
+    h1 { font: 700 clamp(1.9rem, 4vw, 2.65rem)/1.15 "Noto Serif TC", "Songti TC", serif; }
+    h2 { font-size: 1rem; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; }
+    button:disabled, input:disabled { cursor: default; opacity: .55; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    input { accent-color: var(--accent); }
+    [hidden] { display: none !important; }
+
+    .heading {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 12px;
+    }
+    .identity { margin-bottom: 3px; color: var(--accent); font-size: .8rem; font-weight: 700; }
+    .timing { color: var(--muted); font-size: .8rem; white-space: nowrap; }
+
+    .crew { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+    .crew-member {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+      column-gap: 6px;
+      min-height: 49px;
+      padding: 5px 10px;
+      border: 1px solid var(--edge);
+      border-radius: 11px;
+      background: var(--panel);
+      text-align: left;
+    }
+    .crew-member strong { font-size: .83rem; }
+    .crew-member-label { display: grid; gap: 1px; }
+    .crew-member-station { color: var(--muted); font-size: .72rem; }
+    .crew-member-art { width: 32px; height: 32px; }
+    .crew-member[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--selected);
+      box-shadow: inset 0 -3px var(--accent);
+    }
+    .crew-member:hover:not(:disabled) { border-color: var(--accent); }
+
+    .viewer {
+      overflow: hidden;
+      border: 1px solid var(--edge);
+      border-radius: 24px;
+      background: var(--panel);
+      box-shadow: 0 12px 32px #542b1710;
+    }
+    .previews {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) clamp(216px, 26%, 268px);
+    }
+    .stage {
+      position: relative;
+      isolation: isolate;
+      display: grid;
+      place-items: center;
+      height: clamp(260px, 43vh, 345px);
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 50% 55%, #f7d6a7 0, #f9e5c8 36%, transparent 71%),
+        #fbefda;
+    }
+    .stage::before {
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      background: radial-gradient(#b0876a52 1px, transparent 1.5px) 0 0 / 16px 16px;
+      mask-image: radial-gradient(ellipse at center, transparent 24%, #000 100%);
+      content: "";
+    }
+    .stage::after {
+      position: absolute;
+      z-index: -1;
+      top: 49%;
+      left: 50%;
+      width: min(62%, 275px);
+      aspect-ratio: 1;
+      transform: translate(-50%, -51%);
+      border: 1px solid #c9967248;
+      border-radius: 50%;
+      box-shadow: 0 0 0 16px #faf0dc5c;
+      content: "";
+    }
+    .stage-label { position: absolute; top: 16px; right: 19px; left: 19px; }
+    .stage-label p { margin-top: 2px; color: var(--muted); font-size: .8rem; }
+    .hero-art { width: min(100%, clamp(300px, 53vh, 420px)); aspect-ratio: 1; transform: translateY(-7%); }
+
+    .actual { padding: 16px; border-left: 1px solid var(--edge); }
+    .samples { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
+    figure { display: grid; justify-items: center; gap: 5px; margin: 0; min-width: 0; }
+    figcaption { color: var(--muted); font-size: .75rem; }
+    .patch {
+      position: relative;
+      display: grid;
+      place-items: center;
+      width: 100%;
+      min-height: 62px;
+      border: 1px solid var(--edge);
+      border-radius: 12px;
+      background: #f9f0e2;
+    }
+    .actual-36, .actual-42 { display: block; }
+    .actual-36 { width: 36px; height: 36px; }
+    .actual-42 { width: 42px; height: 42px; }
+    .station {
+      grid-column: 1 / -1;
+      margin-top: 5px;
+      padding-top: 10px;
+      border-top: 1px solid var(--edge);
+    }
+    .station .patch { min-height: 66px; background: #fff6e9; }
+    .station-icon { position: relative; }
+    .station-number {
+      position: absolute;
+      right: -3px;
+      bottom: -2px;
+      display: grid;
+      place-items: center;
+      width: 16px;
+      height: 16px;
+      border: 1px solid #fff7e7;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fffaf2;
+      font-size: .65rem;
+      font-weight: 700;
+    }
+
+    .controls {
+      display: grid;
+      grid-template-columns: auto minmax(100px, 1fr) auto;
+      align-items: center;
+      gap: 16px;
+      padding: 11px 15px;
+      border-top: 1px solid var(--edge);
+    }
+    .transport, .timeline, .sequence { display: flex; align-items: center; gap: 6px; }
+    .transport button {
+      min-width: 40px;
+      min-height: 40px;
+      padding: 0 8px;
+      border: 1px solid var(--edge);
+      border-radius: 9px;
+      background: #fff;
+      font-size: .8rem;
+      font-weight: 700;
+    }
+    .transport button:hover:not(:disabled) { border-color: var(--accent); }
+    #play { min-width: 72px; padding: 0 10px; background: var(--accent); color: #fffaf2; border-color: var(--accent); }
+    #play:hover:not(:disabled) { background: #763024; }
+    .timeline { gap: 10px; min-width: 0; }
+    .timeline input { width: 100%; min-width: 0; margin: 0; }
+    .timeline input, .sequence { min-height: 40px; }
+    .timeline output { font-size: .78rem; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .sequence { font-size: .82rem; white-space: nowrap; cursor: pointer; }
+    .sequence input { width: 16px; height: 16px; margin: 0; }
+    #loading { padding: 10px 15px; border-top: 1px solid var(--edge); font-size: .85rem; }
+
+    .actions-heading { margin: 14px 0 7px; }
+    .actions { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+    .action {
+      display: grid;
+      justify-items: center;
+      padding: 3px 5px 7px;
+      border: 1px solid var(--edge);
+      border-radius: 13px;
+      background: var(--panel);
+      font-size: .83rem;
+      font-weight: 650;
+    }
+    .action[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--selected);
+      box-shadow: inset 0 -3px var(--accent);
+    }
+    .action:hover:not(:disabled) { border-color: var(--accent); }
+    .thumbnail { width: min(100%, 90px); height: 61px; }
+
+    @media (min-width: 581px) and (max-height: 680px) {
+      main { padding: 18px 0 12px; }
+    }
+    @media (max-width: 850px) {
+      .crew-member { grid-template-columns: minmax(0, 1fr); }
+      .crew-member-art { display: none; }
+    }
+    @media (max-width: 760px) {
+      main { width: calc(100% - 32px); padding-top: 16px; }
+      .transport { flex-wrap: wrap; }
+      .controls { column-gap: 10px; }
+    }
+    @media (max-width: 580px) {
+      .heading { flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+      .crew { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+      .crew-member { padding-inline: 6px; }
+      .previews { grid-template-columns: 1fr; }
+      .stage { grid-template: minmax(0, 1fr) / minmax(0, 1fr); height: 275px; }
+      .hero-art { width: min(100%, 296px); transform: translateY(9%); }
+      .actual { padding: 12px; border-left: 0; border-top: 1px solid var(--edge); }
+      .samples { grid-template-columns: .85fr .85fr 1.3fr; margin-top: 8px; }
+      .station { grid-column: auto; margin: 0; padding: 0; border: 0; }
+      .station .patch { min-height: 62px; }
+      .controls { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; padding: 8px 12px; }
+      .timeline { grid-column: 1 / -1; grid-row: 2; }
+      .actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .thumbnail { height: 49px; }
+    }
+    @media (max-width: 340px) {
+      .controls { grid-template-columns: 1fr; }
+      .sequence { min-height: 36px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="heading">
+      <div>
+        <p class="identity" id="identity">字幕小隊 · 第 3 站 · 分批初譯</p>
+        <h1 id="character-title">橘貓的動作預覽</h1>
+      </div>
+      <p class="timing">每段 2.4 秒 · 每秒 15 格</p>
+    </header>
+
+    <div class="crew" id="crew" role="group" aria-label="選擇工作站角色"></div>
+    <section class="viewer" aria-label="角色與播放控制">
+      <div class="previews">
+        <div class="stage">
+          <div id="hero" class="hero-art" aria-hidden="true"></div>
+          <div class="stage-label" aria-live="polite">
+            <h2 id="current-action">工作</h2>
+            <p id="work-detail">左右輪流舉牌。</p>
+            <p id="mode">循環播放</p>
+          </div>
+        </div>
+        <section class="actual" aria-labelledby="actual-heading">
+          <h2 id="actual-heading">實際尺寸</h2>
+          <div class="samples">
+            <figure>
+              <div class="patch"><div id="small" class="actual-36" aria-hidden="true"></div></div>
+              <figcaption>36 像素</figcaption>
+            </figure>
+            <figure>
+              <div class="patch"><div id="large" class="actual-42" aria-hidden="true"></div></div>
+              <figcaption>42 像素</figcaption>
+            </figure>
+            <figure class="station">
+              <div class="patch">
+                <div class="station-icon">
+                  <div id="station" class="actual-42" aria-hidden="true"></div>
+                  <span id="station-number" class="station-number" aria-hidden="true">3</span>
+                </div>
+              </div>
+              <figcaption id="station-caption">右下角站號 · 第 3 站</figcaption>
+            </figure>
+          </div>
+        </section>
+      </div>
+      <div class="controls">
+        <div class="transport" role="group" aria-label="播放與逐格">
+          <button id="previous" type="button" disabled>上一格</button>
+          <button id="play" type="button" disabled>播放</button>
+          <button id="next" type="button" disabled>下一格</button>
+        </div>
+        <div class="timeline">
+          <input id="timeline" type="range" min="0" max="35" value="0" aria-label="播放進度" aria-valuetext="第 1 格，共 36 格" disabled>
+          <output id="frame" for="timeline" aria-live="off">1 / 36 格</output>
+        </div>
+        <label class="sequence"><input id="sequence" type="checkbox" disabled> 連播七個動作</label>
+      </div>
+      <p id="loading" role="status">正在載入橘貓的動作…</p>
+    </section>
+
+    <h2 id="actions-heading" class="actions-heading">動作</h2>
+    <div class="actions" id="actions" role="group" aria-labelledby="actions-heading"></div>
+  </main>
+  <script src="poses.js"></script>
+  <script type="module">
+    const names = ['pelican', 'crab', 'cat', 'owl', 'hedgehog', 'squirrel', 'firefly'];
+    async function source(name) { return (await fetch(name + '.svg')).text(); }
+
+    const crew = {
+      pelican: { label: '鵜鶘', station: '讀取字幕', work: '張嘴拍翅。' },
+      crab: { label: '螃蟹', station: '整理名詞', work: '開合剪刀。' },
+      cat: { label: '橘貓', station: '分批初譯', work: '左右輪流舉牌。' },
+      owl: { label: '貓頭鷹', station: '審校複核', work: '移動放大鏡。' },
+      hedgehog: { label: '刺蝟', station: '技術全檢', work: '揮動梳子，紙張跟著晃動。' },
+      squirrel: { label: '松鼠', station: '集中終審', work: '把字幕紙放入橡實罐。' },
+      firefly: { label: '螢火蟲', station: '匯出副本', work: '邊飛舞邊揮旗。' },
+    };
+    const actions = [
+      { id: 'idle', label: '待機', thumbnail: .28, loop: true },
+      { id: 'start', label: '開始', thumbnail: .48 },
+      { id: 'work', label: '工作', thumbnail: .5, loop: true },
+      { id: 'wait', label: '等待', thumbnail: .56, loop: true },
+      { id: 'retry', label: '重試', thumbnail: 1 },
+      { id: 'done', label: '完成', thumbnail: .64 },
+      { id: 'error', label: '錯誤', thumbnail: .8 },
+    ];
+    const frames = 36;
+    const fps = 15;
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    const byId = id => document.getElementById(id);
+    const previous = byId('previous');
+    const play = byId('play');
+    const next = byId('next');
+    const timeline = byId('timeline');
+    const sequence = byId('sequence');
+    const output = byId('frame');
+    const loading = byId('loading');
+    let name = 'cat';
+    let previews = [];
+    let selected = actions.findIndex(action => action.id === 'work');
+    let frame = 0;
+    let playing = false;
+    let request;
+    let startedAt;
+
+    function placeArt(host, template) {
+      const root = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
+      const svg = document.importNode(template, true);
+      svg.setAttribute('width', '100%');
+      svg.setAttribute('height', '100%');
+      svg.style.display = 'block';
+      root.replaceChildren(svg);
+      return svg;
+    }
+
+    try {
+      if (typeof pose !== 'function') throw new Error('動作程式無法載入');
+      const templates = await Promise.allSettled(names.map(async name => {
+        const template = new DOMParser().parseFromString(await source(name), 'image/svg+xml').documentElement;
+        if (template.localName !== 'svg' || !template.hasAttribute('viewBox')) throw new Error('角色圖檔無法載入');
+        return template;
+      }));
+      const crewButtons = names.map((name, index) => {
+        const button = document.createElement('button');
+        const art = document.createElement('span');
+        const copy = document.createElement('span');
+        const label = document.createElement('strong');
+        const station = document.createElement('span');
+        button.type = 'button';
+        button.className = 'crew-member';
+        button.setAttribute('aria-pressed', 'false');
+        art.className = 'crew-member-art';
+        art.setAttribute('aria-hidden', 'true');
+        if (templates[index].value) placeArt(art, templates[index].value);
+        copy.className = 'crew-member-label';
+        station.className = 'crew-member-station';
+        label.textContent = (index + 1) + ' ' + crew[name].label;
+        station.textContent = crew[name].station;
+        copy.append(label, station);
+        button.append(art, copy);
+        button.onclick = () => chooseCrew(index);
+        return button;
+      });
+      byId('crew').append(...crewButtons);
+
+      const buttons = actions.map(action => {
+        const button = document.createElement('button');
+        const art = document.createElement('span');
+        button.type = 'button';
+        button.className = 'action';
+        art.className = 'thumbnail';
+        art.setAttribute('aria-hidden', 'true');
+        button.append(art, action.label);
+        return button;
+      });
+
+      function chooseCrew(index) {
+        const nextName = names[index];
+        const { label, station, work } = crew[nextName];
+        const template = templates[index].value;
+        if (!template) {
+          loading.textContent = '無法載入' + label + '的圖檔，仍可選擇其他角色。';
+          loading.hidden = false;
+          return;
+        }
+        loading.hidden = true;
+        if (previews.length && nextName === name) return;
+        const resume = previews.length ? playing : !reducedMotion.matches;
+        setPlaying(false);
+        name = nextName;
+        previews = ['hero', 'small', 'large', 'station'].map(id => placeArt(byId(id), template));
+        for (const [i, action] of actions.entries()) {
+          pose(placeArt(buttons[i].firstElementChild, template), name, action.id, action.thumbnail);
+        }
+        byId('identity').textContent = '字幕小隊 · 第 ' + (index + 1) + ' 站 · ' + station;
+        byId('character-title').textContent = label + '的動作預覽';
+        byId('work-detail').textContent = work;
+        byId('station-number').textContent = index + 1;
+        byId('station-caption').textContent = '右下角站號 · 第 ' + (index + 1) + ' 站';
+        crewButtons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+        if (!buttons[0].isConnected) byId('actions').append(...buttons);
+        for (const control of [previous, play, next, timeline, sequence]) control.disabled = false;
+        select(selected);
+        if (resume) {
+          setPlaying(true);
+        } else {
+          const action = actions[selected];
+          showFrame(Math.min(frames - 1, Math.round(action.thumbnail * (action.loop ? frames : frames - 1))));
+        }
+      }
+
+      function showFrame(index) {
+        frame = index;
+        const action = actions[selected];
+        const progress = frame / (action.loop ? frames : frames - 1);
+        for (const svg of previews) pose(svg, name, action.id, progress);
+        timeline.value = frame;
+        timeline.setAttribute('aria-valuetext', '第 ' + (frame + 1) + ' 格，共 ' + frames + ' 格');
+        output.value = (frame + 1) + ' / ' + frames + ' 格';
+      }
+
+      function select(index) {
+        selected = index;
+        const action = actions[selected];
+        byId('current-action').textContent = action.label;
+        byId('work-detail').hidden = action.id !== 'work';
+        byId('mode').textContent = sequence.checked ? '依序連播' : action.loop ? '循環播放' : '播完停在末格';
+        buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === selected)));
+        showFrame(0);
+        startedAt = performance.now();
+      }
+
+      function setPlaying(value) {
+        cancelAnimationFrame(request);
+        playing = value;
+        play.textContent = playing ? '暫停' : '播放';
+        if (playing) {
+          startedAt = performance.now() - frame * 1000 / fps;
+          request = requestAnimationFrame(tick);
+        }
+      }
+
+      function tick(now) {
+        const elapsed = Math.max(0, Math.floor((now - startedAt) * fps / 1000));
+        if (elapsed >= frames && sequence.checked) {
+          select((selected + 1) % actions.length);
+        } else if (elapsed >= frames && !actions[selected].loop) {
+          showFrame(frames - 1);
+          setPlaying(false);
+          return;
+        } else if (elapsed % frames !== frame) {
+          showFrame(elapsed % frames);
+        }
+        request = requestAnimationFrame(tick);
+      }
+
+      function seek(index) {
+        setPlaying(false);
+        showFrame(Math.min(frames - 1, Math.max(0, index)));
+      }
+
+      for (const [i, button] of buttons.entries()) {
+        button.onclick = () => {
+          select(i);
+          setPlaying(true);
+        };
+      }
+      previous.onclick = () => seek(frame - 1);
+      next.onclick = () => seek(frame + 1);
+      timeline.oninput = () => seek(timeline.valueAsNumber);
+      sequence.onchange = () => {
+        byId('mode').textContent = sequence.checked ? '依序連播' : actions[selected].loop ? '循環播放' : '播完停在末格';
+        if (sequence.checked && !playing) setPlaying(true);
+      };
+      play.onclick = () => {
+        if (!playing && frame === frames - 1) showFrame(0);
+        setPlaying(!playing);
+      };
+
+      chooseCrew(names.indexOf(name));
+    } catch (error) {
+      loading.textContent = '無法載入動作預覽。請透過本機伺服器開啟，並確認角色圖檔及動作程式可讀取。';
+      console.error(error);
+    }
+  </script>
+</body>
+</html>
