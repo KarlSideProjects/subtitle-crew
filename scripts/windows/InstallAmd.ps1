@@ -35,6 +35,7 @@ function Get-AmdCandidate($build) {
 
 function Test-AmdRuntime($amdDir) {
     $probe = @'
+import warnings
 import torch, torchaudio
 from torchaudio.functional import forced_align, merge_tokens
 from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq
@@ -42,7 +43,9 @@ from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2
 assert torch.version.hip and torch.__version__ == torchaudio.__version__
 logits = torch.tensor([[[0., -9.], [-9., 0.], [0., -9.]]])
 targets = torch.tensor([[1]], dtype=torch.int32)
-alignment, _ = forced_align(logits, targets)
+with warnings.catch_warnings():
+    warnings.filterwarnings('ignore', r'torchaudio\.functional\._alignment\.forced_align has been deprecated\.', UserWarning)
+    alignment, _ = forced_align(logits, targets)
 assert alignment.tolist() == [[0, 1, 0]]
 for index in range(torch.cuda.device_count()):
     try:
@@ -53,14 +56,16 @@ for index in range(torch.cuda.device_count()):
         continue
 raise SystemExit(1)
 '@
-    $previousPath = $env:PATH
+    $previousPath, $previousFamily = $env:PATH, $env:ROCM_SDK_TARGET_FAMILY
     try {
         $cleanPath = ($previousPath -split ';' | Where-Object { $_ -notin $runtime,$bin }) -join ';'
         $env:PATH = "$amdDir;$cleanPath"
+        # The packaged SDK uses custom. Its offload-arch launcher points to staging Python.
+        $env:ROCM_SDK_TARGET_FAMILY = 'custom'
         & "$amdDir\python.exe" -I -B -X utf8 -c $probe | Out-Host
         if ($LASTEXITCODE) { throw 'AMD GPU 或 Cohere 語音辨識工具驗證失敗' }
     } finally {
-        $env:PATH = $previousPath
+        $env:PATH, $env:ROCM_SDK_TARGET_FAMILY = $previousPath, $previousFamily
     }
 }
 

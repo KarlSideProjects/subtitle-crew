@@ -170,7 +170,8 @@ pub(super) fn recognizer(work: &Path, action: &str, language: &str) -> Result<Co
                     .filter(|path| path != &runtime && path != &runtime_bin),
             );
             let mut cmd = dependencies::command(amd.join("python.exe"));
-            cmd.env("PATH", std::env::join_paths(paths).map_err(|_| SPACE)?);
+            cmd.env("PATH", std::env::join_paths(paths).map_err(|_| SPACE)?)
+                .env("ROCM_SDK_TARGET_FAMILY", "custom");
             cmd
         } else {
             dependencies::command(root.join("runtime/python.exe"))

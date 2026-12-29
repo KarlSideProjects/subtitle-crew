@@ -195,9 +195,17 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
         Set-Content -LiteralPath $installer -Value $forcedAmd -Encoding UTF8
         if ($FullAmd) {
             $helperText = Get-Content -LiteralPath $amdHelper -Raw
-            $probeText = $helperText.Replace('for index in range(torch.cuda.device_count()):',
+            # Exercise the relocated runtime without relying on the staging drive.
+            $guard = @'
+import os, warnings
+assert os.environ.get('ROCM_SDK_TARGET_FAMILY') == 'custom'
+warnings.filterwarnings('error', r'torchaudio\.functional\._alignment\.forced_align has been deprecated\.', UserWarning)
+import torch, torchaudio
+'@
+            $probeText = $helperText.Replace('import torch, torchaudio', $guard)
+            if ($probeText -eq $helperText) { throw '未啟用 AMD 搬移後的路徑驗收' }
+            $probeText = $probeText.Replace('for index in range(torch.cuda.device_count()):',
                 "print('AMD_COHERE_IMPORTS_OK')`r`nfor index in range(torch.cuda.device_count()):")
-            if ($probeText -eq $helperText) { throw '未啟用 AMD 匯入驗收' }
             Set-Content -LiteralPath $amdHelper -Value $probeText -Encoding UTF8
         } else {
             # Exercise the downloaded Python and its pip without fetching gigabytes on every CI run.
