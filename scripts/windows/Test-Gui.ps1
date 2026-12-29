@@ -33,6 +33,12 @@ public static class GuiSmokeNative {
     }
 
     public static void AcceptFile(IntPtr window) { Post(window, 0x0111, 1, 0); } // WM_COMMAND IDOK
+    public static void PressSpace(IntPtr button) {
+        if (button == IntPtr.Zero || !IsWindowVisible(button))
+            throw new InvalidOperationException("No visible button window");
+        Post(button, 0x0100, 0x20, 0x00390001); // WM_KEYDOWN VK_SPACE
+        Post(button, 0x0101, 0x20, unchecked((int)0xC0390001)); // WM_KEYUP
+    }
     public static void Close(IntPtr window) { Post(window, 0x0010, 0, 0); } // WM_CLOSE
 
     static void Post(IntPtr window, uint message, int wParam, int lParam) {
@@ -96,7 +102,8 @@ function Find-Control($Dialog, $Property, [string]$Value) {
 function Invoke-Button($Dialog, $Property, [string]$Value) {
     $root = [Windows.Automation.AutomationElement]::FromHandle($Dialog)
     $button = Find-Control $root $Property $Value
-    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # The hosted WinForms provider exposes the native control but no InvokePattern.
+    [GuiSmokeNative]::PressSpace([IntPtr]$button.Current.NativeWindowHandle)
 }
 
 Push-Location (Join-Path $PSScriptRoot '../..')
