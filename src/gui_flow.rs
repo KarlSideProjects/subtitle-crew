@@ -450,9 +450,9 @@ const VOICE_RULE: &str =
 const ROUTE_DETAILS: [[&str; 4]; 7] = [
     [
         "外掛 SRT、影片內嵌字幕，或從所選音軌辨識出的字幕。",
-        "開影片時先找可讀的內嵌字幕。沒有內嵌字幕時，選音軌在本機產生原文與時間碼。",
+        "音訊或沒有字幕的影片都先選軌聽寫。影片有文字字幕時會先讀取字幕，也可改用音軌聽寫。",
         "在左邊看字幕來源和前幾句。語音辨識可能聽錯，請先核對原文。圖片字幕可改用外掛 SRT。",
-        "開啟逐字稿可聽原音、確認疑句或存成 TXT、SRT。按「開始全片翻譯」仍沿用原文時間。",
+        "聽寫後可直接翻譯，或只複聽待確認的句子。校對完成可匯出 TXT、SRT，也能用校對稿翻譯。",
     ],
     [
         "整份原文、你提供的詞表，以及你選擇使用的影片介紹。",
@@ -1535,7 +1535,11 @@ impl Studio {
             } else if active {
                 display.title
             } else if !loaded {
-                "選擇影片或字幕檔"
+                "選擇影片、音訊或字幕檔"
+            } else if self.journey == gui_journey::Journey::Ready
+                && self.project.asr_track.is_some()
+            {
+                "聽寫完成"
             } else if self.journey == gui_journey::Journey::Ready {
                 "準備開始翻譯"
             } else {
@@ -1543,12 +1547,20 @@ impl Studio {
             };
             let detail = if working && !display.count.is_empty() {
                 display.count
+            } else if self.journey == gui_journey::Journey::Ready
+                && self.project.asr_track.is_some()
+            {
+                self.listen_next_step().to_owned()
             } else if loaded {
                 format!("共 {} 句　未翻 {pending} 句", self.project.cues.len())
             } else {
                 "開檔後，小隊會依序接手工作。".to_owned()
             };
-            let next = if !loaded || saved || self.starting {
+            let next = if !loaded
+                || saved
+                || self.starting
+                || (self.journey == gui_journey::Journey::Ready && self.project.asr_track.is_some())
+            {
                 String::new()
             } else if live == 6 {
                 "下一步　另存字幕".into()

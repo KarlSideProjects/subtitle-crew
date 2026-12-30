@@ -162,7 +162,7 @@ for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 can
 #!/usr/bin/env bash
 case "$*" in
   *--version*) echo 4.0;;
-  *'選擇影片或字幕檔'*|*'匯入原文 SRT'*) echo "$SMOKE_TMP/input.srt";;
+  *'選擇影片、音訊或字幕檔'*|*'匯入原文 SRT'*) echo "$SMOKE_TMP/input.srt";;
   *) exit 1;;
 esac
 ZENITY

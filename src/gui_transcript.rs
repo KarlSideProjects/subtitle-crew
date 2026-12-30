@@ -455,12 +455,12 @@ impl Studio {
                     |this, _, cx| this.play_transcript(true, cx),
                 ));
         } else {
-            controls = controls.child(muted("找不到原影片，無法回放"));
+            controls = controls.child(muted("找不到來源檔，無法回放"));
         }
 
         if !checking {
             controls = controls.child(div().flex_1());
-            if panel.all && line.text != cue.original {
+            if panel.all && line.text != line.raw_text(cue) {
                 controls = controls.child(button(
                     "transcript_restore",
                     "恢復原文",
@@ -474,9 +474,16 @@ impl Studio {
                         else {
                             return;
                         };
-                        if let Some(cue) = this.project.cues.get(index) {
-                            input
-                                .update(cx, |input, cx| input.set_value(&cue.original, window, cx));
+                        let cue = this.project.cues.get(index);
+                        let line = this
+                            .project
+                            .transcript
+                            .as_ref()
+                            .and_then(|t| t.lines.get(index));
+                        if let (Some(cue), Some(line)) = (cue, line) {
+                            input.update(cx, |input, cx| {
+                                input.set_value(line.raw_text(cue), window, cx)
+                            });
                         }
                     },
                 ));
@@ -555,6 +562,14 @@ impl Studio {
         let checking = self.transcript_check.is_some();
         let complete = !checking && transcript.complete();
         let show_completion = complete && !panel.all;
+        let used_for_translation = transcript.used_for_translation();
+        let step = if used_for_translation {
+            "已用校對稿銜接翻譯"
+        } else if complete {
+            "已完成校對 → 匯出或翻譯"
+        } else {
+            "已完成聽寫 → 校對逐字稿"
+        };
         let title = self
             .project
             .video_path
@@ -585,7 +600,8 @@ impl Studio {
                         div()
                             .font_weight(FontWeight::BOLD)
                             .child("字幕小隊 · 逐字稿"),
-                    ),
+                    )
+                    .child(muted(step)),
             )
             .child(button(
                 "transcript_back",
@@ -680,6 +696,25 @@ impl Studio {
             .justify_end()
             .child(file_button("save", "儲存進度", cx));
         if show_completion {
+            let next = if super::transcript_work::can_translate_transcript(&self.project) {
+                row()
+                    .child(button(
+                        "transcript_translate",
+                        "用校對稿翻譯",
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.translate_transcript(cx);
+                        },
+                    ))
+                    .child(muted("免重新聽寫，翻譯直接使用校對後的文字。"))
+            } else {
+                row().child(muted(if used_for_translation {
+                    "可返回繼續原專案。後續校對會保留於逐字稿。"
+                } else {
+                    "可返回繼續原專案的翻譯。"
+                }))
+            };
             content = content.child(
                 card()
                     .w_full()
@@ -692,7 +727,9 @@ impl Studio {
                     .child(muted(format!(
                         "匯出全部 {count} 句。TXT 是純文字，SRT 含時間碼。"
                     )))
-                    .child(exports),
+                    .child(
+                        exports.child(next.ml_3().pl_4().border_l_1().border_color(rgb(BORDER))),
+                    ),
             );
         } else {
             content = content.child(

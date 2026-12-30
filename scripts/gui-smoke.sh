@@ -322,11 +322,11 @@ printf '%s\n' "$*" >> "$SMOKE_LOG/dialogs.log"
 case "$*" in
   *--version*) echo '4.0';;
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
-  *'選擇影片或字幕檔'*)
+  *'選擇影片、音訊或字幕檔'*)
     if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
         echo "$SMOKE_TMP/input.mkv"
     elif [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
-        case $(grep -cF '選擇影片或字幕檔' "$SMOKE_LOG/dialogs.log") in
+        case $(grep -cF '選擇影片、音訊或字幕檔' "$SMOKE_LOG/dialogs.log") in
             1) exit 1 ;;
             2) echo "$SMOKE_TMP/missing.srt" ;;
             3) echo "$SMOKE_TMP/slow.srt" ;;

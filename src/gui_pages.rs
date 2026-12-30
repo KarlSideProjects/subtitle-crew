@@ -230,6 +230,21 @@ impl Studio {
             ));
         }
     }
+    pub(super) fn listen_next_step(&self) -> &'static str {
+        if self.offer_corrected_translation() {
+            "可匯出逐字稿，或用校對稿翻譯。"
+        } else if self
+            .project
+            .transcript
+            .as_ref()
+            .is_some_and(|t| t.complete())
+        {
+            "可查看全文、匯出逐字稿或翻譯。"
+        } else {
+            "只需複聽疑句，也可以直接翻譯。"
+        }
+    }
+
     pub(super) fn journey_ready(&mut self, compact: bool, cx: &mut Context<Self>) -> Div {
         #[cfg(test)]
         if smoke_endpoint().is_some() {
@@ -238,6 +253,22 @@ impl Studio {
                 self.project.settings.advanced.review_version()
             );
         }
+        let from_audio = self.project.asr_track.is_some();
+        let translate_label = if self.offer_corrected_translation() {
+            "用校對稿翻譯"
+        } else if from_audio {
+            "直接翻譯"
+        } else {
+            "開始全片翻譯  →"
+        };
+        let translate = preview_smoke_control(primary("journey_start", translate_label), "start")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.start_from_source(cx);
+                if this.starting || this.cancel.is_some() {
+                    this.journey = Journey::Working;
+                }
+                cx.notify();
+            }));
         let title = self
             .video_source
             .as_ref()
@@ -284,7 +315,9 @@ impl Studio {
                             "準備翻譯"
                         },
                     ))
-                    .child(self.transcript_button("ready_transcript", cx))
+                    .when(!from_audio, |row| {
+                        row.child(self.transcript_button("ready_transcript", cx))
+                    })
             } else {
                 div()
                     .text_2xl()
@@ -325,16 +358,23 @@ impl Studio {
                 panel.child(self.track_choices(cx))
             })
             .child(self.version_choices(cx))
-            .child(
-                preview_smoke_control(primary("journey_start", "開始全片翻譯  →"), "start")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start(false, cx);
-                        if this.starting || this.cancel.is_some() {
-                            this.journey = Journey::Working;
-                        }
-                        cx.notify();
-                    })),
-            )
+            .child(if from_audio {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        self.transcript_button("ready_transcript", cx)
+                            .flex_1()
+                            .rounded_xl()
+                            .py(px(11.))
+                            .text_center()
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(translate.flex_1().px_1())
+            } else {
+                div().child(translate)
+            })
             .child(
                 div()
                     .flex()
@@ -347,7 +387,13 @@ impl Studio {
                             .cursor_pointer()
                             .text_sm()
                             .text_color(rgb(0xad452a))
-                            .child(if self.show_preview {
+                            .child(if from_audio && self.preview_frame.is_none() {
+                                if self.show_preview {
+                                    "收合原文 ▴"
+                                } else {
+                                    "查看原文 ▾"
+                                }
+                            } else if self.show_preview {
                                 "收合原文與影片畫格 ▴"
                             } else {
                                 "查看原文與影片畫格 ▾"
@@ -378,7 +424,7 @@ impl Studio {
                                     .object_fit(gpui::ObjectFit::Cover),
                             )
                         })
-                        .when(self.preview_frame.is_none(), |preview| {
+                        .when(!from_audio && self.preview_frame.is_none(), |preview| {
                             preview.child(
                                 div()
                                     .text_xs()

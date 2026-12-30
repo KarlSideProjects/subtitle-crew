@@ -6,7 +6,7 @@ pub(super) fn transcript_button_label(
     transcript: Option<&Transcript>,
 ) -> &'static str {
     if !has_asr {
-        "製作逐字稿"
+        "改用音軌聽寫"
     } else if transcript.is_some_and(Transcript::complete) {
         "查看逐字稿"
     } else {
@@ -14,7 +14,115 @@ pub(super) fn transcript_button_label(
     }
 }
 
+pub(super) fn can_translate_transcript(project: &Project) -> bool {
+    let Some(transcript) = &project.transcript else {
+        return false;
+    };
+    if project.asr_track.is_none()
+        || project.video_track.is_some()
+        || project.cues.is_empty()
+        || transcript.lines.len() != project.cues.len()
+        || !transcript.complete()
+        || project
+            .cues
+            .iter()
+            .any(|cue| cue.locked || cue.version != 0 || !cue.translation.is_empty())
+        || project
+            .original_baseline
+            .as_ref()
+            .is_some_and(|base| base != &project.cues)
+    {
+        return false;
+    }
+    let glossary = &project.glossary;
+    let review = &project.review_session;
+    let memory = &project.memory;
+    project.history.is_empty()
+        && project.initial_drafts.is_empty()
+        && project.runs.is_empty()
+        && project.batches.is_empty()
+        && project.failure_diagnostics.is_empty()
+        && project.repair_ids.is_empty()
+        && project.smart_checkpoint.is_none()
+        && project.smart_audit_snapshot.is_none()
+        && project.final_review_progress.is_none()
+        && project.independent_review.is_none()
+        && project.prior_independent_review.is_none()
+        && project.blind_audit_progress.is_none()
+        && project.previous_blind_audits.is_empty()
+        && project.video_review_digest.is_none()
+        && review.units.is_empty()
+        && review.history.is_empty()
+        && review.superseded.is_empty()
+        && !review.needs_resume
+        && !glossary.complete
+        && glossary.scanned == 0
+        && glossary.found.is_empty()
+        && glossary.pending.is_empty()
+        && glossary.skipped.is_empty()
+        && memory.summaries.is_empty()
+        && memory.terms.is_empty()
+        && memory.conflicts.is_empty()
+        && serde_json::to_value(&project.v11).is_ok_and(|state| {
+            serde_json::to_value(subtitle_crew::v11::State::default())
+                .is_ok_and(|empty| state == empty)
+        })
+        && (project.series.is_empty()
+            || serde_json::to_value(&project.series).is_ok_and(|series| {
+                serde_json::to_value(subtitle_crew::series::Series::new_project())
+                    .is_ok_and(|empty| series == empty)
+            }))
+}
+
 impl Studio {
+    pub(super) fn translate_transcript(&mut self, cx: &mut Context<Self>) {
+        if self.flow.dialog.is_some()
+            || self.cancel.is_some()
+            || self.starting
+            || self.video_cancel.is_some()
+            || self.file_loading.is_some()
+            || self.transcript_check.is_some()
+        {
+            self.status = "請等目前的工作完成，再用校對稿翻譯。".into();
+            cx.notify();
+            return;
+        }
+        if self.transcript_dirty(cx) {
+            self.status = "請先確認或取消這句的修改。".into();
+            cx.notify();
+            return;
+        }
+        if !can_translate_transcript(&self.project)
+            || self.review_incomplete()
+            || self.flow.stopped
+            || self.flow.error.is_some()
+            || self.job_error
+        {
+            self.status = "請先完成逐字稿校對。已有翻譯進度時，請從原本的工作接續。".into();
+            cx.notify();
+            return;
+        }
+
+        let mut project = self.project.clone();
+        let transcript = project.transcript.as_mut().expect("已確認專案有逐字稿");
+        if let Err(error) = transcript.apply_to_translation(&mut project.cues) {
+            self.status = error;
+            cx.notify();
+            return;
+        }
+        project.original_baseline = Some(project.cues.clone());
+        let revision = self.revision + 1;
+        if let Err(error) = self.recovery.save_now(&project, revision) {
+            self.status = format!("校對稿仍在。無法備份翻譯用的版本，請再試一次。{error}");
+            cx.notify();
+            return;
+        }
+        self.project = project;
+        self.revision = revision;
+        self.transcript = None;
+        self.start_job(false, false, cx);
+    }
+
     pub(super) fn transcript_button(
         &self,
         id: &'static str,
@@ -252,8 +360,65 @@ mod tests {
     use subtitle_crew::model::Cue;
 
     #[test]
+    fn translating_transcript_requires_clean_asr_progress() {
+        let cues = vec![Cue {
+            id: 1,
+            original: "原先聽寫".into(),
+            ..Default::default()
+        }];
+        let mut transcript = Transcript::new(&cues, &[Some(0.99)]);
+        let mut project = Project {
+            asr_track: Some("cohere".into()),
+            asr_audio_stream: Some(2),
+            original_baseline: Some(cues.clone()),
+            transcript: Some(transcript.clone()),
+            cues,
+            series: subtitle_crew::series::Series::new_project(),
+            ..Default::default()
+        };
+        assert!(!can_translate_transcript(&project));
+        transcript.lines[0].semantic = Some(2);
+        project.transcript = Some(transcript.clone());
+        assert!(!can_translate_transcript(&project));
+        transcript.lines[0].confirmed = true;
+        transcript.lines[0].text = "人工校正".into();
+        project.transcript = Some(transcript);
+        assert!(can_translate_transcript(&project));
+
+        let changes: [fn(&mut Project); 11] = [
+            |p| p.asr_track = None,
+            |p| p.cues[0].translation = "已有譯文".into(),
+            |p| p.cues[0].locked = true,
+            |p| p.cues[0].version += 1,
+            |p| p.repair_ids.push(1),
+            |p| p.review_session.needs_resume = true,
+            |p| p.glossary.scanned = 1,
+            |p| p.glossary.complete = true,
+            |p| p.v11.scanned = 1,
+            |p| p.runs.push(Default::default()),
+            |p| {
+                p.series.manual_cues.insert(1);
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut used = project.clone();
+            change(&mut used);
+            assert!(!can_translate_transcript(&used), "已有進度的案例 {index}");
+        }
+        project
+            .transcript
+            .as_mut()
+            .unwrap()
+            .apply_to_translation(&mut project.cues)
+            .unwrap();
+        project.original_baseline = Some(project.cues.clone());
+        assert!(can_translate_transcript(&project));
+        assert_eq!(project.asr_audio_stream, Some(2));
+    }
+
+    #[test]
     fn transcript_entry_names_the_next_action() {
-        assert_eq!(transcript_button_label(false, None), "製作逐字稿");
+        assert_eq!(transcript_button_label(false, None), "改用音軌聽寫");
         assert_eq!(transcript_button_label(true, None), "校對逐字稿");
         let cues = [Cue {
             id: 1,

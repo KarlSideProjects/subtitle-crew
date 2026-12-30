@@ -117,7 +117,7 @@ if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
     diff -u <(printf '%s' "$expected") "$SMOKE_LOG/reopen.commands"
     [[ $(gui_event_count "$log" SMOKE_FILE_LOADED) == 1 ]]
     [[ $(gui_event_count "$log" SMOKE_FILE_CANCELLED) == "$((elapsed + 1))" ]]
-    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片或字幕檔') == "$((elapsed + 2))" ]]
+    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片、音訊或字幕檔') == "$((elapsed + 2))" ]]
     gui_loading_events "$log"
     exit 0
 fi
@@ -138,7 +138,7 @@ if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
     timeout 5s sh -c 'cat "$SMOKE_TMP/second.srt" > "$SMOKE_TMP/slow.srt"'
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
-    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片或字幕檔') == 3 ]]
+    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片、音訊或字幕檔') == 3 ]]
     gui_loading_events "$SMOKE_LOG/journey.log"
     exit 0
 fi
@@ -187,7 +187,7 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     grep -Fq "Second audio track" "$SMOKE_ASR_OUTPUT"
     grep -Fq '00:00:00,300 --> 00:00:01,500' "$SMOKE_ASR_OUTPUT"
     grep -Fq -- "--filename=雙音軌.原文.srt" "$SMOKE_LOG/dialogs.log"
-    xdotool mousemove --window "$window" 342 255 click 1
+    xdotool mousemove --window "$window" 121 465 click 1
     wait_event 'SMOKE_TRANSCRIPT_CHECKED 1/1'
     capture transcript-review
     xdotool mousemove --window "$window" 360 300 click 1 key ctrl+a
@@ -205,6 +205,12 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event "SMOKE_SAVED transcript_srt"
     sed 's/Second audio track/Reviewed audio track/' "$SMOKE_ASR_OUTPUT" | cmp - "$SMOKE_TMP/transcript.srt"
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_TRANSLATION_STARTED
+    xdotool mousemove --window "$window" 366 325 click 1
+    wait_event SMOKE_CORRECTED_SOURCE
+    wait_event SMOKE_TRANSLATION_STARTED
+    wait_event SMOKE_TRANSLATION_FINISHED
+    [[ $(gui_event_count "$SMOKE_LOG/journey.log" SMOKE_ASR_SELECTED) == 1 ]]
+    [[ $(gui_event_count "$SMOKE_LOG/journey.log" SMOKE_TRANSLATION_STARTED) == 1 ]]
     exit 0
 fi
 capture home

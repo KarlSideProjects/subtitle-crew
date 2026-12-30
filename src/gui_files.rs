@@ -174,7 +174,7 @@ impl AudioImport {
         let next = match self.stage {
             AudioStage::Model => "接著會擷取所選音軌",
             AudioStage::Extract => "接著會測試 GPU 並開始辨識",
-            AudioStage::Speech => "辨識完成後可下載原文 SRT",
+            AudioStage::Speech => "聽寫後可校對逐字稿或直接翻譯",
         };
         panel.child(
             div()
@@ -407,7 +407,7 @@ impl Studio {
                                     .child(div().text_sm().text_color(rgb(0x6b584e)).child(short_title(&audio.file)))
                                     .when(choosing, |panel| {
                                         panel
-                                            .child("這部影片沒有內嵌字幕。點選音軌後，就會在這台電腦產生字幕。")
+                                            .child("選擇要聽寫的音軌，完成後可校對逐字稿或直接翻譯。")
                                             .child(div().text_sm().child("首次下載 Cohere Transcribe 2 約 4.3 GB，支援 14 種語言。先測試 GPU，不可用時自動改用 CPU。影音留在本機。"))
                                             .child(tracks)
                                     })

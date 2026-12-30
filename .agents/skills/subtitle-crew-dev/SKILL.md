@@ -21,8 +21,8 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 命令從儲存庫根目錄執行。跨領域須合併閱讀。下文「驗收」指 [docs/驗收.md](../../../docs/驗收.md)。
 
-- **逐字稿**　依[逐字稿驗收](../../../docs/驗收.md#逐字稿校對)查首頁、準備頁和工作台。沿用選檔和選軌，不加翻譯工站。依聽寫與檢查進度顯示「製作逐字稿」「校對逐字稿」「查看逐字稿」。主畫面只列待確認，「查看全部」是次要入口。改字提示就近顯示，輸入框 Ctrl+Enter 確認，Enter 換行，輸入法組字不可誤送。完成卡直接匯出全文，避免與底列重複。核對 SRT 雜湊和句子編號才採用信心資料，缺分列待確認。取有分數句子最低兩成（進位，排除 ≥ 0.9）並聯集本機 Qwen4 的 1、2 級。每批最多 10 句，各句獨立，不交給模型改寫。固定使用 README 的本機型號與位址。取消、回覆錯誤或模型不符時保留已驗證批次，重試只補未檢查且未人工確認的句子。人工確認須先寫救援副本，失敗留在當句，不能改動翻譯 Cue、歷史、鎖定和時間軸。未完成只能另存草稿。
-- **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。自動讀取只在完全沒有內嵌字幕時列音軌。已讀取文字字幕時，使用者主動按「製作逐字稿」也能選音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。相容 AMD 環境以 `COHERE_EXPECT_DEVICE=rocm` 驗證。裝置取自計算測試及辨識結果，禁止只按顯卡名稱標記加速。NVIDIA 環境分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
+- **逐字稿**　依[逐字稿驗收](../../../docs/驗收.md#逐字稿校對)查首頁、準備頁和工作台。沿用選檔和選軌，不加翻譯工站。依聽寫與檢查進度顯示「改用音軌聽寫」「校對逐字稿」「查看逐字稿」。主畫面只列待確認，「查看全部」是次要入口。改字提示就近顯示，輸入框 Ctrl+Enter 確認，Enter 換行，輸入法組字不可誤送。影片和音訊選軌後共用準備頁，並列校對與直接翻譯。完成卡可匯出，無既有進度才提供「用校對稿翻譯」。明確選用後才把完整校對稿和基準同步，先備份再進原翻譯流程，不重跑辨識。「下載原文 SRT」和恢復原文保留最初聽寫。核對 SRT 雜湊和句子編號才採用信心資料，缺分列待確認。取有分數句子最低兩成（進位，排除 ≥ 0.9）並聯集本機 Qwen4 的 1、2 級。每批最多 10 句，各句獨立，不交給模型改寫。固定使用 README 的本機型號與位址。取消、回覆錯誤或模型不符時保留已驗證批次，重試只補未檢查且未人工確認的句子。人工確認須先寫救援副本，失敗留在當句，不能改動翻譯 Cue、歷史、鎖定和時間軸。未完成只能另存草稿。
+- **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。自動讀取只在完全沒有內嵌字幕時列音軌。已讀取文字字幕時，使用者主動按「改用音軌聽寫」也能選音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。相容 AMD 環境以 `COHERE_EXPECT_DEVICE=rocm` 驗證。裝置取自計算測試及辨識結果，禁止只按顯卡名稱標記加速。NVIDIA 環境分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。準備頁和工作台的主按鈕直接翻譯，只有主動點「補充背景（選填）」才開片介。使用者未主動查詢，不得送出檔名。
 - **七站進度卡與角色接力**　先讀[進度卡接線與回歸](references/介面與字庫.md#進度卡接線與回歸)。用同一份工作狀態驅動左右欄，保留七站與略過分支。把分層美術輸出成程式使用的圖集，實機影片留作驗收。測試要能抓出只有合照在動、進度卡角色停住的情形。
 - **小夥伴、分層 SVG、動畫原型與圖集**　先讀[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)。全隊共用的新動作先用現行橘貓驗證，再擴充和複審全隊。分開回報原型、美術審查與正式介面接線結果。
@@ -51,7 +51,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | --- | --- |
 | 語音辨識、GPU 選擇和進度 | `src/asr.rs#transcribe` |
 | 逐句信心、待確認和全文匯出 | `scripts/cohere_infer.py` `src/transcript.rs#Transcript` |
-| 語意檢查、人工確認與回放 | `src/transcript_semantic.rs#check` `src/transcript_work.rs#confirm_transcript` `src/gui_transcript.rs` `src/recovery.rs#save_now` |
+| 語意檢查、人工確認與回放 | `src/transcript_semantic.rs#check` `src/transcript_work.rs#confirm_transcript` `src/transcript_work.rs#translate_transcript` `src/gui_transcript.rs` `src/recovery.rs#save_now` |
 | 擷取所選音軌 | `src/video.rs#audio_command` |
 | 首頁讀檔與工站同步 | `src/gui_journey.rs#FileLoading` `src/gui_flow.rs#crew_sidebar` `scripts/gui-journey-smoke.sh` |
 | 七站狀態、角色與進度卡 | `src/gui_studio.rs#studio_display` → `src/gui_journey.rs#journey_render` → `src/gui_flow.rs#crew_sidebar`、`src/gui_flow.rs#relay_view` → `src/gui_cat.rs#relay_strip`、`src/gui_cat.rs#progress_card` |

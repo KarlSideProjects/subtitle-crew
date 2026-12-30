@@ -1181,6 +1181,23 @@ impl Studio {
             }
         }
     }
+    fn offer_corrected_translation(&self) -> bool {
+        self.project.transcript.as_ref().is_some_and(|t| {
+            t.lines
+                .iter()
+                .zip(&self.project.cues)
+                .any(|(line, cue)| line.text != cue.original)
+        }) && transcript_work::can_translate_transcript(&self.project)
+    }
+
+    fn start_from_source(&mut self, cx: &mut Context<Self>) {
+        if self.offer_corrected_translation() {
+            self.translate_transcript(cx);
+        } else {
+            self.start(false, cx);
+        }
+    }
+
     fn start(&mut self, local: bool, cx: &mut Context<Self>) {
         if !self.project.repair_ids.is_empty() {
             if self.repair_ready() && !local {
@@ -1657,6 +1674,20 @@ impl Studio {
             let mut counts_need_reconcile = false;
             let mut failed_repair_ids = Vec::new();
             let repairing = repair_targets.is_some();
+            #[cfg(test)]
+            if smoke_endpoint().is_some() && std::env::var_os("SMOKE_ASR_VIDEO").is_some() {
+                let t = working.transcript.as_ref().unwrap();
+                assert_eq!(working.cues[0].start_ms, 300);
+                assert_eq!(working.asr_audio_stream, snapshot.asr_audio_stream);
+                assert!(t.original_srt(&working.cues).unwrap().contains("Second audio track"));
+                if t.used_for_translation() {
+                    assert_eq!(working.cues[0].original, "Reviewed audio track");
+                    eprintln!("SMOKE_CORRECTED_SOURCE");
+                } else {
+                    assert_eq!(working.cues[0].original, "Second audio track");
+                    eprintln!("SMOKE_DIRECT_SOURCE");
+                }
+            }
             let shared = Arc::new(Mutex::new(working));
             let job = if let Some(previous) = previous {
                 engine::start_smart_resume(shared.clone(), config, mode, previous)
@@ -2725,7 +2756,7 @@ impl Studio {
                 None
             };
             let chosen = if action == "choose" {
-                path.or_else(|| dialog(&["--file-selection", "--title=選擇影片或字幕檔"]))
+                path.or_else(|| dialog(&["--file-selection", "--title=選擇影片、音訊或字幕檔"]))
             } else {
                 path
             };
@@ -3039,8 +3070,11 @@ impl Studio {
                     &suggested,
                 ])
                 .map(|p| {
-                    write_new(&p, srt::export(&project.cues, false))
-                        .map(|()| (None, "已儲存原文字幕".to_string()))
+                    let raw = match &project.transcript {
+                        Some(t) => t.original_srt(&project.cues)?,
+                        None => srt::export(&project.cues, false),
+                    };
+                    write_new(&p, raw).map(|()| (None, "已儲存原文字幕".to_string()))
                 }),
                 "translation" => dialog(&["--file-selection", "--title=匯入譯文 SRT"]).map(|p| {
                     fs::read_to_string(p)
@@ -3579,8 +3613,7 @@ impl Studio {
                                 eprintln!("SMOKE_WINDOWS_DIRTY");
                             }
                             #[cfg(not(test))]
-                            if !listen
-                                && matches!(action, "import" | "video")
+                            if matches!(action, "import" | "video")
                                 && may_update_local_model(
                                     &this.project.settings.endpoint,
                                     &this.project.settings.model,
@@ -3591,9 +3624,6 @@ impl Studio {
                             this.flow.error = None;
                             this.flow.stopped = false;
                             this.status = message;
-                            if listen && action == "video" && this.project.asr_track.is_some() {
-                                this.enter_transcript(cx);
-                            }
                             if action == "independent_import" {
                                 this.open_final_review(cx);
                             }
@@ -4085,6 +4115,8 @@ impl Studio {
                 "2 AI 補翻剩下 {} 句",
                 repair_targets(&self.project, None, None).len()
             )
+        } else if self.offer_corrected_translation() {
+            "2 用校對稿翻譯".into()
         } else if pending > 0
             && pending < count
             && (self.project.original_baseline.is_some()
@@ -4282,7 +4314,7 @@ impl Studio {
                                 .child(if id == "start_main" { start_label.clone() } else { label.to_string() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if id == "start_main" {
-                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start(false, cx); }
+                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start_from_source(cx); }
                                     } else {
                                         this.action(id, cx);
                                     }

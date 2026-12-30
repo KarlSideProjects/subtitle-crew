@@ -152,7 +152,7 @@ try {
     $homeEvent = 'SMOKE_JOURNEY home'
     Wait-AppEvent $homeEvent
     Wait-AppEvent 'SMOKE_WINDOWS_PICKER'
-    $picker = Wait-Dialog '選擇影片或字幕檔'
+    $picker = Wait-Dialog '選擇影片、音訊或字幕檔'
     [GuiSmokeNative]::AcceptFile($picker)
     Wait-AppEvent 'SMOKE_FILE_LOADED'
     Wait-AppEvent 'SMOKE_WINDOWS_DIRTY'

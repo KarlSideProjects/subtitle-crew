@@ -289,7 +289,8 @@ impl Studio {
         );
         let next = match self.journey {
             Journey::Home => "下一步：選擇影片、音訊或字幕檔",
-            Journey::Ready if self.project.video_path.is_some() => "下一步：選擇逐字稿或翻譯",
+            Journey::Ready if self.project.asr_track.is_some() => "下一步：校對、匯出或翻譯",
+            Journey::Ready if self.project.video_path.is_some() => "下一步：翻譯字幕或改用音軌聽寫",
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
@@ -543,13 +544,13 @@ impl Studio {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .child("今天想翻哪部片？"),
+                    .child("今天想處理哪個檔案？"),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(0x6b584e))
-                    .child("選好檔案，剩下的就交給我們。"),
+                    .child("影片和音訊都能聽寫，再校對或翻譯。"),
             )
             .children(self.recovery_card(cx))
             .child(self.version_choices(cx))
@@ -651,7 +652,7 @@ impl Studio {
                         div()
                             .text_xs()
                             .text_color(rgb(0x6b584e))
-                            .child("可直接拖放。開啟影音後可製作逐字稿。"),
+                            .child("也可以把檔案拖放到這裡。"),
                     )
             })
             .child(
