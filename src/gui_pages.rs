@@ -720,20 +720,7 @@ impl Studio {
                             );
                         });
                     }
-                    panel.child(
-                        div()
-                            .rounded_lg()
-                            .bg(rgb(0xfff8f1))
-                            .child(viewport)
-                            .when_some(self.preview_frame.clone(), |preview, frame| {
-                                preview.child(
-                                    gpui::img(frame)
-                                        .w_full()
-                                        .h(px(70.))
-                                        .object_fit(gpui::ObjectFit::Cover),
-                                )
-                            }),
-                    )
+                    panel.child(div().rounded_lg().bg(rgb(0xfff8f1)).child(viewport))
                 },
             )
     }
