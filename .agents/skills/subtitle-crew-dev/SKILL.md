@@ -1,6 +1,6 @@
 ---
 name: subtitle-crew-dev
-description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、小隊角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌與本機模型驗收。
+description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、七站接力進度卡、角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌與本機模型驗收。
 ---
 
 # 字幕小隊開發
@@ -15,6 +15,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 - **無字幕影片**　依[音軌驗收](../../../docs/驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。只有完全沒有內嵌字幕才列音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。相容 AMD 環境以 `COHERE_EXPECT_DEVICE=rocm` 驗證。裝置取自計算測試及辨識結果，禁止只按顯卡名稱標記加速。NVIDIA 環境分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。使用者未主動查詢，不得送出檔名。
+- **七站進度卡與角色接力**　先讀[進度卡接線與回歸](references/介面與字庫.md#進度卡接線與回歸)。用同一份工作狀態驅動左右欄，保留七站與略過分支。把分層美術輸出成程式使用的圖集，實機影片留作驗收。測試要能抓出只有合照在動、進度卡角色停住的情形。
 - **小夥伴、分層 SVG、動畫原型與圖集**　先讀[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)。全隊共用的新動作先用現行橘貓驗證，再擴充和複審全隊。分開回報原型、美術審查與正式介面接線結果。
 - **缺譯、續跑、跨片或片介比較**　讀[跨片對照](references/跨片對照.md)和 README「評分與版本選擇」。
 - **第十一版、抽樣、調參、早停、平行驗收**　讀[校訂驗收](references/校訂驗收.md)和對應驗收段落。
@@ -24,6 +25,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證雙欄譯文預覽、批次通過與復原、查看爭議、儲存並 Pass 自動換句、全審後從終審、引導頁和工作台正式匯出 SRT、未全審另存草稿、強制通過二次確認、返回續審、Pass 自動換句、快捷鍵與撤回、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
 - **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
+- **七站動畫、完成勾、即時雙語預覽或錄影**　先跑 `./scripts/check.sh --preview`。依[畫面與事件驗收](references/介面與字庫.md#站號與即時雙語預覽)核對兩種尺寸和同輪素材，再跑完整驗收。
 - **測試、CI、Git 掛鉤**　讀 docs/版本管理.md 與驗收「每次改進的固定驗證」。改驗收腳本先跑 `./scripts/test-check.sh`，再核對路徑保護、格式、非法參數及完整流程。保存輸出與退出碼，修正後從頭重跑。
 
 改混合初翻或執行全片驗收時，依[同版實測與離線重驗](../../../docs/驗收.md#同版實測與離線重驗)查核建置紀錄、取消與交接、假成功和暫存快照。缺少版本證據或跨版本的結果只報離線重驗或分段補審，禁止併稱同版全片通過。
@@ -39,6 +41,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 語音辨識、GPU 選擇和進度 | `src/asr.rs#transcribe` |
 | 擷取所選音軌 | `src/video.rs#audio_command` |
 | 首頁讀檔與工站同步 | `src/gui_journey.rs#FileLoading` `src/gui_flow.rs#crew_sidebar` `scripts/gui-journey-smoke.sh` |
+| 七站狀態、角色與進度卡 | `src/gui_studio.rs#studio_display` → `src/gui_journey.rs#journey_render` → `src/gui_flow.rs#crew_sidebar`、`src/gui_flow.rs#relay_view` → `src/gui_cat.rs#relay_strip`、`src/gui_cat.rs#progress_card` |
 | 選軌與語音進度介面 | `src/gui_files.rs#audio_import_page` |
 | 模型參數與請求 | `src/model.rs#ModelTuning` `src/provider.rs#complete_with_tuning` |
 | 本機模型按鈕與實機驗收 | `src/film.rs#local_model_at` `scripts/check-model-buttons.py` `scripts/test-local-model.sh` |
@@ -54,11 +57,12 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
 | 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
 | 發行兩個平台 | `scripts/release.sh` |
+| 雙語預覽錄影與固定驗證 | `scripts/capture-ui.sh` `scripts/gui-preview.sh` `assets/cat/check_preview.py` `scripts/preview_report.py` `scripts/test_preview_report.py` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |
 | 程式碼索引檢查與更新 | `scripts/update-code-index.sh` |
 
-分項驗收用 `./scripts/check.sh` 加 `--loading`、`--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
+分項驗收用 `./scripts/check.sh` 加 `--preview`、`--loading`、`--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
 
 已獲完整模型實測授權時，可用 `./scripts/gpu-matrix.sh --cpu <CPU環境的bin> --cuda <CUDA環境的bin> --rocm <ROCm環境的bin> --amd-fallback <不相容AMD環境的bin>`，各硬體選項均可省略。套件、合成語音工具與驅動請先準備好。報告預設寫到 `target/GPU-matrix.md`，只含已驗證裝置與通過、失敗、未驗證狀態。個別測試的本機日誌留在 `target/gpu-matrix.*`。預期 ROCm 卻轉 CPU 時會判失敗，專用 fallback 測試才允許經檢查後轉 CPU。
 

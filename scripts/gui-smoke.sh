@@ -296,7 +296,9 @@ if [[ -z ${VK_DRIVER_FILES:-} || ! -r $VK_DRIVER_FILES ]]; then
     exit 1
 fi
 source scripts/gui-run.sh
-SMOKE_LOG=$(gui_run_dir gui-smoke)
+suite=gui-smoke
+if [[ ${1:-} == --preview-only ]]; then suite=gui-preview-smoke; fi
+SMOKE_LOG=$(gui_run_dir "$suite")
 export SMOKE_LOG
 SMOKE_TMP=$(mktemp -d)
 export SMOKE_TMP
@@ -342,6 +344,16 @@ case "$*" in
 esac
 ZENITY
 chmod +x "$SMOKE_TMP/bin/zenity"
+if [[ ${1:-} == --preview-only ]]; then
+    for cue in {1..44}; do
+        start=$((cue * 3))
+        end=$((start + 2))
+        line="This is a sample line for scene $cue."
+        if [[ $cue == 1 ]]; then line+=' Leave the key outside the back door before the rain starts, then wait beside the empty garden shed until I come back.'; fi
+        printf '%d\n00:%02d:%02d,000 --> 00:%02d:%02d,000\n%s\n\n' \
+            "$cue" "$((start / 60))" "$((start % 60))" "$((end / 60))" "$((end % 60))" "$line"
+    done > "$SMOKE_TMP/second.srt"
+else
 cat > "$SMOKE_TMP/first.srt" <<'SRT'
 1
 00:00:01,000 --> 00:00:02,000
@@ -354,19 +366,35 @@ Second track only
 SRT
 ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=320x240:rate=1:duration=3 -i "$SMOKE_TMP/first.srt" -i "$SMOKE_TMP/second.srt" -map 0 -map 1 -map 2 -metadata:s:s:0 language=jpn -metadata:s:s:1 language=eng -c:v mpeg4 -c:s srt "$SMOKE_TMP/input.mkv"
 sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
+fi
 : > "$SMOKE_LOG/dialogs.log"
 : > "$SMOKE_LOG/build.log"
 if [[ ${1:-} != --mock-built ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
-cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
+if [[ ${1:-} == --preview-only ]]; then
+    SMOKE_APP=$(cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run \
+        --message-format=json 2>> "$SMOKE_LOG/build.log" | tee -a "$SMOKE_LOG/build.log" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    result = json.loads(line)
+    if result["reason"] == "compiler-artifact" and result.get("executable"):
+        if result["target"]["name"] == "subtitle-crew" and result["profile"]["test"]:
+            print(result["executable"])
+')
+    [[ -x $SMOKE_APP ]]
+    export SMOKE_APP SUBTRANS_MOCK_PREVIEW_HOLD="$SMOKE_TMP/preview-hold"
+    unset SUBTRANS_MOCK_FAST_FILE SUBTRANS_MOCK_LOG
+else
+    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
+fi
 export SUBTRANS_MOCK_MODELS_FILE="$SMOKE_TMP/models-mode"
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
 target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
 for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done
 [[ $(cat "$SMOKE_TMP/port") =~ ^[0-9]+$ ]]
-if [[ ${1:-} != --loading-only && ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only ]]; then
+if [[ ${1:-} != --loading-only && ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only && ${1:-} != --preview-only ]]; then
     TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
         grep '^Timed out waiting for SMOKE_' "$SMOKE_LOG/session.log" >&2 || true
@@ -378,6 +406,11 @@ export PATH="$SMOKE_TMP/bin:$PATH"
 export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$SMOKE_TMP/port")/v1/chat/completions"
 unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
+if [[ ${1:-} == --preview-only ]]; then
+    TMPDIR="$SMOKE_TMP" timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' \
+        ./scripts/gui-preview.sh > "$SMOKE_LOG/journey-session.log" 2>&1
+    exit
+fi
 if [[ ${1:-} == --settings-only ]]; then
     GUI_SETTINGS_ONLY=1 TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
     exit

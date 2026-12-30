@@ -2,9 +2,145 @@ use super::*;
 use crate::gui_journey::Journey;
 use gpui::{FontWeight, SharedString, Stateful};
 
-fn first_editable_untranslated(cues: &[subtitle_crew::model::Cue]) -> Option<usize> {
+pub(super) fn first_editable_untranslated(cues: &[subtitle_crew::model::Cue]) -> Option<usize> {
     cues.iter()
         .position(|cue| !cue.locked && cue.translation.trim().is_empty())
+}
+
+fn preview_context(index: usize) -> std::ops::Range<usize> {
+    index.saturating_sub(3)..index + 1
+}
+
+fn preview_can_roll(active: bool, stopping: bool, collapsed: bool, stopped: bool) -> bool {
+    active && !stopping && !collapsed && !stopped
+}
+
+#[cfg(test)]
+fn preview_smoke_enabled() -> bool {
+    smoke_endpoint().is_some() && std::env::var("SUBTRANS_PREVIEW_SMOKE").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+fn preview_smoke_bounds(rect: Bounds<gpui::Pixels>, sep: char) -> String {
+    let [x, y, w, h] = [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+    .map(f32::from);
+    format!("{x}{sep}{y}{sep}{w}{sep}{h}")
+}
+
+pub(super) fn preview_smoke_control(button: Stateful<Div>, name: &'static str) -> Stateful<Div> {
+    #[cfg(test)]
+    if preview_smoke_enabled() {
+        return button.relative().child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        let viewport = window.viewport_size();
+                        eprintln!(
+                            "PREVIEW_SMOKE control {name} {} window={}x{}",
+                            preview_smoke_bounds(visible, ' '),
+                            f32::from(viewport.width),
+                            f32::from(viewport.height),
+                        );
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full(),
+        );
+    }
+    let _ = name;
+    button
+}
+
+#[cfg(test)]
+fn preview_smoke_layout(
+    current: usize,
+    moving: bool,
+    visible: Bounds<gpui::Pixels>,
+    mut rows: Vec<(usize, Bounds<gpui::Pixels>)>,
+) -> String {
+    use std::fmt::Write as _;
+    rows.sort_by_key(|(_, rect)| rect.origin.y);
+    let mut line = format!(
+        "PREVIEW_SMOKE layout {current} {} {}",
+        u8::from(moving),
+        preview_smoke_bounds(visible, ' '),
+    );
+    for (id, rect) in rows {
+        write!(line, " {id}:{}", preview_smoke_bounds(rect, ':')).unwrap();
+    }
+    line
+}
+
+fn preview_pair(
+    cue: &subtitle_crew::model::Cue,
+    waiting: bool,
+    current: bool,
+    top: f32,
+    height: f32,
+) -> Div {
+    let line_height = height / 2. - 2.;
+    let translated = !cue.translation.trim().is_empty();
+    let translation = if translated {
+        subtitle_crew::v11::without_tags(&cue.translation)
+    } else if waiting && !cue.locked {
+        "等待翻譯…".into()
+    } else {
+        "尚未翻譯".into()
+    };
+    let row = |label: &'static str, text: String, is_translation: bool| {
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(if is_translation { 0x176b55 } else { 0x806d62 }))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id((label, cue.id))
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(line_height))
+                    .overflow_y_scroll()
+                    .when(is_translation, |line| line.text_color(rgb(0x176b55)))
+                    .when(is_translation && current, |line| {
+                        line.font_weight(FontWeight::BOLD)
+                    })
+                    .child(text),
+            )
+    };
+    div()
+        .absolute()
+        .top(px(top))
+        .w_full()
+        .h(px(height))
+        .px_2()
+        .rounded_md()
+        .when(current, |pair| pair.bg(rgb(0xffead3)))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .text_size(px(if height < 40. { 12. } else { 14. }))
+        .line_height(px(line_height))
+        .text_color(rgb(if current { 0x442519 } else { 0x705e54 }))
+        .child(row(
+            "原文",
+            subtitle_crew::v11::without_tags(&cue.original),
+            false,
+        ))
+        .child(row("譯文", translation, true))
 }
 
 fn primary(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -186,16 +322,15 @@ impl Studio {
                     .on_click(cx.listener(|this, _, _, cx| this.find_film(cx))),
             )
             .child(
-                primary("journey_start", "開始全片翻譯  →").on_click(cx.listener(
-                    |this, _, _, cx| {
+                preview_smoke_control(primary("journey_start", "開始全片翻譯  →"), "start")
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.skip_film();
                         this.start(false, cx);
                         if this.starting || this.cancel.is_some() {
                             this.journey = Journey::Working;
                         }
                         cx.notify();
-                    },
-                )),
+                    })),
             )
             .child(
                 div()
@@ -263,7 +398,7 @@ impl Studio {
             })
     }
 
-    pub(super) fn journey_working(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn journey_working(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let (pending, cue) = self.preview_cache.get(self.revision, &self.project.cues);
         self.journey_quality();
         let issues = self.issue_cache.as_ref().map_or(0, |(_, ids)| ids.len());
@@ -274,6 +409,49 @@ impl Studio {
             .cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed));
+        let cues = &self.project.cues;
+        let find = |id: usize| {
+            let index = id.wrapping_sub(1);
+            cues.get(index)
+                .filter(|cue| cue.id == id)
+                .map(|_| index)
+                .or_else(|| cues.iter().position(|cue| cue.id == id))
+        };
+        let rolling = if preview_can_roll(
+            active,
+            stopping,
+            self.flow.preview_collapsed,
+            self.flow.stopped,
+        ) {
+            self.preview_cache
+                .rolling_pair(Instant::now())
+                .and_then(|(old, new, t)| Some((find(old)?, find(new)?, t)))
+        } else {
+            self.preview_cache.skip_roll();
+            None
+        };
+        let current = if let Some((old, new, t)) = rolling {
+            window.request_animation_frame();
+            if t < 0.5 {
+                old
+            } else {
+                new
+            }
+        } else {
+            find(cue.id).unwrap_or_default()
+        };
+        let preview_id = cues.get(current).map_or(cue.id, |cue| cue.id);
+        #[cfg(test)]
+        if preview_smoke_enabled() {
+            if stopping {
+                eprintln!("PREVIEW_SMOKE cancelling");
+            } else if !active && self.flow.stopped {
+                eprintln!("PREVIEW_SMOKE cancelled");
+            }
+            if self.flow.preview_collapsed {
+                eprintln!("PREVIEW_SMOKE collapsed");
+            }
+        }
         let retry_review = state == crate::gui_studio::WorkflowState::Blocked
             && pending == 0
             && self.review_incomplete();
@@ -386,7 +564,7 @@ impl Studio {
                 )
             })
             .when(active, |panel| {
-                panel.child(
+                panel.child(preview_smoke_control(
                     div()
                         .id("journey_pause")
                         .cursor_pointer()
@@ -412,7 +590,8 @@ impl Studio {
                             }
                             cx.notify();
                         })),
-                )
+                    "cancel",
+                ))
             })
             .when(
                 !active
@@ -474,50 +653,89 @@ impl Studio {
                         })),
                 )
             })
-            .child(
+            .child(preview_smoke_control(
                 div()
                     .id("toggle_preview")
                     .cursor_pointer()
                     .text_sm()
                     .text_color(rgb(0xad452a))
-                    .child(if self.show_preview {
-                        "收合雙語預覽 ▴"
+                    .child(if self.flow.preview_collapsed {
+                        "展開雙語預覽 ▾".to_owned()
                     } else {
-                        "展開雙語預覽 ▾"
+                        format!("即時雙語預覽　#{preview_id} ▴")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_preview = !this.show_preview;
+                        this.flow.preview_collapsed = !this.flow.preview_collapsed;
                         cx.notify();
                     })),
+                "toggle",
+            ))
+            .when(
+                !self.flow.preview_collapsed && !self.project.cues.is_empty(),
+                |panel| {
+                    let (height, gap) = if window.viewport_size().height < px(730.) {
+                        (32., 4.)
+                    } else {
+                        (40., 8.)
+                    };
+                    let step = height + gap;
+                    let mut viewport = div().relative().w_full().overflow_hidden();
+                    // Backfills switch to their own neighbours instead of joining unrelated scenes.
+                    let (anchor, next, t) = rolling
+                        .filter(|(old, new, _)| *new == old + 1)
+                        .unwrap_or((current, current, 0.));
+                    let context = preview_context(anchor);
+                    let count = context.len();
+                    let shift = if count == 4 { t } else { 0. };
+                    viewport = viewport.h(px((count as f32 + t - shift) * step - gap));
+                    for (row, index) in (context.start..=next).enumerate() {
+                        let entry = if count < 4 && index > anchor {
+                            0.5 * (1. - t)
+                        } else {
+                            0.
+                        };
+                        viewport = viewport.child(preview_pair(
+                            &cues[index],
+                            index == current && active && !stopping,
+                            index == current,
+                            (row as f32 + entry - shift) * step,
+                            height,
+                        ));
+                    }
+                    #[cfg(test)]
+                    if preview_smoke_enabled() {
+                        let ids: Vec<_> = cues[context.start..=next]
+                            .iter()
+                            .map(|cue| cue.id)
+                            .collect();
+                        viewport = viewport.on_children_prepainted(move |bounds, window, _| {
+                            eprintln!(
+                                "{}",
+                                preview_smoke_layout(
+                                    preview_id,
+                                    t > 0.,
+                                    window.content_mask().bounds,
+                                    ids.iter().copied().zip(bounds).collect(),
+                                ),
+                            );
+                        });
+                    }
+                    panel.child(
+                        div()
+                            .rounded_lg()
+                            .bg(rgb(0xfff8f1))
+                            .child(viewport)
+                            .when_some(self.preview_frame.clone(), |preview, frame| {
+                                preview.child(
+                                    gpui::img(frame)
+                                        .w_full()
+                                        .h(px(70.))
+                                        .object_fit(gpui::ObjectFit::Cover),
+                                )
+                            }),
+                    )
+                },
             )
-            .when(self.show_preview, |panel| {
-                panel.child(
-                    div()
-                        .id("journey_preview_text")
-                        .max_h(px(145.))
-                        .overflow_y_scroll()
-                        .rounded_lg()
-                        .bg(rgb(0xfff4e8))
-                        .p_3()
-                        .text_sm()
-                        .when_some(self.preview_frame.clone(), |preview, frame| {
-                            preview.child(
-                                gpui::img(frame)
-                                    .w_full()
-                                    .h(px(70.))
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
-                        })
-                        .child(div().child(subtitle_crew::v11::without_tags(&cue.original)))
-                        .child(div().font_weight(FontWeight::BOLD).child(
-                            if cue.translation.is_empty() {
-                                "等待翻譯…".to_string()
-                            } else {
-                                subtitle_crew::v11::without_tags(&cue.translation)
-                            },
-                        )),
-                )
-            })
     }
 
     pub(super) fn journey_review(&mut self, cx: &mut Context<Self>) -> Div {
@@ -791,6 +1009,48 @@ impl Studio {
 mod tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn preview_context_keeps_three_preceding_cues_and_follows_backfills() {
+        assert_eq!(preview_context(0), 0..1);
+        assert_eq!(preview_context(7), 4..8);
+        assert_eq!(preview_context(2), 0..3);
+    }
+
+    #[test]
+    fn preview_smoke_reports_visual_order_and_unmodified_spacing() {
+        let rect = |top, height| Bounds {
+            origin: gpui::point(px(20.), px(top)),
+            size: size(px(300.), px(height)),
+        };
+        assert_eq!(
+            preview_smoke_layout(
+                9,
+                true,
+                rect(100., 104.),
+                vec![(10, rect(167., 32.)), (8, rect(95., 32.)), (9, rect(131., 32.))],
+            ),
+            "PREVIEW_SMOKE layout 9 1 20 100 300 104 8:20:95:300:32 9:20:131:300:32 10:20:167:300:32"
+        );
+        assert_eq!(
+            preview_smoke_layout(
+                10,
+                false,
+                rect(100., 104.),
+                vec![(9, rect(138., 32.)), (10, rect(100., 32.))],
+            ),
+            "PREVIEW_SMOKE layout 10 0 20 100 300 104 10:20:100:300:32 9:20:138:300:32"
+        );
+    }
+
+    #[test]
+    fn preview_cannot_roll_while_cancelling_or_stopped() {
+        assert!(preview_can_roll(true, false, false, false));
+        assert!(!preview_can_roll(true, true, false, false));
+        assert!(!preview_can_roll(true, false, false, true));
+        assert!(!preview_can_roll(true, false, true, false));
+        assert!(!preview_can_roll(false, false, false, false));
+    }
 
     #[test]
     fn manual_edit_selects_first_unlocked_missing_translation() {

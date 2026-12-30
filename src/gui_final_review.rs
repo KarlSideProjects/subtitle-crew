@@ -925,6 +925,9 @@ impl Studio {
                         .as_mut()
                         .and_then(|review| review.shortcut_focus.take());
                     let resumed = resume.is_some();
+                    if self.final_review.is_none() && !resumed {
+                        self.flow.technical_checked();
+                    }
                     let bulk_passed = self
                         .final_review
                         .as_mut()
@@ -1551,7 +1554,7 @@ impl Studio {
         cx.notify();
     }
 
-    fn blind_review_page(&self, cx: &mut Context<Self>) -> Div {
+    fn blind_review_page(&self, all_passed: bool, cx: &mut Context<Self>) -> Div {
         let progress = self.project.blind_audit_progress.as_ref().unwrap();
         #[cfg(test)]
         if std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some() {
@@ -1570,6 +1573,7 @@ impl Studio {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(
                         div()
                             .on_mouse_down(gpui::MouseButton::Left, crate::gui_journey::drag_window)
@@ -1581,7 +1585,8 @@ impl Studio {
                             .flex_col()
                             .child(div().text_lg().child("一起核對字幕"))
                             .child("先看原文、譯文和前後句，再記錄判定"),
-                    ),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.final_relay(all_passed))),
             )
             .child(div().text_sm().child(format!(
                 "盲審進度　{} / {}",
@@ -1784,12 +1789,7 @@ impl Studio {
                     review_button("blind_save", "儲存進度")
                         .on_click(cx.listener(|this, _, _, cx| this.action("save", cx))),
                 )
-                .when(
-                    self.final_review
-                        .as_ref()
-                        .is_some_and(|r| !r.rows.is_empty() && r.rows.iter().all(|row| row.passed)),
-                    |nav| nav.child(self.passed_export_button(cx)),
-                ),
+                .when(all_passed, |nav| nav.child(self.passed_export_button(cx))),
         )
         .child(
             div()
@@ -3399,18 +3399,18 @@ impl Studio {
     }
 
     pub(super) fn final_review_page(&self, cx: &mut Context<Self>) -> Div {
-        if self.blind_review_open() {
-            return self.blind_review_page(cx);
-        }
         let review = self.final_review.as_ref().unwrap();
+        let total = review.rows.len();
+        let passed = review.rows.iter().filter(|row| row.passed).count();
+        let all_passed = total > 0 && total == passed;
+        if self.blind_review_open() {
+            return self.blind_review_page(all_passed, cx);
+        }
         let rows = review.visible_rows();
         let position = rows
             .binary_search_by_key(&self.selected, |row| row.index)
             .ok();
-        let total = review.rows.len();
-        let passed = review.rows.iter().filter(|row| row.passed).count();
         let disputed = review.disputed_count();
-        let all_passed = total > 0 && total == passed;
         let complete = all_passed && rows.is_empty();
         let ratio = if total == 0 {
             0.
@@ -3533,7 +3533,7 @@ impl Studio {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .max_w(px(295.))
+                            .max_w(px(180.))
                             .child(
                                 div()
                                     .text_2xl()
@@ -3542,15 +3542,7 @@ impl Studio {
                             )
                             .child(review_caption(title).whitespace_nowrap().text_ellipsis()),
                     )
-                    .child(
-                        div()
-                            .w(px(84.))
-                            .h(px(56.))
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .child(gui_cat::cat_scene(5, false)),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.final_relay(all_passed)))
                     .child(self.final_bulk_actions(review, cx)),
             )
             .child(

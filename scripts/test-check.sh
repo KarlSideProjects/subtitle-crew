@@ -47,7 +47,14 @@ printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-s
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'bash scripts/block-phase.sh gui-blind-smoke' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
-chmod +x scripts/gui-smoke.sh scripts/gui-blind-smoke.sh scripts/gui-hybrid-smoke.sh scripts/gui-repair-smoke.sh
+cat > scripts/capture-ui.sh <<'SH'
+#!/bin/bash
+source scripts/gui-run.sh
+gui_run_dir gui-preview-smoke >/dev/null || exit 2
+echo preview >> calls
+exit "${PREVIEW:-0}"
+SH
+chmod +x scripts/capture-ui.sh scripts/gui-smoke.sh scripts/gui-blind-smoke.sh scripts/gui-hybrid-smoke.sh scripts/gui-repair-smoke.sh
 
 check_status() {
     local status=0
@@ -55,6 +62,7 @@ check_status() {
     [[ $status == "$3" ]] || { echo "Expected $3, got $status" >&2; exit 1; }
 }
 check_status 0 0 0
+PREVIEW=17 check_status 0 0 17
 check_status 7 0 7
 check_status 0 3 3
 status=0
@@ -67,7 +75,7 @@ status=0
 REPAIR=6 CORE=0 GUI=0 ./scripts/check.sh || status=$?
 [[ $status == 6 ]] || { echo "Expected repair GUI failure 6, got $status" >&2; exit 1; }
 rm hybrid-ran repair-ran
-check_status 0 3 0 --no-gui
+PREVIEW=17 check_status 0 3 0 --no-gui
 [[ ! -e hybrid-ran && ! -e repair-ran ]] || { echo '--no-gui ran hybrid GUI' >&2; exit 1; }
 check_status 0 0 2 --bad
 check_status 0 0 2 --ui --settings
@@ -93,8 +101,12 @@ check_status 99 3 3 --loading
 rm -r target/gui-runs
 
 : > calls
+PREVIEW=17 check_status 99 0 17 --preview
+[[ $(cat calls) == preview ]]
+rm -r target/gui-runs
+: > calls
 check_status 99 0 0 --ui
-[[ $(cat calls) == 'gui ' && -e hybrid-ran && -e repair-ran ]]
+[[ $(cat calls) == $'preview\ngui ' && -e hybrid-ran && -e repair-ran ]]
 rm -r target/gui-runs
 
 : > calls
@@ -137,7 +149,7 @@ after=$(find target/gui-runs -mindepth 1 -maxdepth 1 -type d | wc -l)
 [[ $((after - before)) == 2 ]]
 for run in target/gui-runs/run.*; do
     grep -qE '^phase=gui-smoke elapsed=[0-9]+s status=[03]$' "$run/phases.txt"
-    for suite in gui-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
+    for suite in gui-smoke gui-preview-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
         [[ -d $run/$suite ]] || { echo "Missing $suite in $run" >&2; exit 1; }
     done
 done

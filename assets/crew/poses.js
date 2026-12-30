@@ -187,6 +187,22 @@
       }
     }
 
+    if (action === "start" || action === "retry") {
+      const blend = smooth(.71, 1, t);
+      if (action === "retry") {
+        right *= 1 - smooth(.69, .88, t);
+        left = smooth(.8, 1, t);
+        arrow *= 1 - blend;
+        x *= 1 - blend;
+      }
+      y += (-9 - y) * blend;
+      head += (11 - head) * blend;
+      lean += (-5 - lean) * blend;
+      tail *= 1 - blend;
+      leftEar *= 1 - blend;
+      mouth += (1 - mouth) * blend;
+    }
+
     const { cat, eyes } = parts;
     cat.node.setAttribute("transform",
       `translate(${x} ${y}) rotate(${lean} ${cat.x} ${cat.y}) translate(757 214) scale(1.07) translate(-757 -214)`);
@@ -215,7 +231,7 @@
       const wrist = side * 68 * (1 - lift);
       sign.node.setAttribute("transform",
         `translate(${sign.x} ${sign.y}) rotate(${wrist}) scale(${size}) translate(${-sign.x} ${-sign.y})`);
-      sign.node.setAttribute("opacity", size < .14 ? 0 : 1);
+      sign.node.setAttribute("opacity", size < .26 ? 0 : 1);
     }
     parts.mouth.node.setAttribute("opacity", 1 - Math.max(dots, worry));
     show(parts.quietMouth, dots);
@@ -225,7 +241,7 @@
       const bob = Math.cos(phase - index * 1.3);
       dot.setAttribute("transform", `translate(0 ${-5 * bob})`);
     }
-    show(parts.arrow, arrow, `translate(-8 -31) rotate(${-24 * (1 - arrow)} 955 30)`);
+    show(parts.arrow, arrow, `translate(-20 -43) rotate(${-24 * (1 - arrow)} 955 30)`);
     show(parts.stars, stars, `translate(0 ${9 * (1 - stars) - y * .55})`);
     show(parts.alert, alert === 0 ? 0 : 1,
       `translate(936 114) scale(${alert}) translate(-936 -114)`);
@@ -361,6 +377,14 @@
     }
 
     frame.bob *= ["idle", "work", "wait"].includes(action) ? 1 : rise(1 - t) * rise(t);
+    // 開始和重試播完會直接接到工作列，先收回到工作第一格的姿勢。
+    if ((action === "start" || action === "retry") && t > .76) {
+      const work = motion("work", 0);
+      const blend = smooth(.76, 1, t);
+      for (const key of Object.keys(frame)) frame[key] = t === 1 ? work[key] : frame[key] + (work[key] - frame[key]) * blend;
+    }
+    frame.workBlend = action === "work" ? 1 :
+      action === "start" || action === "retry" ? smooth(.76, 1, t) : 0;
     return frame;
   }
 
@@ -370,7 +394,7 @@
       pose(p, m, action) {
         const speaking = m.lift * (.36 + .64 * Math.max(0, m.echo));
         rotate(p.pelican_head, m.look, 0, 3 * m.worry);
-        rotate(p.pelican_wing_left, -7 + 22 * m.lift + 13 * m.rhythm);
+        rotate(p.pelican_wing_left, -7 + 22 * m.lift + 6 * m.rhythm);
         rotate(p.pelican_wing_right, 5 - 20 * m.lift - 15 * m.echo);
         rotate(p.pelican_beak_upper, -11 * speaking);
         rotate(p.pelican_beak_lower, 27 * speaking - 3 * m.worry);
@@ -378,7 +402,7 @@
         rotate(p.pelican_leg_left, 6 * m.bob - 10 * m.hop);
         rotate(p.pelican_leg_right, -6 * m.bob + 10 * m.hop);
         rotate(p.pelican_accents, 7 * m.echo);
-        p.pelican_accents.node.setAttribute("opacity", ["wait", "done", "error"].includes(action) ? 0 : m.lift);
+        p.pelican_accents.node.setAttribute("opacity", ["idle", "wait", "done", "error"].includes(action) ? 0 : m.lift);
         scale(p.pelican_eyes, 1, m.blink);
       },
     },
@@ -405,7 +429,7 @@
       },
     },
     owl: {
-      badge: [755, 693], zoom: .92,
+      badge: [744, 686], zoom: .92,
       pose(p, m) {
         rotate(p.owlHead, -m.look, 0, 2 * m.worry);
         rotate(p.owlWing, 3 * m.lift + 9 * m.rhythm, 3 * m.echo, 16 * (1 - m.lift) - 5 * m.echo);
@@ -421,7 +445,7 @@
       badge: [345, 560], zoom: .96,
       pose(p, m, action) {
         rotate(p.hedgehog_head, m.look * .64);
-        rotate(p.hedgehog_arm, 24 - 37 * m.lift + 13 * m.rhythm);
+        rotate(p.hedgehog_arm, 24 - 30 * m.lift + 13 * m.rhythm);
         rotate(p.hedgehog_comb, -19 * m.echo + 6 * m.lift);
         rotate(p.hedgehog_paper_left, -9 * m.rhythm, -3 * m.rhythm, 8 * m.echo);
         rotate(p.hedgehog_paper_top, 14 * m.echo, 2 * m.echo, -10 * m.rhythm);
@@ -433,7 +457,7 @@
         rotate(p.hedgehog_ear_right, 5 * m.rhythm + 7 * m.worry);
         rotate(p.hedgehog_foot_left, 8 * m.hop);
         rotate(p.hedgehog_foot_right, -8 * m.hop);
-        p.hedgehog_accents.node.setAttribute("opacity", action === "work" ? .42 + .38 * m.lift : 0);
+        p.hedgehog_accents.node.setAttribute("opacity", (.42 + .38 * m.lift) * m.workBlend);
         scale(p.hedgehog_eyes, 1, m.blink);
         scale(p.hedgehog_mouth, 1, .49 + .5 * m.lift);
       },
@@ -467,13 +491,13 @@
           `translate(${x} ${y}) rotate(${armAngle}) scale(${stretch} 1) translate(${-x} ${-y})`);
         const wrist = -16 * m.echo + 7 * m.worry;
         rotate(p.squirrelHand, wrist);
-        rotate(p.jar, (sorting ? 2 : 7) * m.echo, 4 * m.rhythm, -3 * m.hop);
+        rotate(p.jar, (7 - 5 * m.workBlend) * m.echo, 4 * m.rhythm, -3 * m.hop);
         rotate(p.jarCap, -4 * m.rhythm);
-        const paperVisible = sorting && t >= 5 / 36 && t < 25 / 36;
+        const paperVisible = sorting && t >= 8 / 36 && t < 25 / 36;
         const approach = smooth(17 / 36, 21 / 36, t);
         const center = smooth(20 / 36, 23 / 36, t);
         const drop = smooth(20 / 36, 24 / 36, t);
-        show(p.jarPaper, paperVisible ? 1 : 0,
+        show(p.jarPaper, paperVisible ? smooth(7 / 36, 10 / 36, t) : 0,
           `translate(${1330 - 45 * center} ${565 + 75 * approach + 170 * drop})
            rotate(${-8 + 16 * approach - 8 * drop}) scale(${1 - .23 * approach - .17 * drop})`);
         scale(p.squirrelEyes, 1, m.blink);
@@ -483,7 +507,8 @@
     firefly: {
       badge: [1280, 88], zoom: .94,
       pose(p, m, action, t) {
-        const flutter = action === "work" ? Math.sin(5 * TAU * t) : 0;
+        const flutter = action === "work" ? Math.sin(5 * TAU * t)
+          : action === "idle" || action === "wait" ? .46 * Math.sin(3 * TAU * t) : 0;
         rotate(p["firefly-wing-upper"], -14 + 10 * m.rhythm + 15 * flutter);
         rotate(p["firefly-wing-lower"], 17 + 8 * m.echo + 14 * flutter);
         rotate(p["firefly-arm-left"], -28 + 18 * m.lift + 8 * m.rhythm);

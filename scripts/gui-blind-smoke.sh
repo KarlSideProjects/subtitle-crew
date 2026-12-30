@@ -30,7 +30,7 @@ if [[ ${1:-} == --inside ]]; then
     sleep 1
     if [[ ${BLIND_CAPTURE_ONLY:-} ]]; then exit; fi
     # The following coordinates target the synthetic screen captured above.
-    xdotool mousemove --window "$window" 108 443 click 1
+    xdotool mousemove --window "$window" 108 457 click 1
     sleep 1
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/reasons.png"
     xdotool windowsize "$window" 980 660
@@ -38,17 +38,17 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/reasons-small.png"
     xdotool windowsize "$window" 1200 760
     sleep 1
-    xdotool mousemove --window "$window" 35 519 click 1
+    xdotool mousemove --window "$window" 35 541 click 1
     sleep 1
     grep -q 'SMOKE_BLIND_VERDICT error 人稱' "$BLIND_LOG/app.log"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/second.png"
-    xdotool mousemove --window "$window" 40 443 click 1
+    xdotool mousemove --window "$window" 40 457 click 1
     sleep .5
-    xdotool mousemove --window "$window" 40 443 click 1
+    xdotool mousemove --window "$window" 40 457 click 1
     sleep 1
     grep -q 'SMOKE_BLIND_PAGE 3' "$BLIND_LOG/app.log"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/complete.png"
-    xdotool mousemove --window "$window" 170 192 click 1
+    xdotool mousemove --window "$window" 170 212 click 1
     for n in {1..50}; do grep -q 'SMOKE_BLIND_APPROVAL' "$BLIND_LOG/app.log" && break; sleep .2; done
     grep -q 'SMOKE_BLIND_ISSUES.*盲審人工標記有錯：人稱' "$BLIND_LOG/app.log"
     grep -q 'SMOKE_BLIND_APPROVAL blocked=true accepted=true' "$BLIND_LOG/app.log"

@@ -45,7 +45,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 825 50 click 1
     sleep 2
     capture journey
-    xdotool mousemove --window "$window" 735 240 click 1
+    xdotool mousemove --window "$window" 573 488 click 1
     wait_event 'SMOKE_METHOD prompt'
     wait_event 'SMOKE_HYBRID_PROMPT 合成驗收提示：逐句翻譯並保留原意。'
     grep -q 'SMOKE_HYBRID_PROMPT .*合成驗收第二段。 builtin=false' "$HYBRID_LOG/app.log"

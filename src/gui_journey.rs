@@ -272,7 +272,7 @@ impl Studio {
         let page = match self.journey {
             Journey::Home => self.journey_home(loading, cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
-            Journey::Working => self.journey_working(cx),
+            Journey::Working => self.journey_working(window, cx),
             Journey::Review => self.journey_review(cx),
             Journey::Done => self.journey_done(all_passed, cx),
             Journey::Workbench => unreachable!(),
@@ -496,7 +496,7 @@ impl Studio {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.crew_sidebar(step, pending, issues, loading, cx)),
+                            .child(self.crew_sidebar(step, pending, issues, loading, display, cx)),
                     ),
             )
     }
@@ -593,8 +593,11 @@ impl Studio {
                                     .py_3()
                                     .child("選擇影片或字幕檔  →")
                                     .when(available, |button| {
-                                        button.cursor_pointer().on_click(
-                                            cx.listener(|this, _, _, cx| this.action("choose", cx)),
+                                        super::gui_pages::preview_smoke_control(
+                                            button.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| this.action("choose", cx),
+                                            )),
+                                            "open",
                                         )
                                     }),
                             ),

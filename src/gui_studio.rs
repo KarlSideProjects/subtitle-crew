@@ -3,12 +3,44 @@ use crate::gui_cat::CatStage;
 
 #[derive(Default)]
 pub(super) struct PreviewCache {
+    latest_id: Option<usize>,
+    // Only queue accepted IDs. Resolve text from the current project when drawing.
+    roll: std::collections::VecDeque<usize>,
+    roll_started: Option<Instant>,
     cached: Option<(u64, usize, usize, usize, subtitle_crew::model::Cue)>,
     stale: Option<(u64, bool)>,
 }
 
 impl PreviewCache {
+    pub(super) fn follow_applied(&mut self, id: usize) {
+        if self.roll.back() != Some(&id) {
+            self.roll.push_back(id);
+        }
+        self.latest_id = Some(id);
+        self.cached = None;
+    }
+
+    pub(super) fn skip_roll(&mut self) {
+        self.roll.clear();
+        self.roll.extend(self.latest_id);
+        self.roll_started = None;
+    }
+
+    pub(super) fn rolling_pair(&mut self, now: Instant) -> Option<(usize, usize, f32)> {
+        let next = *self.roll.get(1)?;
+        let elapsed = now.duration_since(*self.roll_started.get_or_insert(now));
+        let t = ((elapsed.as_secs_f32() - 0.42) / 0.30).clamp(0., 1.);
+        if t >= 1. {
+            self.roll.pop_front();
+            self.roll_started = None;
+            return self.rolling_pair(now);
+        }
+        Some((self.roll[0], next, t * t * (3. - 2. * t)))
+    }
+
     pub(super) fn invalidate(&mut self) {
+        self.latest_id = None;
+        self.skip_roll();
         self.cached = None;
         self.stale = None;
     }
@@ -49,10 +81,17 @@ impl PreviewCache {
                 .iter()
                 .filter(|cue| cue.translation.trim().is_empty())
                 .count();
-            let cue = cues
-                .iter()
-                .rev()
-                .find(|cue| !cue.translation.trim().is_empty())
+            let cue = self
+                .latest_id
+                .and_then(|id| cues.iter().find(|cue| cue.id == id))
+                .or_else(|| {
+                    crate::gui_pages::first_editable_untranslated(cues).map(|index| &cues[index])
+                })
+                .or_else(|| {
+                    cues.iter()
+                        .rev()
+                        .find(|cue| !cue.translation.trim().is_empty())
+                })
                 .or_else(|| cues.first())
                 .cloned()
                 .unwrap_or_default();
@@ -399,6 +438,63 @@ mod tests {
         cache.invalidate();
         assert_eq!(cache.get(2, &first).0, 1);
         assert_eq!(cache.get(2, &[]).0, 0);
+    }
+
+    #[test]
+    fn preview_roll_keeps_batch_order_and_stops_at_the_latest_result() {
+        let mut cache = PreviewCache::default();
+        let start = Instant::now();
+        for id in [3, 3, 1, 2] {
+            cache.follow_applied(id);
+        }
+        assert_eq!(cache.rolling_pair(start), Some((3, 1, 0.)));
+        let (_, _, t) = cache
+            .rolling_pair(start + Duration::from_millis(570))
+            .unwrap();
+        assert!((t - 0.5).abs() < 0.001);
+        assert_eq!(
+            cache.rolling_pair(start + Duration::from_millis(730)),
+            Some((1, 2, 0.))
+        );
+        assert_eq!(
+            cache.rolling_pair(start + Duration::from_millis(1460)),
+            None
+        );
+        cache.follow_applied(7);
+        cache.skip_roll();
+        assert_eq!(cache.rolling_pair(start), None);
+        cache.follow_applied(4);
+        assert_eq!(cache.rolling_pair(start), Some((7, 4, 0.)));
+        cache.invalidate();
+        cache.follow_applied(5);
+        assert_eq!(cache.rolling_pair(start), None);
+    }
+
+    #[test]
+    fn live_preview_follows_accepted_results_even_when_filling_earlier_gaps() {
+        let mut cache = PreviewCache::default();
+        let mut cues: Vec<_> = [10, 20, 30]
+            .into_iter()
+            .map(|id| subtitle_crew::model::Cue {
+                id,
+                original: format!("原文 {id}"),
+                ..Default::default()
+            })
+            .collect();
+        cues[2].translation = "舊譯文".into();
+        assert_eq!(cache.get(1, &cues).1.id, 10);
+        cues[1].translation = "第二句".into();
+        cache.follow_applied(20);
+        assert_eq!(cache.get(2, &cues).1.id, 20);
+        cues[0].translation = "補翻第一句".into();
+        cache.follow_applied(10);
+        let (pending, pair) = cache.get(3, &cues);
+        assert_eq!(pending, 0);
+        assert_eq!(pair.original, "原文 10");
+        assert_eq!(pair.translation, "補翻第一句");
+        cache.invalidate();
+        cues[1].translation.clear();
+        assert_eq!(cache.get(4, &cues).1.id, 20);
     }
 
     #[test]

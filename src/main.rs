@@ -1234,6 +1234,7 @@ impl Studio {
             return;
         }
         self.flow.begin();
+        self.preview_cache.invalidate();
         self.starting = true;
         let preparation_cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(preparation_cancel.clone());
@@ -1366,7 +1367,7 @@ impl Studio {
                 let stop = preparation_cancel.clone();
                 this.update(cx, |this, cx| {
                     this.cancel = Some(stop.clone());
-                    this.flow.last_station = Some(1);
+                    this.flow.start_station(1);
                     this.flow.log("開始掃描全片名詞");
                     this.status = "正在整理全片名詞，完成後只要確認不確定的詞".into();
                     cx.notify();
@@ -1552,7 +1553,7 @@ impl Studio {
                 engine::start_translation(shared.clone(), config, mode)
             };
             this.update(cx, |this, cx| {
-                this.flow.last_station = Some(if review_only { 3 } else { 2 });
+                this.flow.start_station(if review_only { 3 } else { 2 });
                 this.flow.log("準備翻譯");
                 this.flow.translating = Some("準備翻譯");
                 this.cancel = Some(job.cancel.clone());
@@ -1650,7 +1651,7 @@ impl Studio {
                                 }
                             }
                             engine::TranslationEvent::SmartProgress(progress) => {
-                                this.flow.last_station = Some(3);
+                                this.flow.start_station(3);
                                 #[cfg(test)]
                                 if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
                                     let left = this.project.cues.iter().filter(|cue| cue.translation.trim().is_empty()).count();
@@ -1819,6 +1820,7 @@ impl Studio {
                                         this.suggestion_prompts.retain(|suggestion_id, _| {
                                             !stale.contains(suggestion_id)
                                         });
+                                        this.preview_cache.follow_applied(id);
                                         this.revision += 1;
                                         this.status = format!("已翻譯字幕 #{}", id);
                                     } else {
@@ -1836,6 +1838,7 @@ impl Studio {
                                     Some(cue.version),
                                     job.cancel.load(Ordering::Relaxed),
                                 ) {
+                                    this.preview_cache.follow_applied(cue.id);
                                     this.revision += 1;
                                     this.restore_review();
                                     this.status = format!("已翻譯字幕 #{}", cue.id);
@@ -1854,6 +1857,7 @@ impl Studio {
                                     Some(cue.version),
                                     job.cancel.load(Ordering::Relaxed),
                                 ) {
+                                    this.preview_cache.follow_applied(cue.id);
                                     this.revision += 1;
                                     this.status = format!("已改善字幕 #{}", cue.id);
                                 } else {

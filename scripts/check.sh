@@ -5,7 +5,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 usage() {
-    printf '用法：%s [--no-gui | --asr | --settings | --loading | --ui | --windows]\n' "$0" >&2
+    printf '用法：%s [--no-gui | --asr | --settings | --loading | --preview | --ui | --windows]\n' "$0" >&2
     exit 2
 }
 (( $# <= 1 )) || usage
@@ -96,7 +96,9 @@ run_selected() {
             ./scripts/gui-smoke.sh --settings-only
             ;;
         --loading) ./scripts/gui-smoke.sh --loading-only ;;
+        --preview) ./scripts/capture-ui.sh ;;
         --ui)
+            ./scripts/capture-ui.sh
             ./scripts/gui-smoke.sh
             ./scripts/gui-blind-smoke.sh
             ./scripts/gui-hybrid-smoke.sh
@@ -186,6 +188,7 @@ tests=$phase_pid
 status=0
 wait "$tests" || { status=$?; echo "核心驗收失敗 ($status)" >&2; }
 wait "$gui" || { status=$?; echo "GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-smoke.sh" >&2; }
+check_phase gui-preview-smoke ./scripts/capture-ui.sh --suite || { status=$?; echo "預覽驗收失敗 ($status)，可單跑 ./scripts/check.sh --preview" >&2; }
 check_phase gui-blind-smoke ./scripts/gui-blind-smoke.sh || { status=$?; echo "盲審 GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-blind-smoke.sh" >&2; }
 check_phase gui-hybrid-smoke ./scripts/gui-hybrid-smoke.sh || { status=$?; echo "混合初翻 GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-hybrid-smoke.sh" >&2; }
 check_phase gui-repair-smoke ./scripts/gui-repair-smoke.sh --mock-built || { status=$?; echo "補譯 GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-repair-smoke.sh" >&2; }

@@ -59,6 +59,11 @@
       }
       expected.set(action, poses);
     }
+    for (const action of ['start', 'retry']) {
+      if (!samePose(expected.get(action).at(-1), expected.get('work')[0])) {
+        throw new Error(`${name} / ${action} 接到工作時姿勢跳動`);
+      }
+    }
     const reused = source.cloneNode(true);
     for (const index of frames) {
       const frame = (index * 17 + 11) % frames.length;

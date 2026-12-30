@@ -4,7 +4,8 @@ mod inspect;
 mod methods;
 
 use super::*;
-use gpui::{Animation, AnimationExt};
+use gui_cat::{Action, Motion};
+use std::{cell::Cell, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HistoryKind {
@@ -26,10 +27,13 @@ pub(super) struct Flow {
     expanded: bool,
     selected: Option<usize>,
     route_selected: Option<usize>,
-    route_preview: (u64, Option<std::time::Instant>),
+    route_preview: (u64, Option<(Action, std::time::Instant)>),
+    relay: Cell<Relay>,
+    motion: [std::cell::Cell<Option<Playback>>; 7],
     method_tab: methods::Tab,
     pub(super) smart: subtitle_crew::smart::Progress,
     pub(super) translation_counts: Option<(usize, usize, usize, usize)>,
+    pub(super) preview_collapsed: bool,
     pub(super) waiting_since: Option<std::time::Instant>,
     pub scan: usize,
     pub confirming: usize,
@@ -53,10 +57,130 @@ pub(super) struct Flow {
     pub(super) last_station: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct Playback {
+    retry_seen: usize,
+    motion: Motion,
+    since: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Relay {
+    station: usize,
+    flight: Option<(usize, usize, u64, Instant)>,
+}
+
+impl Relay {
+    fn advance(self, to: usize) -> Self {
+        if self.station == to {
+            return self;
+        }
+        let sequence = self.flight.map_or(1, |f| f.2 + 1);
+        Self {
+            station: to,
+            flight: (to > self.station).then(|| (self.station, to, sequence, Instant::now())),
+        }
+    }
+}
+
+enum StationState {
+    Inactive,
+    Ready,
+    Running,
+    Finished,
+    Failed,
+}
+
+fn is_retry(label: &str) -> bool {
+    label.contains("重試") || matches!(label, "補譯未翻句" | "再次補譯未翻句")
+}
+
 impl Flow {
+    pub(super) fn start_station(&mut self, station: usize) {
+        self.last_station = Some(station);
+        self.relay.set(self.relay.get().advance(station));
+    }
+
+    pub(super) fn technical_checked(&self) {
+        // 技術全檢同步完成，交棒經過刺蝟，不延後開啟終審。
+        self.relay.set(self.relay.get().advance(5));
+    }
+
+    fn preview_action(&mut self, action: Action) {
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!("SMOKE_CREW_PREVIEW {action:?}");
+        }
+        self.route_preview.0 = self.route_preview.0.wrapping_add(1);
+        self.route_preview.1 = Some((action, std::time::Instant::now()));
+    }
+
+    fn station_motion(&self, station: usize, state: StationState) -> Motion {
+        use Motion::{Frozen, Live, Still};
+        use StationState::*;
+        let now = std::time::Instant::now();
+        let player = &self.motion[station];
+        let previous = player.get();
+        let last = previous.map_or(Still, |p| p.motion);
+        let running = matches!(
+            last,
+            Live(
+                Action::Start | Action::Wait | Action::Work | Action::Retry,
+                _
+            )
+        );
+        let mut retry_seen = previous.map_or(0, |p| p.retry_seen);
+        let next = match state {
+            Inactive => Still,
+            Ready => Live(Action::Idle, 0),
+            Failed => Live(Action::Error, 0),
+            Finished
+                if running
+                    || last == Live(Action::Done, 0)
+                    || (station == 6 && last == Live(Action::Idle, 0)) =>
+            {
+                Live(Action::Done, 0)
+            }
+            Finished => Frozen(Action::Done),
+            Running if self.waiting_since.is_some() && self.last_station == Some(station) => {
+                Live(Action::Wait, 0)
+            }
+            Running
+                if station == 2
+                    && self.translating.is_some_and(is_retry)
+                    && (retry_seen != self.retries
+                        || last == Live(Action::Retry, self.retries)) =>
+            {
+                retry_seen = self.retries;
+                Live(Action::Retry, self.retries)
+            }
+            Running if running && last != Live(Action::Start, 0) => Live(Action::Work, 0),
+            Running => Live(Action::Start, 0),
+        };
+        // GPUI drops element state when a panel is hidden. Keep one-shot
+        // deadlines outside the element so reopening cannot restart them.
+        if let Some(old) = previous.filter(|p| p.motion == next) {
+            if now.duration_since(old.since) >= gui_cat::STATION_DURATION {
+                return match next {
+                    Live(Action::Idle, _) => Still,
+                    Live(action @ (Action::Done | Action::Error), _) => Frozen(action),
+                    Live(Action::Start | Action::Retry, _) => Live(Action::Work, 0),
+                    _ => next,
+                };
+            }
+        } else {
+            player.set(Some(Playback {
+                retry_seen,
+                motion: next,
+                since: now,
+            }));
+        }
+        next
+    }
+
     pub fn smart_progress(&mut self, progress: &subtitle_crew::smart::Progress) {
         if progress.total > 0 {
-            self.last_station = Some(3);
+            self.start_station(3);
             self.log_kind(
                 HistoryKind::Other,
                 format!(
@@ -72,6 +196,10 @@ impl Flow {
         *self = Self {
             history: std::mem::take(&mut self.history),
             expanded: self.expanded,
+            relay: Cell::new(Relay {
+                station: self.relay.get().station,
+                ..Relay::default()
+            }),
             exported: self.exported,
             review_restart_needed: self.review_restart_needed,
             ..Default::default()
@@ -97,7 +225,7 @@ impl Flow {
         }
     }
     pub fn review(&mut self, label: &'static str, done: usize, total: usize) {
-        self.last_station = Some(3);
+        self.start_station(3);
         let kind = match label {
             "審校" | "核對原意" => HistoryKind::Model,
             _ => HistoryKind::Other,
@@ -141,7 +269,7 @@ impl Flow {
         if review {
             self.review(label, self.previous + done, self.previous + total);
         } else {
-            self.last_station = Some(2);
+            self.start_station(2);
             self.log_kind(
                 match label {
                     "混合初翻"
@@ -166,8 +294,7 @@ impl Flow {
             self.translating = Some(label);
             self.batch = total;
             self.progress = done;
-            if label.contains("重試") || matches!(label, "補譯未翻句" | "再次補譯未翻句")
-            {
+            if is_retry(label) {
                 self.retries += 1;
             }
         }
@@ -387,8 +514,114 @@ fn route_live_station(step: usize, needs_final_review: bool, reviewing: bool) ->
     }
 }
 
+fn next_relay_station(live: usize, labels: &[&str; 7], pending: usize) -> Option<usize> {
+    if live == 3 && pending > 0 {
+        return Some(2);
+    }
+    (live + 1..labels.len()).find(|&i| !matches!(labels[i], "略過" | "未派工" | "完成" | "已檢查"))
+}
+
+#[test]
+fn next_relay_station_tracks_skips_and_per_batch_review() {
+    let mut labels = ["待處理"; 7];
+    assert_eq!(next_relay_station(2, &labels, 10), Some(3));
+    labels[3] = "略過";
+    assert_eq!(next_relay_station(2, &labels, 10), Some(4));
+    labels[4] = "略過";
+    labels[5] = "略過";
+    assert_eq!(next_relay_station(2, &labels, 10), Some(6));
+    assert_eq!(next_relay_station(3, &labels, 1), Some(2));
+    assert_eq!(next_relay_station(6, &labels, 0), None);
+}
+
 fn station_is_working(station: usize, working: Option<usize>, status: &str) -> bool {
     working == Some(station) && matches!(status, "目前" | "進行中")
+}
+
+#[test]
+fn station_clips_follow_events_without_replaying_on_resume() {
+    use Motion::{Frozen, Live, Still};
+    use StationState::*;
+    let mut f = Flow::default();
+    let expire = |flow: &Flow| {
+        let mut player = flow.motion[2].get().unwrap();
+        player.since -= gui_cat::STATION_DURATION;
+        flow.motion[2].set(Some(player));
+    };
+    assert_eq!(f.station_motion(2, Finished), Frozen(Action::Done));
+    assert_eq!(f.station_motion(2, Inactive), Still);
+    assert_eq!(f.station_motion(2, Finished), Frozen(Action::Done));
+    assert_eq!(f.station_motion(2, Ready), Live(Action::Idle, 0));
+    expire(&f);
+    assert_eq!(f.station_motion(2, Ready), Still);
+    f.update("正在初譯", 0, 3, false);
+    assert_eq!(f.station_motion(2, Running), Live(Action::Start, 0));
+    expire(&f);
+    assert_eq!(f.station_motion(2, Running), Live(Action::Work, 0));
+    f.waiting_since = Some(std::time::Instant::now());
+    assert_eq!(f.station_motion(2, Running), Live(Action::Wait, 0));
+    f.waiting_since = None;
+    assert_eq!(f.station_motion(2, Running), Live(Action::Work, 0));
+    for n in 1..=2 {
+        f.update("拆批重試", 0, 3, false);
+        assert_eq!(f.station_motion(2, Running), Live(Action::Retry, n));
+    }
+    f.waiting_since = Some(std::time::Instant::now());
+    assert_eq!(f.station_motion(2, Running), Live(Action::Wait, 0));
+    f.waiting_since = None;
+    assert_eq!(f.station_motion(2, Running), Live(Action::Work, 0));
+    assert_eq!(f.station_motion(2, Running), Live(Action::Work, 0));
+    assert_eq!(f.station_motion(2, Failed), Live(Action::Error, 0));
+    expire(&f);
+    assert_eq!(f.station_motion(2, Failed), Frozen(Action::Error));
+    f.begin();
+    assert_eq!(f.station_motion(2, Running), Live(Action::Start, 0));
+    assert_eq!(f.station_motion(2, Finished), Live(Action::Done, 0));
+    expire(&f);
+    for (action, _) in gui_cat::ACTIONS {
+        f.preview_action(action);
+        assert_eq!(f.station_motion(2, Finished), Frozen(Action::Done));
+        assert_eq!((f.last_station, f.progress, f.retries), (None, 0, 0));
+    }
+}
+
+#[test]
+fn relay_tracks_events_not_previews_or_retries() {
+    let mut flow = Flow::default();
+    flow.start_station(1);
+    assert_eq!(flow.relay.get().flight.map(|f| (f.0, f.1)), Some((0, 1)));
+    flow.update("正在初譯", 0, 2, false);
+    let flight = flow.relay.get().flight.unwrap();
+    assert_eq!((flight.0, flight.1), (1, 2));
+    flow.update("補譯未翻句", 0, 1, false);
+    flow.preview_action(Action::Done);
+    assert_eq!(flow.relay.get().flight, Some(flight));
+    flow.review("審校", 0, 1);
+    assert_eq!(flow.relay.get().flight.map(|f| (f.0, f.1)), Some((2, 3)));
+    flow.update("正在初譯", 0, 1, false);
+    assert!(flow.relay.get().flight.is_none());
+    flow.review("審校", 1, 1);
+    flow.technical_checked();
+    let checked = flow.relay.get().flight.unwrap();
+    assert_eq!((checked.0, checked.1), (3, 5));
+    flow.technical_checked();
+    assert_eq!(flow.relay.get().flight, Some(checked));
+    flow.begin();
+    assert!(flow.relay.get().flight.is_none());
+}
+
+#[test]
+fn station_retry_sequence_resets_for_each_job() {
+    let mut flow = Flow::default();
+    for _ in 0..2 {
+        flow.begin();
+        flow.update("重試本批未翻句", 0, 1, false);
+        assert_eq!(
+            flow.station_motion(2, StationState::Running),
+            Motion::Live(Action::Retry, 1)
+        );
+        flow.station_motion(2, StationState::Failed);
+    }
 }
 
 #[test]
@@ -590,18 +823,13 @@ fn saved_review_status_distinguishes_pending_and_live_work() {
     );
 }
 
-fn flow_motion(busy: bool, stopping: bool, stopped: bool) -> bool {
-    busy && !stopping && !stopped
-}
-
-fn workbench_character(node: usize, final_node: usize, needs_final_review: bool) -> usize {
-    if node != final_node {
-        node
-    } else if needs_final_review {
-        5
-    } else {
-        6
-    }
+struct RelayView {
+    titles: [&'static str; 7],
+    status: [&'static str; 7],
+    live: usize,
+    strip: Div,
+    motions: [Motion; 7],
+    can_preview: bool,
 }
 
 impl Studio {
@@ -719,30 +947,45 @@ impl Studio {
         }
     }
 
-    pub(super) fn crew_sidebar(
+    fn relay_view(
         &self,
         step: usize,
         pending: usize,
         issues: usize,
-        loading: Option<gui_journey::FileLoadingStatus>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        use inspect::Tab;
+        loading: bool,
+        final_passed: bool,
+    ) -> RelayView {
         let f = &self.flow;
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
-        let all_passed = step == 6 && new_case && self.all_translations_passed();
+        let all_passed = step == 6 && new_case && (final_passed || self.all_translations_passed());
+        let checked_copy = self.final_review.is_some()
+            || self
+                .final_resume
+                .as_ref()
+                .is_some_and(|r| r.revision == self.revision);
         let stopping = self
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed));
         let active = (self.starting || self.cancel.is_some()) && !f.stopped && !stopping;
-        let live = route_live_station(
+        let fallback = route_live_station(
             step,
             new_case && !saved && !all_passed,
             active && f.reviewing,
         );
+        let live = if loading || step <= 1 {
+            0
+        } else if active || stopping || f.stopped {
+            f.last_station.unwrap_or(0)
+        } else if let Some(failed) = f.error_station.filter(|_| f.error.is_some()) {
+            failed
+        } else if fallback == 5 && !checked_copy {
+            4
+        } else {
+            fallback
+        };
         let loaded = !self.project.cues.is_empty();
         let names_enabled = self.project.settings.advanced.review_v9
             || self.project.settings.advanced.v11.quality > 0;
@@ -766,7 +1009,6 @@ impl Studio {
             f.total > 0 || f.smart.total > 0,
             &self.project.review_session.units,
         );
-        let selected = f.route_selected.unwrap_or(live).min(6);
         let titles = [
             "讀取字幕",
             "整理名詞",
@@ -780,6 +1022,205 @@ impl Studio {
             "集中終審",
             "匯出副本",
         ];
+        let working = if loading && !stopping {
+            Some(0)
+        } else {
+            f.last_station.filter(|&station| active && station == live)
+        };
+        let can_preview = !active
+            && !stopping
+            && !f.stopped
+            && !loading
+            && f.dialog.is_none()
+            && f.error.is_none()
+            && !review_failed
+            && !review_incomplete;
+        let preview = f.route_preview.1.and_then(|(action, started)| {
+            (can_preview && started.elapsed() < gui_cat::STATION_DURATION)
+                .then_some(Motion::Preview(action, f.route_preview.0))
+        });
+        let mut status = [""; 7];
+        let mut completed = [false; 7];
+        let motions = std::array::from_fn(|i| {
+            let complete = match i {
+                0 => loaded,
+                1 => self.project.glossary.complete,
+                2 => !self.project.cues.is_empty() && pending == 0,
+                3 => review_station_complete(
+                    pending,
+                    route.review_off,
+                    active,
+                    f.stopped,
+                    f.error.is_some() || f.failed > 0 || f.smart.failed > 0 || review_incomplete,
+                    if route.smart {
+                        f.smart.total > 0 && f.smart.completed == f.smart.total
+                    } else {
+                        f.total > 0 && f.done >= f.total
+                    },
+                ),
+                4 => new_case && (saved || checked_copy),
+                5 => new_case && (saved || all_passed),
+                6 => saved,
+                _ => false,
+            };
+            let skipped = loaded
+                && (((i == 4 || i == 5) && !new_case)
+                    || (i == 1 && names_skipped)
+                    || (i == 3 && route.review_off && !(active && f.reviewing)));
+            let review_status = review_station_status(
+                active && f.reviewing,
+                active,
+                review_seen,
+                !active && pending == 0 && step >= 5,
+                review_failed,
+                review_seen && f.stopped,
+                complete,
+                review_incomplete,
+                manual,
+            );
+            let review_override = if i == 3 && !skipped {
+                saved_review.or(match review_status {
+                    "進行中" | "系統錯誤" | "審校未完成" | "待人工確認" | "已停止" => {
+                        Some(review_status)
+                    }
+                    "未派工" if !skipped => Some(review_status),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let value = if working == Some(i) && !skipped {
+                "進行中"
+            } else if let Some(status) = review_override {
+                status
+            } else if skipped {
+                "略過"
+            } else if i == live && f.stopped {
+                "已停止"
+            } else if current_station_failed(active, i, live, f.error_station, f.error.is_some()) {
+                "系統錯誤"
+            } else if complete {
+                "完成"
+            } else if new_case && step == 6 && !saved && i == 4 {
+                "待終審檢查"
+            } else if new_case && step == 6 && !saved && i == 5 {
+                if checked_copy {
+                    "終審中"
+                } else {
+                    "待終審"
+                }
+            } else if i == live {
+                "目前"
+            } else {
+                "待處理"
+            };
+            let checked = matches!(value, "完成" | "已檢查");
+            let state = if stopping || f.stopped || value == "已停止" {
+                StationState::Inactive
+            } else if value == "系統錯誤" {
+                StationState::Failed
+            } else if station_is_working(i, working, value) {
+                StationState::Running
+            } else if checked {
+                StationState::Finished
+            } else if i == live && (value == "目前" || value == "終審中") {
+                StationState::Ready
+            } else {
+                StationState::Inactive
+            };
+            let motion = f.station_motion(i, state);
+            status[i] = value;
+            completed[i] = checked;
+            preview
+                .filter(|_| {
+                    f.route_selected == Some(i)
+                        && f.inspect.tab == inspect::Tab::Route
+                        && self.final_review.is_none()
+                        && self.journey != gui_journey::Journey::Workbench
+                })
+                .unwrap_or(motion)
+        });
+        let blocked = stopping
+            || f.stopped
+            || (!active && (f.error.is_some() || review_failed || review_incomplete));
+        let mut relay = f.relay.get();
+        if blocked || loading {
+            relay.flight = None;
+        } else if all_passed && relay.station == 5 {
+            relay = relay.advance(6);
+        } else if checked_copy && !all_passed && relay.station == 6 {
+            relay = relay.advance(5);
+        }
+        f.relay.set(relay);
+        let flight = relay.flight.filter(|&(_, to, _, _)| to == live);
+        let strip = gui_cat::relay_strip(
+            titles,
+            motions,
+            (!blocked && !saved).then_some(live),
+            completed,
+            flight,
+        );
+        RelayView {
+            titles,
+            status,
+            live,
+            strip,
+            motions,
+            can_preview,
+        }
+    }
+
+    pub(super) fn final_relay(&self, all_passed: bool) -> Div {
+        let issues = self
+            .issue_cache
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .map_or(0, |(_, ids)| ids.len());
+        self.relay_view(6, 0, issues, false, all_passed).strip
+    }
+
+    pub(super) fn crew_sidebar(
+        &self,
+        step: usize,
+        pending: usize,
+        issues: usize,
+        loading: Option<gui_journey::FileLoadingStatus>,
+        display: gui_studio::Display,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use inspect::Tab;
+        let f = &self.flow;
+        let route = flow_text(&self.project.settings.advanced, self.mode);
+        let saved = f.exported == Some(self.revision) && self.output_path.is_some();
+        let new_case = self.project.original_baseline.is_some();
+        let all_passed = step == 6 && new_case && self.all_translations_passed();
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let active = (self.starting || self.cancel.is_some()) && !f.stopped && !stopping;
+        let RelayView {
+            titles,
+            status: labels,
+            live,
+            strip,
+            motions,
+            can_preview,
+        } = self.relay_view(step, pending, issues, loading.is_some(), false);
+        let loaded = !self.project.cues.is_empty();
+        let names_enabled = self.project.settings.advanced.review_v9
+            || self.project.settings.advanced.v11.quality > 0;
+        let names_skipped = names_station_skipped(
+            loaded,
+            names_enabled,
+            step,
+            self.project.glossary.scanned,
+            self.project.glossary.complete,
+        );
+        let review_incomplete = self.review_incomplete();
+        let review_failed = self.review_system_error();
+        let manual = issues > 0 && !all_passed;
+        let selected = f.route_selected.unwrap_or(live).min(6);
         let mut d = ROUTE_DETAILS[selected];
         if selected == 2 && self.project.settings.advanced.hybrid_draft {
             d = [
@@ -966,6 +1407,50 @@ impl Studio {
                     if manual { issues } else { 0 },
                 ))
             });
+        let next_station = next_relay_station(live, &labels, pending);
+        let stations =
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w_full()
+                .child(strip)
+                .child(div().absolute().inset_0().flex().children(
+                    labels.into_iter().enumerate().map(|(i, _)| {
+                        div()
+                            .id(("route_station", i))
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .hover(|cell| cell.bg(gpui::rgba(0xad452a10)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flow.inspect.tab = Tab::Route;
+                                this.flow.route_selected = Some(i);
+                                if can_preview {
+                                    this.flow.preview_action(Action::Work);
+                                }
+                                this.show_flow_details = true;
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_STATION {}", i + 1);
+                                }
+                                cx.notify();
+                            }))
+                    }),
+                ));
+        panel = panel.child(stations).child(div().flex().w_full().children(
+            labels.into_iter().enumerate().map(|(i, label)| {
+                div()
+                    .flex_1()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(if i == live { 0xad452a } else { 0x806d62 }))
+                    .child(if active && next_station == Some(i) && label == "待處理" {
+                        "下一站"
+                    } else {
+                        label
+                    })
+            }),
+        ));
         if f.inspect.tab != Tab::Route {
             return if self.show_flow_details {
                 panel.child(self.inspector_body(cx))
@@ -973,213 +1458,95 @@ impl Studio {
                 panel
             };
         }
-        let working = if loading.is_some() && !stopping {
-            Some(0)
+        let viewing = f.route_selected.is_some();
+        let paused = stopping
+            || f.stopped
+            || (!active
+                && (f.error.is_some() || self.job_error || review_failed || review_incomplete));
+        let working = active && !self.starting && !viewing && !paused && loading.is_none();
+        let (heading, detail, current, next) = if viewing {
+            let heading = match motions[selected] {
+                Motion::Preview(action, _) => {
+                    format!("動作預覽 · {}", gui_cat::ACTIONS[action as usize].1)
+                }
+                _ => format!("查看第 {} 站", selected + 1),
+            };
+            (
+                heading,
+                d[0].to_owned(),
+                format!("查看　{}", titles[selected]),
+                format!("實際進度　{}", titles[live]),
+            )
+        } else if let Some(load) = loading {
+            (
+                load.label.to_owned(),
+                "讀取完成後可確認字幕來源".to_owned(),
+                titles[live].into(),
+                String::new(),
+            )
+        } else if paused {
+            (
+                status.to_owned(),
+                format!(
+                    "已翻 {} 句，未翻 {pending} 句",
+                    self.project.cues.len().saturating_sub(pending)
+                ),
+                titles[live].into(),
+                "保留進度".into(),
+            )
         } else {
-            f.last_station.filter(|&station| active && station == live)
+            let heading = if working && matches!(motions[live], Motion::Live(Action::Wait, _)) {
+                "等待模型回覆"
+            } else if active {
+                display.title
+            } else if !loaded {
+                "選擇影片或字幕檔"
+            } else if self.journey == gui_journey::Journey::Ready {
+                "準備開始翻譯"
+            } else {
+                status
+            };
+            let detail = if working && !display.count.is_empty() {
+                display.count
+            } else if loaded {
+                format!("共 {} 句　未翻 {pending} 句", self.project.cues.len())
+            } else {
+                "開檔後，小隊會依序接手工作。".to_owned()
+            };
+            let next = if !loaded || saved || self.starting {
+                String::new()
+            } else if live == 6 {
+                "下一步　另存字幕".into()
+            } else if live == 5 && !all_passed {
+                "全數通過後可匯出".into()
+            } else {
+                next_station.map_or_else(String::new, |i| format!("下一站　{}", titles[i]))
+            };
+            (
+                heading.to_owned(),
+                detail,
+                format!("第 {} 站　{}", live + 1, titles[live]),
+                next,
+            )
         };
-        let can_preview = !active
-            && !stopping
-            && !f.stopped
-            && loading.is_none()
-            && f.dialog.is_none()
-            && f.error.is_none()
-            && !review_failed
-            && !review_incomplete;
-        let preview = f.route_preview.1.and_then(|started| {
-            (can_preview && started.elapsed() < gui_cat::STATION_DURATION)
-                .then_some(f.route_preview.0)
-        });
-        let sidebar = div()
-            .id("route_stations")
-            .w(px(150.))
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(titles.into_iter().enumerate().map(|(i, title)| {
-                let complete = match i {
-                    0 => loaded,
-                    1 => self.project.glossary.complete,
-                    2 => !self.project.cues.is_empty() && pending == 0,
-                    3 => review_station_complete(
-                        pending,
-                        route.review_off,
-                        active,
-                        f.stopped,
-                        f.error.is_some()
-                            || f.failed > 0
-                            || f.smart.failed > 0
-                            || review_incomplete,
-                        if route.smart {
-                            f.smart.total > 0 && f.smart.completed == f.smart.total
-                        } else {
-                            f.total > 0 && f.done >= f.total
-                        },
-                    ),
-                    4 | 5 => new_case && saved,
-                    6 => saved,
-                    _ => false,
-                };
-                let skipped = loaded
-                    && (((i == 4 || i == 5) && !new_case)
-                        || (i == 1 && names_skipped)
-                        || (i == 3 && route.review_off && !(active && f.reviewing)));
-                let review_status = review_station_status(
-                    active && f.reviewing,
-                    active,
-                    review_seen,
-                    !active && pending == 0 && step >= 5,
-                    review_failed,
-                    review_seen && f.stopped,
-                    complete,
-                    review_incomplete,
-                    manual,
-                );
-                let review_override = if i == 3 && !skipped {
-                    saved_review.or(match review_status {
-                        "進行中" | "系統錯誤" | "審校未完成" | "待人工確認" | "已停止" => {
-                            Some(review_status)
-                        }
-                        "未派工" if !skipped => Some(review_status),
-                        _ => None,
-                    })
-                } else {
-                    None
-                };
-                let value = if i == 0 && loading.is_some() {
-                    "進行中"
-                } else if let Some(status) = review_override {
-                    status
-                } else if skipped {
-                    "略過"
-                } else if i == live && f.stopped {
-                    "已停止"
-                } else if current_station_failed(
-                    active,
-                    i,
-                    live,
-                    f.error_station,
-                    f.error.is_some(),
-                ) {
-                    "系統錯誤"
-                } else if complete {
-                    "完成"
-                } else if new_case && step == 6 && !saved && i == 4 {
-                    if self
-                        .final_resume
-                        .as_ref()
-                        .is_some_and(|r| r.revision == self.revision)
-                    {
-                        "已檢查"
-                    } else {
-                        "進入終審時檢查"
-                    }
-                } else if new_case && step == 6 && !saved && i == 5 {
-                    self.final_review_status(all_passed)
-                } else if i == live {
-                    "目前"
-                } else {
-                    "待處理"
-                };
-                let checked = matches!(value, "完成" | "已檢查");
-                div()
-                    .id(("route_station", i))
-                    .flex_shrink_0()
-                    .relative()
-                    .when(i < 6, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .left(px(25.))
-                                .top(px(46.))
-                                .bottom(px(-8.))
-                                .w(px(2.))
-                                .bg(rgb(0xead9c8)),
-                        )
-                    })
-                    .cursor_pointer()
-                    .rounded_xl()
-                    .px_2()
-                    .py_2()
-                    .bg(rgb(if i == selected { 0xffeee3 } else { 0xfffdf9 }))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(5.))
-                            .top(px(6.))
-                            .child(gui_cat::station_character(
-                                i,
-                                px(42.),
-                                station_is_working(i, working, value),
-                                preview.filter(|_| f.route_selected == Some(i)),
-                            ))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.))
-                                    .right(px(0.))
-                                    .size(px(14.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(rgb(if checked {
-                                        0xd5efe5
-                                    } else if i == live {
-                                        0xad452a
-                                    } else {
-                                        0xf0e1cf
-                                    }))
-                                    .text_color(rgb(if i == live && !checked {
-                                        0xffffff
-                                    } else {
-                                        0x59443a
-                                    }))
-                                    .text_size(px(10.))
-                                    .line_height(px(12.))
-                                    .child(if checked {
-                                        "✓".to_string()
-                                    } else {
-                                        (i + 1).to_string()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl(px(44.))
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .pl(px(44.))
-                            .text_xs()
-                            .text_color(rgb(0x806d62))
-                            .child(value),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.flow.route_selected = Some(i);
-                        let (sequence, started) = &mut this.flow.route_preview;
-                        *sequence = sequence.wrapping_add(1);
-                        *started = can_preview.then(std::time::Instant::now);
-                        this.show_flow_details = true;
-                        #[cfg(test)]
-                        if smoke_endpoint().is_some() {
-                            eprintln!("SMOKE_STATION {}", i + 1);
-                        }
-                        cx.notify();
-                    }))
-            }));
+        let mut card = Some(gui_cat::progress_card(
+            selected,
+            motions[selected],
+            heading,
+            detail,
+            if working { display.fraction } else { None },
+            current,
+            next,
+        ));
+        if !viewing && self.show_flow_details {
+            panel = panel.children(card.take());
+        }
         let description =
             div()
                 .id("route_description")
+                .relative()
+                .when(viewing && f.method_tab != methods::Tab::Overview, |v| v.child(div().id("crew-feature").absolute().top(px(8.)).right(px(115.))
+                    .child(gui_cat::station_character(selected, px(96.), motions[selected]))))
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -1189,7 +1556,7 @@ impl Studio {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
+                .when(viewing, |v| v.child(
                     div()
                         .flex()
                         .items_center()
@@ -1209,6 +1576,7 @@ impl Studio {
                                 .child("回到目前站")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.flow.route_selected = None;
+                                    this.flow.route_preview.1 = None;
                                     this.flow.method_tab = methods::Tab::Overview;
                                     #[cfg(test)]
                                     if smoke_endpoint().is_some() {
@@ -1220,7 +1588,7 @@ impl Studio {
                 )
                 .child(div().text_xs().text_color(rgb(0x806d62)).child(format!(
                     "實際：{}　／　查看：{}", titles[live], titles[selected]
-                )))
+                ))))
                 .child(div().flex().gap_2().children(
                     [(methods::Tab::Overview, "工站說明", "overview"),
                      (methods::Tab::Prompt, "提示詞", "prompt"),
@@ -1240,7 +1608,25 @@ impl Studio {
                         })
                 ))
                 .child(div().id("method_content").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2()
+                .when(can_preview && f.route_selected.is_some(), |v| v.child(
+                    div().flex().flex_wrap().items_center().gap_1().text_xs()
+                        .child("預覽動作")
+                        .children(gui_cat::ACTIONS.into_iter().map(|(action, label)| {
+                            div().id(("preview_action", action as usize))
+                                .cursor_pointer().px_1().py_1().rounded_md()
+                                .bg(rgb(if f.route_preview.1.is_some_and(|(a, _)| a == action) {
+                                    0xffd6bc
+                                } else { 0xf3e4d4 }))
+                                .hover(|style| style.bg(rgb(0xffddc7)))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flow.preview_action(action);
+                                    cx.notify();
+                                }))
+                        }))
+                ))
                 .when(f.method_tab == methods::Tab::Overview, |v| v
+                .children(card)
                 .when(selected == 2, |v| {
                     v.child(
                         div()
@@ -1350,7 +1736,6 @@ impl Studio {
                 .flex_1()
                 .min_h_0()
                 .gap_3()
-                .child(sidebar)
                 .when(self.show_flow_details, |row| row.child(description)),
         );
         panel
@@ -1500,7 +1885,6 @@ impl Studio {
         let v11 = route.smart;
         let loaded = !self.no_file && n > 0;
         let translated = loaded && pending == 0;
-        let scan_done = loaded && names && p.glossary.complete;
         let review_done = translated
             && !route.review_off
             && !active
@@ -1515,130 +1899,54 @@ impl Studio {
             } else {
                 f.total > 0 && f.done >= f.total && f.failed == 0
             });
-        let final_node = (
-            if p.original_baseline.is_some() && !saved {
-                final_step.0
+        let relay_step = if !loaded {
+            0
+        } else if active || stopping || f.stopped {
+            f.last_station.map_or(1, |s| s + 1)
+        } else if !translated {
+            if pending == n {
+                1
             } else {
-                "匯出"
-            },
-            if review_incomplete {
-                "等待"
-            } else if saved {
-                "已存檔"
-            } else if p.original_baseline.is_some()
-                && translated
-                && !active
-                && f.dialog.is_none()
-                && !review_incomplete
-            {
-                if all_passed {
-                    "可正式匯出 SRT 或 ASS"
-                } else {
-                    self.final_review_status(all_passed)
-                }
-            } else {
-                "等待"
+                3
             }
-            .to_string(),
-            saved && !review_incomplete,
-            f.dialog.is_some_and(|d| d.0 == 5),
-        );
-        let steps: Vec<(&str, String, bool, bool)> = if v11 {
-            vec![
-                (
-                    "讀取",
-                    format!("{n} 句"),
-                    loaded,
-                    f.dialog.is_some_and(|d| d.0 == 0),
-                ),
-                (
-                    "建字庫",
-                    if names {
-                        format!("{scan}/{n} 句")
-                    } else {
-                        "略過".into()
-                    },
-                    scan_done,
-                    active && !scan_done && f.translating.is_none(),
-                ),
-                (
-                    route.translation,
-                    format!("{}/{} 句", n.saturating_sub(pending), n),
-                    translated,
-                    active && f.translating.is_some() && !reviewing && f.smart.total == 0,
-                ),
-                (
-                    route.review,
-                    workbench_review_value(
-                        reviewing || smart_running,
-                        review_failed,
-                        review_incomplete,
-                        review_done && issues > 0 && !all_passed,
-                        if f.smart.total > 0 {
-                            format!("{}/{} 句", f.smart.completed, f.smart.total)
-                        } else {
-                            saved_review.unwrap_or("等待").into()
-                        },
-                    ),
-                    review_done,
-                    active && f.smart.total > 0 && !review_done,
-                ),
-                final_node.clone(),
-            ]
+        } else if review_incomplete || review_failed {
+            4
         } else {
-            vec![
-                (
-                    "讀取",
-                    format!("{n} 句"),
-                    loaded,
-                    f.dialog.is_some_and(|d| d.0 == 0),
-                ),
-                (
-                    "建字庫",
-                    if names {
-                        format!("{scan}/{n} 句")
-                    } else {
-                        "略過".into()
-                    },
-                    scan_done,
-                    active && !scan_done && f.translating.is_none(),
-                ),
-                (
-                    route.translation,
-                    format!("{}/{} 句", n.saturating_sub(pending), n),
-                    translated,
-                    active && f.translating.is_some() && !reviewing,
-                ),
-                (
-                    route.review,
-                    workbench_review_value(
-                        reviewing,
-                        review_failed,
-                        review_incomplete,
-                        review_done && issues > 0 && !all_passed,
-                        if f.total > 0 {
-                            format!("{}/{} 組", f.done, f.total)
-                        } else if route.review_off {
-                            "略過".into()
-                        } else {
-                            saved_review.unwrap_or("等待").into()
-                        },
-                    ),
-                    review_done,
-                    reviewing,
-                ),
-                (
-                    "轉成繁中",
-                    if saved { "已完成" } else { "等待" }.into(),
-                    saved,
-                    false,
-                ),
-                final_node.clone(),
-            ]
+            6
         };
-        let step_names: Vec<&str> = steps.iter().map(|step| step.0).collect();
-        let last_node = steps.len() - 1;
-        let needs_final_review = p.original_baseline.is_some() && !saved && !all_passed;
+        let relay = self.relay_view(
+            relay_step,
+            pending,
+            issues,
+            self.file_loading.is_some(),
+            all_passed,
+        );
+        let mut values = relay.status.map(str::to_owned);
+        if loaded {
+            values[0] = format!("{n} 句");
+            if names && relay.status[1] != "略過" {
+                values[1] = format!("{scan}/{n} 句");
+            }
+            values[2] = format!("{}/{} 句", n.saturating_sub(pending), n);
+            values[3] = workbench_review_value(
+                reviewing || smart_running,
+                review_failed,
+                review_incomplete,
+                review_done && issues > 0 && !all_passed,
+                if v11 && f.smart.total > 0 {
+                    format!("{}/{} 句", f.smart.completed, f.smart.total)
+                } else if !v11 && f.total > 0 {
+                    format!("{}/{} 組", f.done, f.total)
+                } else {
+                    saved_review.unwrap_or(relay.status[3]).into()
+                },
+            );
+        }
+        let branches = [
+            ("保留原譯", f.smart.low_done, f.smart.low),
+            ("一起修正", f.smart.medium_done, f.smart.medium),
+            ("仔細核對", f.smart.high_done, f.smart.high),
+        ];
         let running = active || f.dialog.is_some();
         let show_message = !running
             && !f.stopped
@@ -1677,25 +1985,19 @@ impl Studio {
                             && !running && !self.should_offer_film() && self.can_find_film(),
                         |row| row.child(self.film_button(cx)),
                     )
-                    .child(
-                        div().flex().items_center().gap_2().text_sm().children(
-                            [
-                                ("等待", 0x9e8c7d),
-                                ("執行中", 0xad452a),
-                                ("完成", 0x13826f),
-                                ("需要你", 0xc78335),
-                            ]
-                            .into_iter()
-                            .map(|(label, color)| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
-                                    .child(label)
-                            }),
-                        ),
-                    )
+                    .when(v11, |row| row.children(branches.into_iter().enumerate().map(|(index, (label, done, count))| {
+                        let seen = f.smart.total > 0;
+                        let color = if seen && count > 0 {
+                            if done == count { 0x13826f } else { 0xad452a }
+                        } else { 0x806d62 };
+                        div().id(("flow_branch", index)).cursor_pointer()
+                            .text_xs().text_color(rgb(color))
+                            .child(format!("{label} {}", branch_status(seen, done, count)))
+                            .on_click(cx.listener(move |studio, _, _, cx| {
+                                studio.flow.selected = Some(7 + index);
+                                cx.notify();
+                            }))
+                    })))
                     .child(
                         div()
                             .id("flow_history")
@@ -1712,261 +2014,22 @@ impl Studio {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(30.))
-                            .right(px(30.))
-                            .top(px(18.))
-                            .h(px(2.))
-                            .bg(rgb(0xead9c8)),
-                    )
-                    .children(steps.into_iter().enumerate().map(
-                        |(i, (title, value, complete, _))| {
-                            let station = if i == last_node { 5 } else { i };
-                            let busy = running && station == step && value != "略過";
-                            let moving = flow_motion(busy, stopping, f.stopped);
-                            let complete = complete && value != "待人工確認";
-                            let color = if i == 3 && review_incomplete && !busy {
-                                0xc78335
-                            } else if busy {
-                                0xad452a
-                            } else if complete {
-                                0x13826f
-                            } else {
-                                0xead9c8
-                            };
-                            let value = if !loaded && !busy {
-                                "等待".to_string()
-                            } else {
-                                value
-                            };
-                            div()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .children(moving.then(|| {
-                                    div()
-                                        .absolute()
-                                        .left(px(0.))
-                                        .w(gpui::relative(0.5))
-                                        .top(px(15.))
-                                        .h(px(8.))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .w(px(28.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(rgb(0xad452a))
-                                                .child(div().absolute().right(px(0.)).size(px(6.)).rounded_full().bg(rgb(0xffe7cd)))
-                                                .with_animation(
-                                                    ("flow-travel", i),
-                                                    Animation::new(Duration::from_millis(1600)).repeat(),
-                                                    |spark, t| spark.left(gpui::relative(t)),
-                                                ),
-                                        )
-                                }))
-                                .when(v11 && i == 3, |row| row.min_w(px(240.)))
-                                .child(
-                                    div()
-                                        .id(("flow_node", i))
-                                        .cursor_pointer()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_1()
-                                        .on_click(cx.listener(move |studio, _, _, cx| {
-                                            studio.flow.selected = Some(i);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .size(px(36.))
-                                                .children(moving.then(|| {
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(-5.))
-                                                        .top(px(-5.))
-                                                        .size(px(46.))
-                                                        .rounded_full()
-                                                        .bg(rgb(0xffd5b3))
-                                                        .with_animation(
-                                                            ("flow-halo", i),
-                                                            Animation::new(Duration::from_millis(1300)).repeat(),
-                                                            |halo, t| halo.opacity(0.25 + 0.5 * (t * std::f32::consts::PI).sin()),
-                                                        )
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .relative()
-                                                        .size(px(36.))
-                                                        .rounded_full()
-                                                        .bg(rgb(0xfffdf9))
-                                                        .child(gui_cat::station_character(
-                                                            workbench_character(i, last_node, needs_final_review),
-                                                            px(36.),
-                                                            moving,
-                                                            None,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .absolute()
-                                                                .bottom(px(0.))
-                                                                .right(px(0.))
-                                                                .size(px(14.))
-                                                                .rounded_full()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .bg(rgb(color))
-                                                                .text_color(rgb(if busy || complete {
-                                                                    0xfffdf9
-                                                                } else {
-                                                                    0x432d26
-                                                                }))
-                                                                .text_size(px(10.))
-                                                                .line_height(px(12.))
-                                                                .child(if complete && !busy {
-                                                                    "✓".to_string()
-                                                                } else {
-                                                                    (i + 1).to_string()
-                                                                }),
-                                                        ),
-                                                )
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(if color == 0xead9c8 {
-                                                    0x806d62
-                                                } else {
-                                                    color
-                                                }))
-                                                .child(value),
-                                        ),
-                                )
-                                .when(v11 && i == 3, |row| {
-                                    row.child(
-                                        div()
-                                            .relative()
-                                            .w(px(155.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(0.))
-                                                    .top(px(12.))
-                                                    .bottom(px(12.))
-                                                    .w(px(2.))
-                                                    .bg(rgb(0xead9c8)),
-                                            )
-                                            .child(
-                                                div().absolute().right(px(0.)).top(px(12.)).bottom(px(12.)).w(px(2.)).bg(rgb(0xead9c8)),
-                                            )
-                                            .children(
-                                                [
-                                                    ("保留原譯", f.smart.low_done, f.smart.low),
-                                                    (
-                                                        "一起修正",
-                                                        f.smart.medium_done,
-                                                        f.smart.medium,
-                                                    ),
-                                                    ("仔細核對", f.smart.high_done, f.smart.high),
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(branch, (label, done, count))| {
-                                                    let seen = f.smart.total > 0;
-                                                    let complete = seen && count > 0 && done == count;
-                                                    div()
-                                                        .id(("flow_branch", branch))
-                                                        .relative()
-                                                        .mx_2()
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .bg(rgb(if complete {
-                                                            0xd5efe5
-                                                        } else if seen && count > 0 {
-                                                            0xffe7cd
-                                                        } else {
-                                                            0xf5e9da
-                                                        }))
-                                                        .text_xs()
-                                                        .text_color(rgb(if complete {
-                                                            0x13826f
-                                                        } else if seen && count > 0 {
-                                                            0xad452a
-                                                        } else {
-                                                            0x806d62
-                                                        }))
-                                                        .child(
-                                                            div().absolute().left(px(-8.)).top(px(12.)).w(px(8.)).h(px(2.)).bg(rgb(if count > 0 { 0xd8ad8f } else { 0xead9c8 })),
-                                                        )
-                                                        .child(
-                                                            div().absolute().right(px(-8.)).top(px(12.)).w(px(8.)).h(px(2.)).bg(rgb(if count > 0 { 0xd8ad8f } else { 0xead9c8 })),
-                                                        )
-                                                        .child(
-                                                            div().size(px(6.)).rounded_full().bg(rgb(if complete {
-                                                                0x13826f
-                                                            } else if count > 0 {
-                                                                0xad452a
-                                                            } else {
-                                                                0xead9c8
-                                                            })),
-                                                        )
-                                                        .child(format!(
-                                                            "{label}　{}",
-                                                            branch_status(seen, done, count)
-                                                        ))
-                                                        .on_click(cx.listener(
-                                                            move |studio, _, _, cx| {
-                                                                studio.flow.selected =
-                                                                    Some(7 + branch);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                }),
-                                            ),
-                                    )
-                                })
-                        },
-                    )),
-            )
+            .child(div().flex().flex_col().child(relay.strip)
+                .child(div().flex().w_full().children(values.into_iter().enumerate().map(|(i, value)| {
+                    div().id(("flow_node", i)).cursor_pointer().flex_1().text_center()
+                        .text_xs().line_height(px(22.))
+                        .text_color(rgb(if running && step == i { 0xad452a } else { 0x806d62 }))
+                        .child(value)
+                        .on_click(cx.listener(move |studio, _, _, cx| {
+                            studio.flow.selected = Some(i);
+                            cx.notify();
+                        }))
+                }))))
             .child(
                 div()
                     .text_sm()
                     .child(if let Some(i) = f.selected.filter(|i| *i >= 7) {
-                        let (label, done, count) = [
-                            ("保留原譯", f.smart.low_done, f.smart.low),
-                            ("一起修正", f.smart.medium_done, f.smart.medium),
-                            ("仔細核對", f.smart.high_done, f.smart.high),
-                        ][i - 7];
+                        let (label, done, count) = branches[i - 7];
                         if f.smart.total == 0 {
                             format!("{label} · 等待資料 · 並行上限 {}", p.settings.advanced.smart_concurrency)
                         } else {
@@ -1978,7 +2041,7 @@ impl Studio {
                     } else if let Some(i) = f.selected {
                         format!(
                             "{} · {}{}",
-                            step_names.get(i).copied().unwrap_or("流程"),
+                            match i { 2 => route.translation, 3 => route.review, _ => relay.titles[i] },
                             hint,
                             match i {
                                 2 => format!(" · {} · 翻譯前後精簡連續長音", route.translation_detail),
@@ -2080,15 +2143,6 @@ mod tests {
     }
 
     #[test]
-    fn workbench_character_follows_short_and_legacy_routes() {
-        assert_eq!(workbench_character(3, 4, true), 3);
-        assert_eq!(workbench_character(4, 4, true), 5);
-        assert_eq!(workbench_character(4, 4, false), 6);
-        assert_eq!(workbench_character(4, 5, false), 4);
-        assert_eq!(workbench_character(5, 5, false), 6);
-    }
-
-    #[test]
     fn flow_status_does_not_hide_review_failure() {
         let mut flow = Flow {
             failed: 1,
@@ -2124,14 +2178,6 @@ mod tests {
             flow_status(&flow, false, false, false, true),
             "● 審校未完成"
         );
-    }
-
-    #[test]
-    fn motion_only_runs_for_active_work() {
-        assert!(flow_motion(true, false, false));
-        assert!(!flow_motion(false, false, false));
-        assert!(!flow_motion(true, true, false));
-        assert!(!flow_motion(true, false, true));
     }
 
     #[test]

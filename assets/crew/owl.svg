@@ -21,12 +21,14 @@
 <circle cx="802" cy="825" r="12" fill="#ffafa6" stroke="none"/>
 </g>
 <g id="owlWing" data-p="994 861" data-a="11">
+<g id="glass-tool">
 <path d="M1007 878L976 840" fill="#ffc93c" stroke-width="20"/>
 <g id="glass" data-p="939 778" data-a="6">
 <circle cx="939" cy="778" r="66" fill="none" stroke-width="22"/>
 <circle cx="939" cy="778" r="66" fill="none" stroke="#ffe158" stroke-width="11"/>
 <circle cx="939" cy="778" r="55" fill="#fff9f230"/>
 <path d="M905 761q10 -21 32 -19" fill="none" stroke="white"/>
+</g>
 </g>
 <circle cx="996" cy="854" r="19" fill="#d4acca"/>
 </g>

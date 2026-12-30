@@ -98,4 +98,11 @@ for path in videos:
                   for y in range(top, top + 90) for x in range(left, left + 150) for c in range(3))
     if changed < 300:
         raise SystemExit(f"Crew motion not detected in {path}: {changed=}")
+    # Restrict this check to the large character, excluding counters and the relay strip.
+    x0, y0, w, h = (202, 143, 84, 69) if "-small." in path else (192, 113, 67, 55)
+    actor_changed = sum(abs(first[i] - second[i]) > 35
+                        for y in range(y0, y0 + h)
+                        for i in range((y * width + x0) * 3, (y * width + x0 + w) * 3))
+    if actor_changed < 60:
+        raise SystemExit(f"Progress card character did not move in {path}: {actor_changed=}")
 print(f"Crew matched in {len(images)} captures; motion detected in {len(videos)} recordings.")

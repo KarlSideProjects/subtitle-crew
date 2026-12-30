@@ -284,29 +284,29 @@ wait_event 'SMOKE_JOURNEY done'
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 15 -i "$DISPLAY+172,110" -t 3 -c:v mpeg4 "$SMOKE_LOG/journey-done.mp4"
 capture done
 if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
-    xdotool mousemove --window "$window" 510 385 click 1
+    xdotool mousemove --window "$window" 804 189 click 1
     wait_event 'SMOKE_STATION 4'
     capture station
-    xdotool mousemove --window "$window" 744 255 click 1
+    xdotool mousemove --window "$window" 582 357 click 1
     wait_event 'SMOKE_METHOD prompt'
     capture prompt
-    xdotool mousemove --window "$window" 812 255 click 1
+    xdotool mousemove --window "$window" 650 357 click 1
     wait_event 'SMOKE_METHOD rules'
     capture rules
-    xdotool mousemove --window "$window" 666 255 click 1
+    xdotool mousemove --window "$window" 504 357 click 1
     wait_event 'SMOKE_METHOD overview'
-    xdotool mousemove --window "$window" 1103 190 click 1
+    xdotool mousemove --window "$window" 1103 292 click 1
     wait_event 'SMOKE_STATION live'
     xdotool mousemove --window "$window" 564 110 click 1
     wait_event 'SMOKE_INSPECT Cues'
     sleep .3
-    xdotool mousemove --window "$window" 520 223 click 1
+    xdotool mousemove --window "$window" 520 325 click 1
     wait_event 'SMOKE_INSPECT_CUE 1'
     capture cues
     xdotool mousemove --window "$window" 644 110 click 1
     wait_event 'SMOKE_INSPECT Batches'
     capture batches
-    xdotool mousemove --window "$window" 1078 174 click 1
+    xdotool mousemove --window "$window" 1078 276 click 1
     wait_event 'SMOKE_INSPECT_FILTER model'
     sleep .3
     xdotool mousemove --window "$window" 480 110 click 1

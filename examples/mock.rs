@@ -127,7 +127,13 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         .ok()
         .is_some_and(|path| std::path::Path::new(&path).exists())
         && prompt.contains("\"review_ids\":[1]");
+    let preview_hold = env::var_os("SUBTRANS_MOCK_PREVIEW_HOLD").map(std::path::PathBuf::from);
     let result = if let Some(response) = risk_response(prompt, journey_smart) {
+        if let Some(path) = &preview_hold {
+            while path.is_file() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         response
     } else if let Some((_, rows)) = prompt
         .rsplit_once("字幕：")
@@ -291,6 +297,12 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         let entries: Vec<Value> = serde_json::from_str(subtitles).unwrap_or_default();
         let translated: Vec<Value> = entries.iter().map(|entry| {
             let source = entry["text"].as_str().unwrap_or("");
+            if let Some((number, _)) = source.strip_prefix("This is a sample line for scene ")
+                    .and_then(|rest| rest.split_once('.'))
+                    .filter(|_| preview_hold.is_some())
+            {
+                return json!({"index": entry["index"], "translation": format!("這是第 {number} 幕的範例台詞。")});
+            }
             let reject = env::var_os("SUBTRANS_MOCK_REPAIR_LOG").is_some()
                 && source.contains("first synthetic")
                 && !(env::var_os("SUBTRANS_MOCK_REPAIR_SUCCESS").is_some() && prompt.contains("Previous rejection reason"));
@@ -315,7 +327,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     };
     let fast = env::var_os("SUBTRANS_MOCK_FAST_FILE")
         .is_some_and(|path| std::path::Path::new(&path).is_file());
-    if !fast && env::var_os("SUBTRANS_MOCK_LOG").is_none() {
+    if !fast && preview_hold.is_none() && env::var_os("SUBTRANS_MOCK_LOG").is_none() {
         thread::sleep(Duration::from_secs(2));
     }
     respond(
