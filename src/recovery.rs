@@ -148,6 +148,8 @@ fn base_dir() -> Result<PathBuf, String> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AudioJob {
+    #[serde(default)]
+    pub transcript: bool,
     pub path: String,
     pub index: usize,
     label: String,
@@ -163,6 +165,7 @@ impl AudioJob {
             return Err(io::Error::other("not a local file"));
         }
         Ok(Self {
+            transcript: false,
             path: path
                 .into_os_string()
                 .into_string()
@@ -185,8 +188,14 @@ impl AudioJob {
     }
 }
 
-pub(super) fn record_audio(base: &Path, path: &Path, track: &video::Track) -> Option<Arc<Slot>> {
-    let job = AudioJob::new(path, track).ok()?;
+pub(super) fn record_audio(
+    base: &Path,
+    path: &Path,
+    track: &video::Track,
+    transcript: bool,
+) -> Option<Arc<Slot>> {
+    let mut job = AudioJob::new(path, track).ok()?;
+    job.transcript = transcript;
     let data = serde_json::to_vec(&job).ok()?;
     let slot = Slot::create(base).ok()?;
     if write_output(&slot.path.join(AUDIO_JOB), &data).is_err() {
@@ -200,6 +209,7 @@ pub(super) struct Slot {
     path: PathBuf,
     lease: Option<File>,
     retired: Mutex<bool>,
+    last_written: std::sync::atomic::AtomicU64,
 }
 
 impl Slot {
@@ -222,6 +232,7 @@ impl Slot {
             path,
             lease: Some(lease),
             retired: Mutex::new(false),
+            last_written: Default::default(),
         })
     }
 
@@ -235,12 +246,14 @@ impl Slot {
         Ok(slot)
     }
 
-    fn write(&self, project: &Project) -> Result<(), String> {
+    fn write(&self, project: &Project, revision: u64) -> Result<(), String> {
         let retired = self.retired.lock().map_err(|e| e.to_string())?;
-        if *retired {
+        if *retired || revision < self.last_written.load(Ordering::Relaxed) {
             return Ok(());
         }
-        engine::save(&self.path.join(SNAPSHOT), project)
+        engine::save(&self.path.join(SNAPSHOT), project)?;
+        self.last_written.store(revision, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn snapshot_path(&self) -> PathBuf {
@@ -368,7 +381,23 @@ impl State {
         self.seen = Some(revision);
     }
 
-    fn collect(&mut self, project: &Project, revision: u64) -> Option<(Arc<Slot>, Project)> {
+    pub fn save_now(&mut self, project: &Project, revision: u64) -> Result<(), String> {
+        let Some(slot) = self.collect(project, revision) else {
+            self.invalidate();
+            return Err(self
+                .warning
+                .clone()
+                .unwrap_or_else(|| "無法建立本機進度副本".into()));
+        };
+        if let Err(e) = slot.write(project, revision) {
+            self.invalidate();
+            return Err(e);
+        }
+        self.warning = None;
+        Ok(())
+    }
+
+    fn collect(&mut self, project: &Project, revision: u64) -> Option<Arc<Slot>> {
         if self.seen == Some(revision) || project.cues.is_empty() {
             return None;
         }
@@ -382,7 +411,7 @@ impl State {
                 }
             }
         }
-        self.active.clone().map(|slot| (slot, project.clone()))
+        self.active.clone()
     }
 
     pub fn clean_expired(&mut self) -> usize {
@@ -520,17 +549,17 @@ impl Studio {
                 if this.recovery.warning.is_some() {
                     cx.notify();
                 }
-                snapshot
+                snapshot.map(|slot| (slot, this.project.clone(), this.revision))
             }) else {
                 break;
             };
-            let Some((slot, project)) = snapshot else {
+            let Some((slot, project, revision)) = snapshot else {
                 continue;
             };
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = slot.write(&project);
+                    let result = slot.write(&project, revision);
                     (slot, result)
                 })
                 .await;
@@ -541,6 +570,7 @@ impl Studio {
                         .active
                         .as_ref()
                         .is_some_and(|slot| Arc::ptr_eq(slot, &result.0))
+                        && this.revision == revision
                     {
                         this.recovery.warning = result.1.err().map(|error| {
                             format!("自動儲存失敗，上一份副本已保留。請手動儲存進度（{error}）")
@@ -670,10 +700,10 @@ mod tests {
             ..Default::default()
         };
         project.settings.endpoint = "fixture-test-endpoint".into();
-        slot.write(&project).unwrap();
+        slot.write(&project, 1).unwrap();
         assert!(find_pending(base.path()).is_none());
         project.cues[0].end_ms = 0;
-        assert!(slot.write(&project).is_err());
+        assert!(slot.write(&project, 1).is_err());
         drop(slot);
         let pending = find_pending(base.path()).unwrap();
         let mut state = State {
@@ -692,8 +722,46 @@ mod tests {
         state.adopt(slot.clone());
         assert!(state.pending.is_none());
         state.clear_work(2);
-        slot.write(&restored).unwrap();
+        slot.write(&restored, 2).unwrap();
         assert!(!slot.snapshot_path().exists());
+    }
+
+    #[test]
+    fn transcript_confirmation_survives_late_autosave_and_reload() {
+        let base = tempfile::tempdir().unwrap();
+        let mut state = State {
+            base: Some(base.path().to_owned()),
+            ..Default::default()
+        };
+        let mut p = Project {
+            cues: vec![subtitle_crew::model::Cue {
+                id: 1,
+                original: "原始辨識".into(),
+                end_ms: 1500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let slot = state.collect(&p, 1).unwrap();
+        let before = p.clone();
+        let mut transcript = subtitle_crew::model::Transcript::new(&p.cues, &[Some(0.4)]);
+        transcript.lines[0].confirmed = true;
+        transcript.lines[0].text = "人工修正".into();
+        p.transcript = Some(transcript);
+        state.save_now(&p, 2).unwrap();
+        slot.write(&before, 1).unwrap();
+        let reload = engine::load(&slot.snapshot_path()).unwrap();
+        assert_eq!(reload.cues[0].original, "原始辨識");
+        let t = reload.transcript.unwrap();
+        assert!(t.complete());
+        assert_eq!(t.lines[0].text, "人工修正");
+        p.transcript.as_mut().unwrap().lines.clear();
+        assert!(state.save_now(&p, 3).is_err());
+        assert!(engine::load(&slot.snapshot_path())
+            .unwrap()
+            .transcript
+            .unwrap()
+            .complete());
     }
 
     #[test]
@@ -709,7 +777,7 @@ mod tests {
             forced: false,
             duration_ms: Some(7500),
         };
-        let slot = record_audio(base.path(), &video, &track).unwrap();
+        let slot = record_audio(base.path(), &video, &track, true).unwrap();
         assert!(find_pending(base.path()).is_none());
         drop(slot);
         let candidate = find_pending(base.path()).unwrap();

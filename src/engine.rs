@@ -30,6 +30,9 @@ pub fn load_snapshot(path: &Path) -> Result<(Project, Vec<u8>), String> {
 }
 
 fn validate(project: &Project) -> Result<(), String> {
+    if let Some(transcript) = &project.transcript {
+        transcript.validate(&project.cues)?;
+    }
     let mut ids = std::collections::HashSet::new();
     if project.cues.iter().any(|cue| {
         cue.id == 0 || !ids.insert(cue.id) || cue.end_ms < cue.start_ms || cue.version == u64::MAX

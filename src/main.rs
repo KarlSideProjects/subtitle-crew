@@ -20,11 +20,14 @@ mod gui_pages;
 mod gui_repair;
 mod gui_review;
 mod gui_settings;
+mod gui_transcript;
 mod gui_trial;
 mod gui_undo;
 mod gui_update;
 mod recovery;
 mod review_playback;
+mod transcript_semantic;
+mod transcript_work;
 mod update;
 mod update_rate;
 mod video;
@@ -162,6 +165,8 @@ struct Studio {
     show_settings: bool,
     video_source: Option<(String, Vec<video::Track>, usize)>,
     audio_import: Option<gui_files::AudioImport>,
+    transcript: Option<gui_transcript::Panel>,
+    transcript_check: Option<Arc<AtomicBool>>,
     original_path: Option<String>,
     saved_project: Option<String>,
     recovery: recovery::State,
@@ -1088,6 +1093,7 @@ impl Studio {
             this.update(cx, |this, cx| {
                 this.model_checks -= 1;
                 if this.revision != revision
+                    || this.transcript.is_some()
                     || this.cancel.is_some()
                     || this.starting
                     || !may_update_local_model(
@@ -2457,6 +2463,20 @@ impl Studio {
     }
 
     fn action_path(&mut self, action: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+        if self.transcript.is_some()
+            && (self.transcript_dirty(cx) || self.transcript_check.is_some())
+        {
+            self.status = if self.transcript_check.is_some() {
+                "請先取消語意檢查或等候完成"
+            } else {
+                "請先確認修改或放棄這次編輯"
+            }
+            .into();
+            cx.notify();
+            return;
+        }
+        let listen = action == "listen";
+        let action = if listen { "video" } else { action };
         if action == "close" && self.inline_editor.is_some() {
             self.status = "請先儲存或取消目前的編輯，再關閉程式".into();
             cx.notify();
@@ -2564,6 +2584,7 @@ impl Studio {
                 return;
             }
         };
+        let listen = listen || retry_audio.as_ref().is_some_and(|job| job.transcript);
         let action = if retry_audio.is_some() {
             "video"
         } else if recovery_slot.is_some() {
@@ -2600,6 +2621,25 @@ impl Studio {
         let filename = gui_journey::suggested_filename(&self.file_title);
         let filename = if action == "export_draft" {
             filename.replace(".srt", ".草稿.srt")
+        } else if matches!(action, "transcript_txt" | "transcript_srt") {
+            let stem = self
+                .project
+                .video_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_stem())
+                .unwrap_or_default()
+                .to_string_lossy();
+            let draft = if project.transcript.as_ref().is_some_and(|t| t.complete()) {
+                ""
+            } else {
+                ".草稿"
+            };
+            let ext = if action == "transcript_txt" {
+                "txt"
+            } else {
+                "srt"
+            };
+            format!("{stem}.逐字稿{draft}.{ext}")
         } else if action == "original" {
             let stem = original_path
                 .as_deref()
@@ -2622,6 +2662,7 @@ impl Studio {
             "edit" | "batch" => (4, "修改譯文"),
             "report" => (4, "整理品質報告"),
             "independent_import" => (4, "匯入獨立評讀"),
+            "transcript_txt" | "transcript_srt" => (5, "另存逐字稿"),
             "original" => (0, "另存原文字幕"),
             "save" => (5, "儲存工作進度"),
             "close" => (5, "關閉程式"),
@@ -2808,7 +2849,9 @@ impl Studio {
                     let path = Path::new(&p);
                     let result = (|| {
                         let _ = progress.send("尋找影片字幕軌");
-                        let tracks = if action == "track" {
+                        let tracks = if listen {
+                            Vec::new()
+                        } else if action == "track" {
                             video_source.as_ref().unwrap().1.clone()
                         } else {
                             video::tracks_for_import(path, &transcribe_cancel)?
@@ -2816,7 +2859,9 @@ impl Studio {
                         if retry_audio.is_some() && !tracks.is_empty() {
                             return Err("影片已變更，請重新選擇影片或放棄這次救援".into());
                         }
-                        let (cues, track, asr_track) = if action == "video" && tracks.is_empty() {
+                        let (cues, track, asr_track, transcript) = if action == "video"
+                            && tracks.is_empty()
+                        {
                             let _ = progress.send("尋找影片音軌");
                             let audio = video::audio_tracks(path, &transcribe_cancel)?;
                             let prior = if let Some(job) = retry_audio.as_ref() {
@@ -2846,9 +2891,9 @@ impl Studio {
                                 .find(|track| track.index == index)
                                 .ok_or("這條音軌已無法使用，請重新選擇影片")?;
                             if let Some(slot) = retry_slot.or_else(|| {
-                                recovery_dir
-                                    .as_deref()
-                                    .and_then(|base| recovery::record_audio(base, path, &track))
+                                recovery_dir.as_deref().and_then(|base| {
+                                    recovery::record_audio(base, path, &track, listen)
+                                })
                             }) {
                                 let _ = audio_rescue_sender.send(slot);
                             }
@@ -2863,7 +2908,9 @@ impl Studio {
                                 return Ok(None);
                             }
                             let label = track.label.clone();
-                            (result?, track, Some(label))
+                            let (cues, scores) = result?;
+                            let transcript = subtitle_crew::model::Transcript::new(&cues, &scores);
+                            (cues, track, Some(label), Some(transcript))
                         } else {
                             let index = if action == "track" {
                                 path_arg_index
@@ -2877,7 +2924,7 @@ impl Studio {
                             let _ = progress.send("取出影片字幕");
                             let cues = video::extract(path, track, &transcribe_cancel)?;
                             let _ = progress.send("整理影片與字幕");
-                            (cues, track.clone(), None)
+                            (cues, track.clone(), None, None)
                         };
                         if let Ok(frame) = video::run(
                             dependencies::command("ffmpeg")
@@ -2930,6 +2977,7 @@ impl Studio {
                                 video_track: subtitle_track,
                                 asr_track,
                                 asr_audio_stream,
+                                transcript,
                                 cues,
                                 settings,
                                 series: subtitle_crew::series::Series::new_project(),
@@ -2968,6 +3016,22 @@ impl Studio {
                         updated.independent_review = Some(rows);
                         Ok((Some(updated), "已匯入完整獨立評讀".to_string()))
                     }),
+                "transcript_txt" | "transcript_srt" => dialog(&[
+                    "--file-selection",
+                    "--save",
+                    "--title=另存逐字稿",
+                    &suggested,
+                ])
+                .map(|p| {
+                    let t = project.transcript.as_ref().ok_or("找不到逐字稿")?;
+                    write_new(&p, t.export(&project.cues, action == "transcript_srt")?)?;
+                    let label = if t.complete() {
+                        "已儲存完整逐字稿"
+                    } else {
+                        "已另存逐字稿草稿，仍有未完成的確認或檢查"
+                    };
+                    Ok((None, label.to_string()))
+                }),
                 "original" => dialog(&[
                     "--file-selection",
                     "--save",
@@ -3393,6 +3457,7 @@ impl Studio {
                                     None
                                 };
                                 this.series_panel = Default::default();
+                                this.transcript = None;
                                 this.video_source = if matches!(action, "video" | "track" | "open")
                                 {
                                     video_receiver.try_recv().ok()
@@ -3514,7 +3579,8 @@ impl Studio {
                                 eprintln!("SMOKE_WINDOWS_DIRTY");
                             }
                             #[cfg(not(test))]
-                            if matches!(action, "import" | "video")
+                            if !listen
+                                && matches!(action, "import" | "video")
                                 && may_update_local_model(
                                     &this.project.settings.endpoint,
                                     &this.project.settings.model,
@@ -3525,6 +3591,9 @@ impl Studio {
                             this.flow.error = None;
                             this.flow.stopped = false;
                             this.status = message;
+                            if listen && action == "video" && this.project.asr_track.is_some() {
+                                this.enter_transcript(cx);
+                            }
                             if action == "independent_import" {
                                 this.open_final_review(cx);
                             }
@@ -3540,6 +3609,7 @@ impl Studio {
                                     && this.cancel.is_none()
                                     && !this.starting
                                     && this.inline_editor.is_none()
+                                    && !this.transcript_dirty(cx)
                                 {
                                     this.recovery.clear_work(revision);
                                     this.final_review = None;
@@ -3577,8 +3647,14 @@ impl Studio {
                                 this.draft_prompt = false;
                             }
                             #[cfg(test)]
-                            if matches!(action, "save" | "export_draft" | "original")
-                                && smoke_endpoint().is_some()
+                            if matches!(
+                                action,
+                                "save"
+                                    | "export_draft"
+                                    | "original"
+                                    | "transcript_txt"
+                                    | "transcript_srt"
+                            ) && smoke_endpoint().is_some()
                             {
                                 eprintln!("SMOKE_SAVED {action}");
                             }
@@ -3674,6 +3750,9 @@ impl Studio {
                 window.focus(&self.focus, cx);
             }
             return self.audio_import_page(cx);
+        }
+        if self.transcript.is_some() {
+            return self.transcript_page(window, cx);
         }
         let repair_editor = self.repair_editor_target().is_some();
         if let Some(editor) = &mut self.inline_editor {
@@ -4210,6 +4289,7 @@ impl Studio {
                                 }))
                         }),
                     )
+                    .when(self.project.video_path.is_some() && self.cancel.is_none() && !self.starting,|header|header.child(self.transcript_button("workbench_transcript",cx)))
                     .when(self.project.asr_track.is_some(), |header| {
                         header.child(self.original_srt_button("workbench_original_srt", cx))
                     })
@@ -5267,6 +5347,8 @@ fn main() {
                         video_cancel: None,
                         video_source: initial_video,
                         audio_import: None,
+                        transcript: None,
+                        transcript_check: None,
                         original_path: if no_file { None } else { original_path },
                         recovery: if cfg!(test) && std::env::var_os("SUBTRANS_RECOVERY_SMOKE").is_none() {
                             Default::default()

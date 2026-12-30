@@ -272,12 +272,25 @@ impl Studio {
                         .child("●  準備開始"),
                 )
             })
-            .child(
+            .child(if self.project.video_path.is_some() {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xl().font_weight(FontWeight::BOLD).child(
+                        if self.project.asr_track.is_some() {
+                            "已完成聽寫"
+                        } else {
+                            "準備翻譯"
+                        },
+                    ))
+                    .child(self.transcript_button("ready_transcript", cx))
+            } else {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .child("一切就緒，準備翻譯"),
-            )
+                    .child("一切就緒，準備翻譯")
+            })
             .child(
                 div()
                     .rounded_xl()
@@ -292,7 +305,7 @@ impl Studio {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().font_weight(FontWeight::BOLD).child(title))
+                            .child(div().truncate().font_weight(FontWeight::BOLD).child(title))
                             .child(div().text_sm().text_color(rgb(0x6b584e)).child(
                                 if self.project.asr_track.is_some() {
                                     format!("已辨識 {} 句", self.project.cues.len())

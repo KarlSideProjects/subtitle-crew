@@ -1,3 +1,4 @@
+pub use crate::transcript::{Transcript, TranscriptLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -59,6 +60,8 @@ pub struct Project {
     pub asr_track: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_audio_stream: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Transcript>,
     #[serde(default)]
     pub independent_review: Option<Vec<crate::final_review::IndependentRow>>,
     #[serde(default)]

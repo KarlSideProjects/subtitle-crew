@@ -187,6 +187,23 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     grep -Fq "Second audio track" "$SMOKE_ASR_OUTPUT"
     grep -Fq '00:00:00,300 --> 00:00:01,500' "$SMOKE_ASR_OUTPUT"
     grep -Fq -- "--filename=雙音軌.原文.srt" "$SMOKE_LOG/dialogs.log"
+    xdotool mousemove --window "$window" 342 255 click 1
+    wait_event 'SMOKE_TRANSCRIPT_CHECKED 1/1'
+    capture transcript-review
+    xdotool mousemove --window "$window" 360 300 click 1 key ctrl+a
+    xdotool type --delay 25 "Reviewed audio track"
+    xdotool mousemove --window "$window" 1050 157 click 1
+    capture transcript-edit
+    gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_TRANSCRIPT_CONFIRMED
+    xdotool mousemove --window "$window" 1060 404 click 1
+    wait_event 'SMOKE_TRANSCRIPT_CONFIRMED 0'
+    capture transcript-done
+    xdotool mousemove --window "$window" 145 324 click 1
+    wait_event "SMOKE_SAVED transcript_txt"
+    grep -Fxq "Reviewed audio track" "$SMOKE_TMP/transcript.txt"
+    xdotool mousemove --window "$window" 229 324 click 1
+    wait_event "SMOKE_SAVED transcript_srt"
+    sed 's/Second audio track/Reviewed audio track/' "$SMOKE_ASR_OUTPUT" | cmp - "$SMOKE_TMP/transcript.srt"
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_TRANSLATION_STARTED
     exit 0
 fi

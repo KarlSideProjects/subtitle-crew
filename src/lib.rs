@@ -8,6 +8,7 @@ pub mod provider;
 pub mod qa;
 pub mod smart_checkpoint;
 pub mod srt;
+mod transcript;
 
 pub mod opencc;
 

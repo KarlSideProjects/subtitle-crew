@@ -9,7 +9,7 @@ use std::{
     },
     time::Duration,
 };
-use subtitle_crew::{model::Cue, srt};
+use subtitle_crew::{final_review::fingerprint, model::Cue, srt};
 
 pub(super) const CANCELLED: &str = "已取消語音辨識";
 pub(super) const SPACE: &str = "無法寫入語音辨識檔案，請檢查磁碟空間和資料夾權限";
@@ -24,6 +24,8 @@ const AMD_FALLBACK: &str = "AMD GPU 無法完成辨識，改用 CPU 重試";
 const LIVE_FILE: &str = "asr-live.json";
 const DEVICE_FILE: &str = "asr-device.txt";
 const SRT_FILE: &str = "speech.srt";
+const SCORE_FILE: &str = "speech.scores.json";
+const SCORE_PART: &str = "speech.scores.json.part";
 pub const EXTRACT: &str = "擷取所選音軌";
 pub const PREPARE_SPEECH: &str = "正在準備本機語音辨識";
 
@@ -281,7 +283,7 @@ fn recognition_attempt(
     (result, previous)
 }
 
-fn reset_recognition(work: &Path, live: &Sender<Live>) -> Result<(), String> {
+fn reset_recognition(work: &Path, live: &Sender<Live>) -> Result<bool, String> {
     let total =
         fs::read(work.join(LIVE_FILE)).ok().and_then(|bytes| {
             match serde_json::from_slice::<Live>(&bytes) {
@@ -310,8 +312,14 @@ fn reset_recognition(work: &Path, live: &Sender<Live>) -> Result<(), String> {
             Err(_) => return Err(SPACE.into()),
         }
     }
-    Ok(())
+    let _ = fs::remove_file(work.join(SCORE_PART));
+    match fs::remove_file(work.join(SCORE_FILE)) {
+        Ok(()) => Ok(true),
+        Err(error) => Ok(error.kind() == std::io::ErrorKind::NotFound),
+    }
 }
+
+pub type RecognizedSpeech = (Vec<Cue>, Vec<Option<f32>>);
 
 fn recognize(
     work: &Path,
@@ -321,22 +329,23 @@ fn recognize(
     cancel: &AtomicBool,
     progress: &Sender<&'static str>,
     live: &Sender<Live>,
-) -> Result<Vec<Cue>, String> {
+) -> Result<RecognizedSpeech, String> {
     let mut fallback = None;
+    let mut fresh_scores = true;
     if let Some(amd) = amd {
         let (result, _) = recognition_attempt(work, amd, cancel, progress, live, None);
         check(cancel)?;
         if result.is_ok() {
-            return recognized_cues(work);
+            return recognized_cues(work, fresh_scores);
         }
-        reset_recognition(work, live)?;
+        fresh_scores = reset_recognition(work, live)?;
         let _ = progress.send(AMD_RETRY);
         fallback = Some(AMD_FALLBACK);
     }
     let (result, device) = recognition_attempt(work, cli, cancel, progress, live, fallback);
     check(cancel)?;
     if result.is_err() && matches!(device, Some(PROBE | NVIDIA | AMD)) {
-        reset_recognition(work, live)?;
+        fresh_scores = reset_recognition(work, live)?;
         let fallback = if device == Some(AMD) {
             AMD_FALLBACK
         } else {
@@ -347,20 +356,53 @@ fn recognize(
         result?;
     }
     check(cancel)?;
-    recognized_cues(work)
+    recognized_cues(work, fresh_scores)
 }
 
-fn recognized_cues(work: &Path) -> Result<Vec<Cue>, String> {
-    let text = fs::read_to_string(work.join(SRT_FILE)).map_err(|_| "語音辨識未產生字幕檔")?;
-    let mut cues = srt::parse(&text).map_err(|_| "語音辨識產生的字幕格式有誤")?;
-    for cue in &mut cues {
-        cue.original = cue.original.trim().to_owned();
+fn read_scores(work: &Path, text: &str, cues: &[Cue]) -> Option<Vec<Option<f32>>> {
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        srt_sha256: String,
+        scores: Vec<(usize, Option<f64>)>,
     }
-    cues.retain(|cue| !cue.original.is_empty() && cue.end_ms > cue.start_ms);
+    let data = fs::read(work.join(SCORE_FILE)).ok()?;
+    let sidecar: Sidecar = serde_json::from_slice(&data).ok()?;
+    if sidecar.srt_sha256 != fingerprint(text.as_bytes())
+        || sidecar.scores.len() != cues.len()
+        || sidecar.scores.iter().zip(cues).any(|((id, score), cue)| {
+            *id != cue.id || score.is_some_and(|value| !(0.0..=1.0).contains(&value))
+        })
+    {
+        return None;
+    }
+    Some(
+        sidecar
+            .scores
+            .into_iter()
+            .map(|(_, score)| score.map(|value| value as f32))
+            .collect(),
+    )
+}
+
+fn recognized_cues(work: &Path, fresh_scores: bool) -> Result<RecognizedSpeech, String> {
+    let text = fs::read_to_string(work.join(SRT_FILE)).map_err(|_| "語音辨識未產生字幕檔")?;
+    let cues = srt::parse(&text).map_err(|_| "語音辨識產生的字幕格式有誤")?;
+    let scores = fresh_scores
+        .then(|| read_scores(work, &text, &cues))
+        .flatten()
+        .unwrap_or_else(|| vec![None; cues.len()]);
+    let (cues, scores): RecognizedSpeech = cues
+        .into_iter()
+        .zip(scores)
+        .filter_map(|(mut cue, score)| {
+            cue.original = cue.original.trim().to_owned();
+            (!cue.original.is_empty() && cue.end_ms > cue.start_ms).then_some((cue, score))
+        })
+        .unzip();
     if cues.is_empty() {
         return Err("所選音軌未辨識出對白，請改選音軌或使用外掛 SRT".into());
     }
-    Ok(cues)
+    Ok((cues, scores))
 }
 
 const ASR_JOB: &str = "subtitle-crew-asr-";
@@ -424,6 +466,8 @@ fn remove_audio_work(path: &Path) -> std::io::Result<()> {
         "audio.wav",
         SRT_FILE,
         "speech.srt.part",
+        SCORE_FILE,
+        SCORE_PART,
         DEVICE_FILE,
         LIVE_FILE,
         "asr-live.tmp",
@@ -498,7 +542,7 @@ pub fn transcribe(
     cancel: &AtomicBool,
     progress: &Sender<&'static str>,
     live: &Sender<Live>,
-) -> Result<Vec<Cue>, String> {
+) -> Result<RecognizedSpeech, String> {
     check(cancel)?;
     let cache = cache_dir()?;
     let _lock = lock_cache(&cache)?;
@@ -582,7 +626,10 @@ mod tests {
         let tracks = video::audio_tracks(path, &AtomicBool::new(false)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (live, live_rx) = std::sync::mpsc::channel();
-        let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx, &live).unwrap();
+        let (cues, scores) =
+            transcribe(path, &tracks[1], &AtomicBool::new(false), &tx, &live).unwrap();
+        assert_eq!(scores.len(), cues.len());
+        assert!(scores.iter().all(Option::is_some));
         let updates: Vec<_> = live_rx.try_iter().collect();
         assert!(updates
             .iter()
@@ -648,13 +695,14 @@ mod tests {
                 &live,
             )
         };
-        let cues =
+        let (cues, scores) =
             simulate(r#"printf '1\n00:00:01,200 --> 00:00:02,500\n Test \n\n' > speech.srt"#)
                 .unwrap();
         assert_eq!(cues.len(), 1);
         assert_eq!((cues[0].start_ms, cues[0].end_ms), (1200, 2500));
         assert_eq!(cues[0].original, "Test");
         assert!(cues[0].translation.is_empty());
+        assert_eq!(scores, [None]);
         assert!(simulate("exit 1").is_err());
         assert!(simulate(": >speech.srt").is_err());
         assert!(simulate("echo invalid >speech.srt").is_err());
@@ -671,6 +719,56 @@ mod tests {
         });
     }
 
+    #[test]
+    fn recognition_scores_match_srt_ids_order_and_hash_before_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = "1\n00:00:00,000 --> 00:00:01,000\nFirst.\n\n\
+                   2\n00:00:01,000 --> 00:00:01,000\nZero duration.\n\n\
+                   3\n00:00:01,000 --> 00:00:02,000\nThird.\n\n\
+                   4\n00:00:02,000 --> 00:00:03,000\nFourth.\n\n";
+        fs::write(dir.path().join(SRT_FILE), srt).unwrap();
+        let hash = fingerprint(srt.as_bytes());
+        use serde_json::json;
+        let sidecar = |srt_sha256: &str, scores| {
+            fs::write(
+                dir.path().join(SCORE_FILE),
+                json!({ "srt_sha256": srt_sha256, "scores": scores }).to_string(),
+            )
+            .unwrap();
+        };
+        sidecar(&hash, json!([[1, 0.25], [2, 0.1], [3, 0.75], [4, null]]));
+        let (cues, scores) = recognized_cues(dir.path(), true).unwrap();
+        assert_eq!(cues.iter().map(|cue| cue.id).collect::<Vec<_>>(), [1, 3, 4]);
+        assert_eq!(scores, [Some(0.25), Some(0.75), None]);
+        assert_eq!(recognized_cues(dir.path(), false).unwrap().1, [None; 3]);
+
+        for (digest, scores) in [
+            ("old", json!([[1, 0.25], [2, 0.1], [3, 0.75], [4, null]])),
+            (hash.as_str(), json!([[1, 0.25], [3, 0.75]])),
+            (
+                hash.as_str(),
+                json!([[1, 0.25], [3, 0.75], [2, 0.1], [4, null]]),
+            ),
+            (
+                hash.as_str(),
+                json!([[1, 0.25], [2, 0.1], [3, 1.75], [4, null]]),
+            ),
+            (
+                hash.as_str(),
+                json!([[1, 0.25], [2, 0.1], [3, -0.75], [4, null]]),
+            ),
+            (
+                hash.as_str(),
+                json!([[1, 0.25], [2, 0.1], [3, "0.75"], [4, null]]),
+            ),
+        ] {
+            sidecar(digest, scores);
+            assert_eq!(recognized_cues(dir.path(), true).unwrap().1, [None; 3]);
+        }
+        fs::write(dir.path().join(SCORE_FILE), b"{").unwrap();
+        assert_eq!(recognized_cues(dir.path(), true).unwrap().1, [None; 3]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn amd_native_failure_restarts_with_clean_files_and_reports_cpu() {
@@ -682,6 +780,8 @@ mod tests {
             echo rocm > asr-device.txt
             echo old > speech.srt
             echo part > speech.srt.part
+            echo old > speech.scores.json
+            echo part > speech.scores.json.part
             printf '{"stage":"speech","done":500,"total":2000,"cues":1,"latest":"old"}' > asr-live.json
             echo part > asr-live.tmp
             kill -KILL $$
@@ -689,14 +789,14 @@ mod tests {
         );
         let base = shell(
             r#"
-            for name in asr-device.txt asr-live.json asr-live.tmp speech.srt speech.srt.part; do
+            for name in asr-device.txt asr-live.json asr-live.tmp speech.srt speech.srt.part speech.scores.json speech.scores.json.part; do
                 test ! -e "$name"
             done
             echo cpu > asr-device.txt
             printf '1\n00:00:01,200 --> 00:00:02,500\n fresh \n\n' > speech.srt
         "#,
         );
-        let cues = recognize(
+        let (cues, scores) = recognize(
             dir.path(),
             base,
             Some(amd),
@@ -707,6 +807,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cues[0].original, "fresh");
+        assert_eq!(scores, [None]);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [AMD, AMD_RETRY, AMD_FALLBACK]
@@ -728,12 +829,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (live, _) = std::sync::mpsc::channel();
-        let cues = recognize(
+        let (cues, scores) = recognize(
             dir.path(), shell("echo probe > asr-device.txt; kill -KILL $$"), None,
             || Ok(shell(r#"echo cpu > asr-device.txt; printf '1\n00:00:00,000 --> 00:00:01,000\n Hello \n\n' > speech.srt"#)),
             &AtomicBool::new(false), &tx, &live,
         ).unwrap();
         assert_eq!(cues[0].original, "Hello");
+        assert_eq!(scores, [None]);
         assert_eq!(rx.try_iter().next(), Some(PROBE));
         assert_eq!(rx.try_iter().last(), Some(CPU_FALLBACK));
     }

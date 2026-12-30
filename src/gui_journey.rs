@@ -288,7 +288,8 @@ impl Studio {
             self.output_path.is_some(),
         );
         let next = match self.journey {
-            Journey::Home => "下一步：選擇影片或字幕檔",
+            Journey::Home => "下一步：選擇影片、音訊或字幕檔",
+            Journey::Ready if self.project.video_path.is_some() => "下一步：選擇逐字稿或翻譯",
             Journey::Ready => "下一步：開始翻譯",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
@@ -635,7 +636,7 @@ impl Studio {
                                     .text_center()
                                     .font_weight(FontWeight::BOLD)
                                     .py_3()
-                                    .child("選擇影片或字幕檔  →")
+                                    .child("選擇影片、音訊或字幕檔  →")
                                     .when(available, |button| {
                                         super::gui_pages::preview_smoke_control(
                                             button.cursor_pointer().on_click(cx.listener(
@@ -650,7 +651,7 @@ impl Studio {
                         div()
                             .text_xs()
                             .text_color(rgb(0x6b584e))
-                            .child("也可以將檔案拖放到這裡。"),
+                            .child("可直接拖放。開啟影音後可製作逐字稿。"),
                     )
             })
             .child(

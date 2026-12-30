@@ -336,6 +336,8 @@ case "$*" in
         echo "${SMOKE_ASR_VIDEO:-$SMOKE_TMP/second.srt}"
     fi ;;
   *'匯入原文 SRT'*) echo "$SMOKE_TMP/second.srt";;
+  *另存逐字稿*.txt*) echo "$SMOKE_TMP/transcript.txt";;
+  *另存逐字稿*.srt*) echo "$SMOKE_TMP/transcript.srt";;
   *'另存原文字幕'*) echo "${SMOKE_ASR_OUTPUT:-$SMOKE_TMP/original.srt}";;
   *'儲存專案'*) echo "$SMOKE_TMP/review.json";;
   *'尚未儲存的變更'*) echo '捨棄變更';;
@@ -516,7 +518,7 @@ exec "$REAL_FFPROBE" "$@"
 PROBE
 chmod +x "$SMOKE_TMP/probe/ffprobe"
 REAL_FFPROBE="$(command -v ffprobe)" PATH="$SMOKE_TMP/probe:$PATH" \
-SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
+SUBTRANS_RECOVERY_SMOKE=1 XDG_DATA_HOME="$SMOKE_TMP/asr-data" SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
     timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 [[ ${1:-} != --asr-only ]] || exit 0
 mkdir -p "$SMOKE_LOG/legacy"
