@@ -34,6 +34,7 @@ pub(super) struct Flow {
     pub(super) smart: subtitle_crew::smart::Progress,
     pub(super) translation_counts: Option<(usize, usize, usize, usize)>,
     pub(super) preview_collapsed: bool,
+    pub(super) repair_page: usize,
     pub(super) waiting_since: Option<std::time::Instant>,
     pub scan: usize,
     pub confirming: usize,
@@ -202,6 +203,7 @@ impl Flow {
             }),
             exported: self.exported,
             review_restart_needed: self.review_restart_needed,
+            repair_page: self.repair_page,
             ..Default::default()
         };
     }
@@ -956,6 +958,7 @@ impl Studio {
         final_passed: bool,
     ) -> RelayView {
         let f = &self.flow;
+        let repairing = self.repair_visible();
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
@@ -975,7 +978,9 @@ impl Studio {
             new_case && !saved && !all_passed,
             active && f.reviewing,
         );
-        let live = if loading || step <= 1 {
+        let live = if repairing {
+            2
+        } else if loading || step <= 1 {
             0
         } else if active || stopping || f.stopped {
             f.last_station.unwrap_or(0)
@@ -1045,7 +1050,10 @@ impl Studio {
             let complete = match i {
                 0 => loaded,
                 1 => self.project.glossary.complete,
-                2 => !self.project.cues.is_empty() && pending == 0,
+                2 => {
+                    !self.project.cues.is_empty()
+                        && (pending == 0 || (step == 3 && self.repair_ready()))
+                }
                 3 => review_station_complete(
                     pending,
                     route.review_off,
@@ -1101,6 +1109,8 @@ impl Studio {
                 "系統錯誤"
             } else if complete {
                 "完成"
+            } else if repairing && i == 2 {
+                "補翻"
             } else if new_case && step == 6 && !saved && i == 4 {
                 "待終審檢查"
             } else if new_case && step == 6 && !saved && i == 5 {
@@ -1123,7 +1133,7 @@ impl Studio {
                 StationState::Running
             } else if checked {
                 StationState::Finished
-            } else if i == live && (value == "目前" || value == "終審中") {
+            } else if i == live && matches!(value, "目前" | "終審中" | "補翻") {
                 StationState::Ready
             } else {
                 StationState::Inactive
@@ -1177,6 +1187,31 @@ impl Studio {
             .filter(|(revision, _)| *revision == self.revision)
             .map_or(0, |(_, ids)| ids.len());
         self.relay_view(6, 0, issues, false, all_passed).strip
+    }
+
+    pub(super) fn repair_route(&self, pending: usize, issues: usize) -> Div {
+        let view = self.relay_view(3, pending, issues, false, false);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("全程路線"),
+            )
+            .child(view.strip)
+            .child(div().flex().children(view.status.map(|label| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_center()
+                    .text_color(rgb(0x6b584e))
+                    .child(label)
+            })))
     }
 
     pub(super) fn crew_sidebar(
@@ -1759,6 +1794,11 @@ impl Studio {
             p.original_baseline.is_some() && pending == 0 && self.all_translations_passed();
         let final_step = final_step_text(p.original_baseline.is_some(), saved, all_passed);
         let active = self.cancel.is_some() || self.starting;
+        let repair_ready = !active
+            && f.dialog.is_none()
+            && f.error.is_none()
+            && self.journey == gui_journey::Journey::Workbench
+            && self.repair_ready();
         let stopping = self
             .cancel
             .as_ref()
@@ -1874,7 +1914,9 @@ impl Studio {
         if !active && f.dialog.is_none() && f.error.is_none() && review_incomplete && pending == 0 {
             hint = "審校未完成，按「AI 檢查」或「返回引導」重新審校".into();
         }
-        if self.no_file {
+        if repair_ready {
+            hint = "字幕已補齊  →  繼續審校".into();
+        } else if self.no_file {
             hint = "開始後，燈號會跟著進度亮起".into();
         }
         let saved_review = saved_review_status(
@@ -1904,6 +1946,8 @@ impl Studio {
             });
         let relay_step = if !loaded {
             0
+        } else if repair_ready {
+            3
         } else if active || stopping || f.stopped {
             f.last_station.map_or(1, |s| s + 1)
         } else if !translated {
@@ -1980,7 +2024,7 @@ impl Studio {
                             .text_color(rgb(0x432d26))
                             .child("即時流程"),
                     )
-                    .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if !running && !f.stopped && (f.error.is_some() || review_failed) { "● 系統錯誤".into() } else if !running && !f.stopped && !saved && !all_passed && state == crate::gui_studio::WorkflowState::NeedsDecision { "● 待人工確認".into() } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
+                    .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if repair_ready { "● 字幕已補齊".into() } else if !running && !f.stopped && (f.error.is_some() || review_failed) { "● 系統錯誤".into() } else if !running && !f.stopped && !saved && !all_passed && state == crate::gui_studio::WorkflowState::NeedsDecision { "● 待人工確認".into() } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
                     .when(show_message, |row| row.child(self.flow_message_trigger(cx)))
                     .child(div().flex_1())
                     .when(

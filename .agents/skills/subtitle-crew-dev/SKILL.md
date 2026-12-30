@@ -84,8 +84,8 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 要查的問題 | 從這裡開始 |
 | --- | --- |
 | 哪些錯誤會補翻、何時停止 | `src/engine.rs` 的 `flow_route`、`recoverable_translation_error` 和 `start_job`。批內重試另看 `translate_with_split` |
-| 哪個事件決定畫面與操作 | `src/main.rs` 接收 `TranslationEvent`，`src/gui_flow.rs` 更新工站，`src/gui_studio.rs` 決定狀態，`src/gui_pages.rs` 的 `journey_working` 顯示重試與手改 |
-| 手改最後一句後是否送審 | `src/gui_edit.rs` 的 `manual_review_after_save` 和 `save_editor`，接到 `src/gui_review.rs` 的 `start_full_review` |
+| 哪個事件決定畫面與操作 | `src/main.rs` 接收 `TranslationEvent`，`src/gui_flow.rs` 更新工站，`src/gui_studio.rs` 決定狀態，`src/gui_repair.rs` 顯示補翻清單、上下文與手改 |
+| 補齊後何時送審 | 引擎自動補齊就接續。從清單補齊時，核對 `src/main.rs` 的 `repair_retry`、`repair_continue` 和 `src/gui_edit.rs` 的 `save_editor`。按「繼續審校」才送審 |
 | 如何重現與排查 | `examples/mock.rs` 控制回覆，`scripts/gui-repair-smoke.sh` 操作視窗，`scripts/gui-assertions.sh` 核對事件。看[回歸案例](references/回歸案例.md#未翻句與審校失敗同時出現) |
 
 索引用 `./scripts/update-code-index.sh --check` 檢查。缺索引或來源過期時執行 `./scripts/update-code-index.sh`。本機已啟用 `.githooks` 時提交後會自動更新。索引根目錄與本庫不同時保留既有專案，圖上缺漏的呼叫直接查來源。

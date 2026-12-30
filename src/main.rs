@@ -17,6 +17,7 @@ mod gui_glossary;
 mod gui_journey;
 mod gui_models;
 mod gui_pages;
+mod gui_repair;
 mod gui_review;
 mod gui_settings;
 mod gui_trial;
@@ -213,6 +214,8 @@ struct Studio {
     suggestion_prompts: std::collections::HashMap<usize, String>,
     review_model: String,
     inline_editor: Option<gui_edit::Editor>,
+    repair_active: Vec<usize>,
+    repair_context: Option<usize>,
 }
 
 fn resume_smart_only(local: bool, has_resume: bool, cues: &[subtitle_crew::model::Cue]) -> bool {
@@ -220,6 +223,21 @@ fn resume_smart_only(local: bool, has_resume: bool, cues: &[subtitle_crew::model
         && has_resume
         && !cues.is_empty()
         && cues.iter().all(|cue| !cue.translation.trim().is_empty())
+}
+
+fn repair_targets(project: &Project, only: Option<usize>, editing: Option<usize>) -> Vec<usize> {
+    project
+        .cues
+        .iter()
+        .filter(|cue| {
+            !cue.locked
+                && cue.translation.trim().is_empty()
+                && project.repair_ids.contains(&cue.id)
+                && only.is_none_or(|id| id == cue.id)
+                && editing != Some(cue.id)
+        })
+        .map(|cue| cue.id)
+        .collect()
 }
 
 fn workbench_start_label(count: usize, pending: usize, has_resume: bool) -> &'static str {
@@ -1158,6 +1176,22 @@ impl Studio {
         }
     }
     fn start(&mut self, local: bool, cx: &mut Context<Self>) {
+        if !self.project.repair_ids.is_empty() {
+            if self.repair_ready() && !local {
+                self.repair_continue(cx);
+                return;
+            }
+            let only = if local {
+                let Some(cue) = self.project.cues.get(self.selected) else {
+                    return;
+                };
+                Some(cue.id)
+            } else {
+                None
+            };
+            self.repair_retry(only, cx);
+            return;
+        }
         let review_only = resume_smart_only(
             local,
             self.project.smart_checkpoint.is_some(),
@@ -1166,7 +1200,70 @@ impl Studio {
         self.start_job(local, review_only, cx);
     }
     fn start_job(&mut self, local: bool, review_only: bool, cx: &mut Context<Self>) {
-        self.start_job_excluding(local, review_only, vec![], cx);
+        self.start_job_excluding(local, review_only, vec![], None, cx);
+    }
+
+    fn repair_ready(&self) -> bool {
+        !self.project.repair_ids.is_empty()
+            && self
+                .project
+                .cues
+                .iter()
+                .all(|cue| cue.locked || !cue.translation.trim().is_empty())
+    }
+
+    fn repair_retry(&mut self, only: Option<usize>, cx: &mut Context<Self>) {
+        let ids = repair_targets(&self.project, only, self.repair_editor_target());
+        if !ids.is_empty() {
+            self.start_job_excluding(false, false, vec![], Some(ids), cx);
+        }
+    }
+
+    fn repair_continue(&mut self, cx: &mut Context<Self>) {
+        if self.cancel.is_none() && !self.starting && self.repair_ready() {
+            self.start_full_review(false, cx);
+        }
+    }
+
+    fn begin_repair_review(&mut self) {
+        if self.project.repair_ids.is_empty() {
+            return;
+        }
+        self.project.repair_ids.clear();
+        self.repair_context = None;
+        self.flow.review_restart_needed = true;
+        self.project.review_session.needs_resume = true;
+        self.revision += 1;
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!("SMOKE_REPAIR_CONTINUE");
+        }
+    }
+
+    fn restore_repair(&mut self) {
+        self.repair_active.clear();
+        self.repair_context = None;
+        self.update_repair_ids();
+        if !self.project.repair_ids.is_empty() {
+            self.flow.start_station(2);
+        }
+    }
+
+    fn update_repair_ids(&mut self) {
+        let ids = std::mem::take(&mut self.project.repair_ids);
+        if !ids.is_empty() {
+            let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+            let cues = &self.project.cues;
+            if cues.iter().any(|cue| !cue.locked && ids.contains(&cue.id)) {
+                self.project.repair_ids = cues
+                    .iter()
+                    .filter(|cue| {
+                        !cue.locked && (ids.contains(&cue.id) || cue.translation.trim().is_empty())
+                    })
+                    .map(|cue| cue.id)
+                    .collect();
+            }
+        }
     }
 
     fn start_job_excluding(
@@ -1174,8 +1271,14 @@ impl Studio {
         local: bool,
         review_only: bool,
         excluded_units: Vec<Vec<usize>>,
+        repair_targets: Option<Vec<usize>>,
         cx: &mut Context<Self>,
     ) {
+        if review_only && !self.project.repair_ids.is_empty() && !self.repair_ready() {
+            self.status = "補齊字幕後再繼續審校".into();
+            cx.notify();
+            return;
+        }
         if self.model_checks > 0
             && may_update_local_model(
                 &self.project.settings.endpoint,
@@ -1192,6 +1295,7 @@ impl Studio {
             return;
         }
         if !review_only
+            && repair_targets.is_none()
             && self.project.original_baseline.is_none()
             && self.project.glossary.complete
             && !self.project.glossary.pending.is_empty()
@@ -1352,7 +1456,7 @@ impl Studio {
                 limits: snapshot.settings.advanced.clone(),
                 manual_review: manual_id.into_iter().collect(),
             };
-            if !review_only
+            if !review_only && repair_targets.is_none()
                 && (config.limits.review_v9 || config.limits.v11.quality > 0)
                 && !snapshot.glossary.complete
             {
@@ -1545,25 +1649,43 @@ impl Studio {
             let mut skipped_v11 = std::collections::HashSet::new();
             let mut reviewed_semantic_units = excluded_units.clone();
             let mut counts_need_reconcile = false;
+            let mut failed_repair_ids = Vec::new();
+            let repairing = repair_targets.is_some();
             let shared = Arc::new(Mutex::new(working));
             let job = if let Some(previous) = previous {
                 engine::start_smart_resume(shared.clone(), config, mode, previous)
             } else if review_only {
                 engine::start_review_excluding(shared.clone(), config, mode, excluded_units)
+            } else if let Some(ids) = &repair_targets {
+                engine::start_repair(shared.clone(), config, mode, ids.clone())
             } else {
                 engine::start_translation(shared.clone(), config, mode)
             };
             this.update(cx, |this, cx| {
-                this.flow.start_station(if review_only { 3 } else { 2 });
-                this.flow.log("準備翻譯");
-                this.flow.translating = Some("準備翻譯");
+                let resuming_repair = review_only && local_id.is_none() && !this.project.repair_ids.is_empty();
+                if resuming_repair {
+                    this.begin_repair_review();
+                    this.flow.review("準備審校", 0, 0);
+                } else {
+                    let label = if repairing { "補譯未翻句" } else { "準備翻譯" };
+                    this.flow.start_station(if review_only { 3 } else { 2 });
+                    this.flow.log(label);
+                    this.flow.translating = Some(label);
+                }
+                if let Some(ids) = repair_targets {
+                    #[cfg(test)]
+                    if smoke_endpoint().is_some() {
+                        eprintln!("SMOKE_REPAIR_RETRY ids={ids:?}");
+                    }
+                    this.repair_active = ids;
+                }
                 this.cancel = Some(job.cancel.clone());
                 #[cfg(test)]
                 if smoke_endpoint().is_some() {
                     eprintln!("SMOKE_TRANSLATION_STARTED");
                 }
                 this.job_mode = Some(job.mode.clone());
-                this.status = "翻譯進行中".into();
+                this.status = if resuming_repair { "審校進行中" } else { "翻譯進行中" }.into();
                 cx.notify();
             })
             .ok();
@@ -1653,6 +1775,7 @@ impl Studio {
                             }
                             engine::TranslationEvent::SmartProgress(progress) => {
                                 this.flow.start_station(3);
+                                this.flow.translating = None;
                                 #[cfg(test)]
                                 if std::env::var_os("SUBTRANS_HYBRID_SMOKE").is_some() {
                                     let left = this.project.cues.iter().filter(|cue| cue.translation.trim().is_empty()).count();
@@ -1788,7 +1911,7 @@ impl Studio {
                                     .ok()
                                     .and_then(|p| p.cues.iter().find(|c| c.id == id).cloned());
                                 if let Some(updated) = updated {
-                                    if apply_job_result(
+                                    if this.repair_editor_target() != Some(id) && apply_job_result(
                                         &mut this.project,
                                         &mut job_versions,
                                         id,
@@ -1831,7 +1954,7 @@ impl Studio {
                                 }
                             }
                             engine::TranslationEvent::V11Draft(cue) => {
-                                if apply_job_result(
+                                if this.repair_editor_target() != Some(cue.id) && apply_job_result(
                                     &mut this.project,
                                     &mut job_versions,
                                     cue.id,
@@ -1877,6 +2000,18 @@ impl Studio {
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_JOB_ERROR {error}");
+                                }
+                                if !review_only
+                                    && !this.flow.reviewing
+                                    && local_id.is_none()
+                                    && !ids.is_empty()
+                                    && (repairing || (!snapshot.settings.advanced.hybrid_draft
+                                        && engine::flow_route(&snapshot.settings.advanced) == engine::FlowRoute::Smart))
+                                    && engine::recoverable_translation_error(&error)
+                                {
+                                    this.flow.log(format!("需要補翻 · 字幕 {ids:?}"));
+                                    failed_repair_ids.extend(ids);
+                                    return;
                                 }
                                 this.flow.log(format!("翻譯未完成 · 字幕 {ids:?}"));
                                 this.job_error = true;
@@ -1958,6 +2093,7 @@ impl Studio {
                                     .cancel
                                     .take()
                                     .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                                this.repair_active.clear();
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_TRANSLATION_FINISHED");
@@ -1979,6 +2115,22 @@ impl Studio {
                                     if stopped { "已停止" } else { "工作結束" },
                                     this.project.cues.len() - left
                                 ));
+                                if !stopped && !this.job_error && this.flow.error.is_none()
+                                    && this.project.repair_ids.is_empty() && !failed_repair_ids.is_empty()
+                                {
+                                    let missing: Vec<_> = this.project.cues.iter()
+                                        .filter(|cue| !cue.locked && cue.translation.trim().is_empty())
+                                        .map(|cue| cue.id)
+                                        .collect();
+                                    if !missing.is_empty() && missing.iter().all(|id| failed_repair_ids.contains(id)) {
+                                        #[cfg(test)]
+                                        if smoke_endpoint().is_some() {
+                                            eprintln!("SMOKE_REPAIR_PENDING ids={missing:?}");
+                                        }
+                                        this.project.repair_ids = missing;
+                                        this.revision += 1;
+                                    }
+                                }
                                 if (stopped || this.job_error || this.flow.error.is_some())
                                     && (this.flow.reviewing || review_only)
                                 {
@@ -2000,6 +2152,12 @@ impl Studio {
                                     this.status = "已取消，已完成的進度保留，可繼續".into();
                                 } else if let Some(error) = &this.flow.error {
                                     this.status = error.clone();
+                                } else if !this.project.repair_ids.is_empty() {
+                                    this.status = if this.repair_ready() {
+                                        "字幕已補齊，可以繼續審校"
+                                    } else {
+                                        "還有字幕需要補翻"
+                                    }.into();
                                 } else if !this.job_error {
                                     this.status = if this.review_incomplete() && left == 0 {
                                         "審校尚未完成，請重試未完成的組別"
@@ -2026,6 +2184,7 @@ impl Studio {
                                     .into();
                                 }
                                 let restart_review = !review_only
+                                    && this.project.repair_ids.is_empty()
                                     && !stopped
                                     && !this.job_error
                                     && this.flow.error.is_none()
@@ -2037,10 +2196,12 @@ impl Studio {
                                         false,
                                         true,
                                         reviewed_semantic_units.clone(),
+                                        None,
                                         cx,
                                     );
                                 }
                                 if this.journey == gui_journey::Journey::Working
+                                    && this.project.repair_ids.is_empty()
                                     && !restart_review
                                     && !this.flow.review_restart_needed
                                     && !this.project.review_session.needs_resume
@@ -3199,6 +3360,9 @@ impl Studio {
                                 local_succeeded = action == "local";
                             }
                             let previous = std::mem::replace(&mut this.project, project);
+                            if action == "translation" {
+                                this.update_repair_ids();
+                            }
                             if !matches!(action, "open" | "import" | "video" | "track") {
                                 this.record_change(
                                     &previous,
@@ -3240,6 +3404,8 @@ impl Studio {
                                     eprintln!("SMOKE_VIDEO_TRACK {index}");
                                 }
                                 this.flow = Flow::default();
+                                this.restore_repair();
+                                this.inline_editor = None;
                                 this.flow.log(format!(
                                     "{} · 讀入 {} 句",
                                     if audio.is_some() {
@@ -3509,12 +3675,15 @@ impl Studio {
             }
             return self.audio_import_page(cx);
         }
+        let repair_editor = self.repair_editor_target().is_some();
         if let Some(editor) = &mut self.inline_editor {
             if editor.needs_focus {
                 editor.needs_focus = false;
                 window.focus(&editor.first.read(cx).focus_handle(cx), cx);
             }
-            return self.editor_page(cx);
+            if !repair_editor {
+                return self.editor_page(cx);
+            }
         }
         if self.ass_panel.is_some() {
             if !self.focus.is_focused(window) {
@@ -3534,7 +3703,7 @@ impl Studio {
             }
             return self.series_page(cx);
         }
-        if !self.focus.is_focused(window) {
+        if !repair_editor && !self.focus.contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
         if self.history.visible {
@@ -3816,7 +3985,42 @@ impl Studio {
             .cloned();
         let needs_v11 =
             self.project.settings.advanced.v11.quality > 0 && !self.project.v11.complete;
-        let next_step = next_step(self.no_file, count, pending + usize::from(needs_v11));
+        let repairing = !self.project.repair_ids.is_empty();
+        let next_step = if repairing {
+            "start_main"
+        } else {
+            next_step(self.no_file, count, pending + usize::from(needs_v11))
+        };
+        let start_label = if self.workflow_state(pending, issues)
+            == gui_studio::WorkflowState::Cancelling
+        {
+            "正在取消".into()
+        } else if self.cancel.is_some() {
+            "取消任務".into()
+        } else if self.starting {
+            "準備中…".into()
+        } else if self.repair_ready() {
+            "2 繼續審校".into()
+        } else if repairing {
+            format!(
+                "2 AI 補翻剩下 {} 句",
+                repair_targets(&self.project, None, None).len()
+            )
+        } else if pending > 0
+            && pending < count
+            && (self.project.original_baseline.is_some()
+                || !self.project.settings.advanced.review_v9
+                || self.project.glossary.complete)
+        {
+            self.workflow_state(pending, issues).action(pending)
+        } else if self.project.settings.advanced.review_v9
+            && !self.project.glossary.complete
+            && pending > 0
+        {
+            "2 整理名詞再翻譯".into()
+        } else {
+            workbench_start_label(count, pending, self.project.smart_checkpoint.is_some()).into()
+        };
         let rows = self
             .project
             .cues
@@ -3986,15 +4190,17 @@ impl Studio {
                         ]
                         .into_iter()
                         .map(|(id, label)| {
+                            let primary = id == next_step && self.cancel.is_none()
+                                && (repairing || pending > 0 || issues == 0 || needs_v11);
                             div()
                                 .id(id)
                                 .cursor_pointer()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xad452a } else { 0xffe7cd }))
-                                .text_color(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xfffdf9 } else { 0x432d26 }))
-                                .child(if id == "start_main" && self.workflow_state(pending, issues) == gui_studio::WorkflowState::Cancelling { "正在取消".to_string() } else if id == "start_main" && self.cancel.is_some() { "取消任務".to_string() } else if id == "start_main" && self.starting { "準備中…".to_string() } else if id == "start_main" && pending > 0 && pending < count && (self.project.original_baseline.is_some() || !self.project.settings.advanced.review_v9 || self.project.glossary.complete) { self.workflow_state(pending, issues).action(pending) } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯".to_string()} else if id == "start_main" { workbench_start_label(count, pending, self.project.smart_checkpoint.is_some()).to_string() } else { label.to_string() })
+                                .bg(rgb(if primary { 0xad452a } else { 0xffe7cd }))
+                                .text_color(rgb(if primary { 0xfffdf9 } else { 0x432d26 }))
+                                .child(if id == "start_main" { start_label.clone() } else { label.to_string() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if id == "start_main" {
                                         if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start(false, cx); }
@@ -4008,7 +4214,7 @@ impl Studio {
                         header.child(self.original_srt_button("workbench_original_srt", cx))
                     })
                     .when(self.all_translations_passed(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
-                    .when(pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
+                    .when(!repairing && pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
                     .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("返回引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(
                         div()
@@ -5116,6 +5322,8 @@ fn main() {
                         suggestion_prompts: Default::default(),
                         review_model: String::new(),
                         inline_editor: None,
+                        repair_active: Vec::new(),
+                        repair_context: None,
                     };
                     #[cfg(test)]
                     if let Some(endpoint) = smoke_endpoint() {
@@ -5166,6 +5374,7 @@ fn main() {
                         studio.no_file = false;
                         studio.open_final_review(cx);
                     }
+                    studio.restore_repair();
                     studio.restore_review();
                     studio.restore_passed_review();
                     if studio.journey == gui_journey::Journey::Ready {
@@ -5532,6 +5741,36 @@ mod gui_tests {
             false
         ));
         assert_eq!(project.cues[0].translation, "human");
+    }
+
+    #[test]
+    fn repair_targets_skip_saved_translations_locks_and_open_manual_edit() {
+        let mut project = Project {
+            cues: (1..=5)
+                .map(|id| Cue {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            repair_ids: vec![1, 2, 3, 5],
+            ..Default::default()
+        };
+        project.cues[4].locked = true;
+        assert!(engine::apply_translation(
+            &mut project,
+            2,
+            0,
+            "手動確認".into()
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let saved = temp.path().join("progress.json");
+        engine::save(&saved, &project).unwrap();
+        let reopened = engine::load(&saved).unwrap();
+        assert_eq!(reopened.repair_ids, [1, 2, 3, 5]);
+        assert_eq!(repair_targets(&reopened, None, None), [1, 3]);
+        assert_eq!(repair_targets(&reopened, None, Some(1)), [3]);
+        assert_eq!(repair_targets(&reopened, Some(1), None), [1]);
+        assert!(repair_targets(&reopened, Some(4), None).is_empty());
     }
 
     #[test]

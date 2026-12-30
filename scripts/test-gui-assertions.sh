@@ -25,6 +25,16 @@ if [[ ! -r $log ]]; then
 fi
 printf '%s\n' 'GUI 事件斷言通過'
 chmod 600 "$log"
+printf '%s\n' SMOKE_TRANSLATION_STARTED SMOKE_TRANSLATION_FINISHED > "$log"
+printf '%s\n' 'draft first reason=1' > "$tmp/requests"
+gui_repair_waits_for_review "$log" "$tmp/requests"
+for event in SMOKE_TRANSLATION_STARTED SMOKE_SMART_OUTCOME 'SMOKE_JOURNEY_STAGE done'; do
+    cp "$log" "$tmp/bad"
+    printf '%s\n' "$event" >> "$tmp/bad"
+    if gui_repair_waits_for_review "$tmp/bad" "$tmp/requests" 2>/dev/null; then exit 1; fi
+done
+printf '%s\n' review >> "$tmp/requests"
+if gui_repair_waits_for_review "$log" "$tmp/requests" 2>/dev/null; then exit 1; fi
 # A completed automatic repair must follow the exact request sequence.
 printf '%s\n' 'draft first,second,last reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=1' 'review' > "$log"
 gui_repair_requests "$log" success
@@ -39,7 +49,7 @@ for bad in missing early duplicate disorder failure; do
     esac
     if gui_repair_requests "$tmp/bad" success 2>/dev/null; then exit 1; fi
 done
-printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_INLINE_SAVED edit' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_SMART_OUTCOME 3 3 0' 'SMOKE_TRANSLATION_FINISHED' > "$log"
+printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_INLINE_SAVED edit' 'SMOKE_REPAIR_CONTINUE' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_SMART_OUTCOME 3 3 0' 'SMOKE_TRANSLATION_FINISHED' > "$log"
 gui_repair_events "$log" manual
 for bad in missing duplicate early outcome error duplicate_started late_saved; do
     cp "$log" "$tmp/bad"
@@ -54,7 +64,7 @@ for bad in missing duplicate early outcome error duplicate_started late_saved; d
     esac
     if gui_repair_events "$tmp/bad" manual 2>/dev/null; then exit 1; fi
 done
-printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' > "$log"
+printf '%s\n' 'SMOKE_TRANSLATION_STARTED' 'SMOKE_JOB_ERROR 譯文可能含有未翻譯內容' 'SMOKE_TRANSLATION_FINISHED' 'SMOKE_INLINE edit' 'SMOKE_REPAIR_CANCEL_EDIT 1' > "$log"
 gui_repair_events "$log" cancel
 sed -i '5i SMOKE_INLINE_SAVED edit' "$log"
 if gui_repair_events "$log" cancel 2>/dev/null; then exit 1; fi

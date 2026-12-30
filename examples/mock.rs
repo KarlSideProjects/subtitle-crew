@@ -103,7 +103,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             let ids = entries
                 .iter()
                 .map(|entry| match entry["text"].as_str().unwrap_or("") {
-                    "This is the first synthetic line." => "first",
+                    text if text.starts_with("This is the first synthetic line.") => "first",
                     "This is another synthetic line." => "second",
                     "This is the final synthetic line." => "last",
                     _ => "unknown",
@@ -304,7 +304,10 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                 return json!({"index": entry["index"], "translation": format!("這是第 {number} 幕的範例台詞。")});
             }
             let reject = env::var_os("SUBTRANS_MOCK_REPAIR_LOG").is_some()
-                && source.contains("first synthetic")
+                && (source.contains("first synthetic")
+                    || env::var_os("SUBTRANS_MOCK_REPAIR_ALL").is_some())
+                && !env::var_os("SUBTRANS_MOCK_REPAIR_ALLOW_FILE")
+                    .is_some_and(|path| std::path::Path::new(&path).exists())
                 && !(env::var_os("SUBTRANS_MOCK_REPAIR_SUCCESS").is_some() && prompt.contains("Previous rejection reason"));
             json!({"index": entry["index"], "translation": if reject { source.to_owned() } else if entry["source"].is_string() || entry["names"].as_array().is_some_and(|a| !a.is_empty()){format!("第二個測試 {}",entry["index"])}else{format!("模擬翻譯 {}", entry["index"])}})
         }).collect();

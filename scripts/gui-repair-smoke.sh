@@ -37,45 +37,97 @@ if [[ ${1:-} == --inside ]]; then
         gui_repair_events "$CASE_DIR/app.log" success
         exit
     fi
-    gui_forbid_event "$CASE_DIR/app.log" SMOKE_SMART_OUTCOME
-    gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY_STAGE done'
-    gui_repair_requests "$CASE_DIR/requests.log" failure
-    gui_repair_events "$CASE_DIR/app.log" failure
-    if [[ $CASE_KIND == failure ]]; then exit; fi
-    if [[ $CASE_SIZE == 980x660 ]]; then xdotool windowsize "$window" 980 660; sleep 1; fi
-    screenshot "$CASE_SIZE" failure
-    if [[ $CASE_SIZE == 980x660 ]]; then edit_x=68; edit_y=486; resume_y=422; else edit_x=68; edit_y=536; resume_y=472; fi
-    xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1
-    wait_event 'SMOKE_INLINE edit'
-    sleep 1
-    screenshot "$CASE_SIZE" editing
-    if [[ $CASE_KIND == cancel ]]; then
-        cp "$CASE_DIR/requests.log" "$CASE_DIR/before-cancel.log"
-        xdotool windowfocus "$window" key Escape
-        sleep 2
-        cmp "$CASE_DIR/before-cancel.log" "$CASE_DIR/requests.log"
-        xdotool mousemove --window "$window" 175 "$resume_y" click 1
-        wait_event SMOKE_TRANSLATION_STARTED 2
-        wait_event SMOKE_TRANSLATION_FINISHED 2
-        gui_forbid_event "$CASE_DIR/app.log" SMOKE_SMART_OUTCOME
-        gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY_STAGE done'
-        [[ $(head -n 5 "$CASE_DIR/requests.log") == $(cat "$CASE_DIR/before-cancel.log") ]]
-        [[ $(tail -n +6 "$CASE_DIR/requests.log") == $'draft first reason=0\ndraft first reason=0' ]]
-        gui_repair_events "$CASE_DIR/app.log" cancel
-        screenshot "$CASE_SIZE" retry
-        exit
+    log="$CASE_DIR/app.log"
+    requests="$CASE_DIR/requests.log"
+    pending='[1]'
+    [[ $CASE_KIND != batch ]] || pending='[1, 2, 3]'
+    wait_event "SMOKE_REPAIR_PENDING ids=$pending"
+    gui_repair_waits_for_review "$log" "$requests"
+    if [[ $CASE_KIND != batch ]]; then
+        gui_repair_requests "$requests" failure
+        gui_repair_events "$log" failure
     fi
-    xdotool windowfocus "$window" key ctrl+a
-    xdotool type --clearmodifiers '123'
-    xdotool key ctrl+Return
-    wait_event 'SMOKE_INLINE_SAVED edit'
-    screenshot "$CASE_SIZE" saved
-    wait_event SMOKE_TRANSLATION_STARTED 2
-    wait_event SMOKE_TRANSLATION_FINISHED 2
+    if [[ $CASE_KIND == failure ]]; then exit; fi
+
+    width=${CASE_SIZE%x*}
+    height=${CASE_SIZE#*x}
+    row_y=342
+    [[ $height != 660 ]] || row_y=355
+    continue_y=548
+    [[ $height != 660 ]] || continue_y=498
+    xdotool windowsize "$window" "$width" "$height"
+    sleep 1
+    click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
+    screenshot "$CASE_SIZE" pending
+    cp "$requests" "$CASE_DIR/before-repair.log"
+    click "$((width - 242))" "$row_y"
+    wait_event 'SMOKE_REPAIR_CONTEXT 1'
+    screenshot "$CASE_SIZE" context
+    click "$((width - 242))" "$row_y"
+    wait_event 'SMOKE_REPAIR_CONTEXT 1' 2
+    started=1
+    if [[ $CASE_KIND != single ]]; then
+        click "$((width - 96))" "$row_y"
+        wait_event 'SMOKE_INLINE edit'
+        screenshot "$CASE_SIZE" editing
+        if [[ $CASE_KIND == cancel ]]; then
+            click "$((width - 171))" 590
+            wait_event 'SMOKE_REPAIR_CANCEL_EDIT 1'
+            sleep .5
+            cmp "$CASE_DIR/before-repair.log" "$requests"
+            gui_forbid_event "$log" 'SMOKE_REPAIR_SAVE_EDIT'
+            gui_forbid_event "$log" 'SMOKE_REPAIR_CONTINUE'
+            gui_repair_waits_for_review "$log" "$requests"
+            gui_repair_events "$log" cancel
+            screenshot "$CASE_SIZE" cancelled
+            exit
+        fi
+        xdotool windowfocus "$window" key ctrl+a
+        xdotool type --clearmodifiers '123'
+        if [[ $height == 660 ]]; then
+            xdotool mousemove --window "$window" "$((width - 48))" 614 click --repeat 5 5
+            screenshot "$CASE_SIZE" edit-actions
+            click "$((width - 96))" 601
+        else
+            xdotool key ctrl+Return
+        fi
+        wait_event 'SMOKE_REPAIR_SAVE_EDIT 1'
+        sleep .5
+        cmp "$CASE_DIR/before-repair.log" "$requests"
+        gui_repair_waits_for_review "$log" "$requests"
+        screenshot "$CASE_SIZE" saved
+    fi
+    if [[ $CASE_KIND == single || $CASE_KIND == batch ]]; then
+        touch "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
+        if [[ $CASE_KIND == single ]]; then
+            click "$((width - 174))" "$row_y"
+            wait_event 'SMOKE_REPAIR_RETRY ids=[1]'
+            expected='draft first reason=0'
+        else
+            click 190 575
+            wait_event 'SMOKE_REPAIR_RETRY ids=[2, 3]'
+            expected='draft second,last reason=0'
+        fi
+        started=2
+        wait_event SMOKE_TRANSLATION_FINISHED "$started"
+        sleep .5
+        diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' "$expected") "$requests"
+        gui_repair_waits_for_review "$log" "$requests" "$started"
+    fi
+    screenshot "$CASE_SIZE" ready-for-review
+    gui_repair_waits_for_review "$log" "$requests" "$started"
+    gui_forbid_event "$log" 'SMOKE_REPAIR_CONTINUE'
+    cp "$requests" "$CASE_DIR/before-review.log"
+    click 190 "$continue_y"
+    wait_event 'SMOKE_REPAIR_CONTINUE'
+    wait_event SMOKE_TRANSLATION_FINISHED "$((started + 1))"
     wait_event 'SMOKE_SMART_OUTCOME 3 3 0'
     wait_event 'SMOKE_JOURNEY_STAGE done'
-    gui_repair_events "$CASE_DIR/app.log" manual
-    gui_repair_requests "$CASE_DIR/requests.log" success
+    [[ $(gui_event_count "$log" 'SMOKE_REPAIR_CONTINUE') == 1 ]]
+    [[ $(gui_event_count "$log" SMOKE_TRANSLATION_STARTED) == "$((started + 1))" ]]
+    [[ $(gui_event_count "$log" SMOKE_SMART_OUTCOME) == 1 ]]
+    diff -u <(cat "$CASE_DIR/before-review.log"; printf '%s\n' review) "$requests"
+    if [[ $CASE_KIND == manual ]]; then gui_repair_events "$log" manual; fi
     screenshot "$CASE_SIZE" reviewed
     exit
 fi
@@ -89,7 +141,7 @@ done
 [[ -r ${VK_DRIVER_FILES:-/nonexistent} ]]
 if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offline >"$run_dir/build-mock.log" 2>&1; fi
 cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >"$run_dir/build-gui.log" 2>&1
-for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760; do
+for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
     case_tmp=$(mktemp -d)
@@ -128,7 +180,12 @@ This is another synthetic line.
 00:00:05,000 --> 00:00:06,000
 This is the final synthetic line.
 SRT
+    if [[ $CASE_SIZE == 980x660 ]]; then
+        sed -i 's/This is the first synthetic line\./& The children waited quietly by the door./' "$case_tmp/input.srt"
+    fi
     export SUBTRANS_MOCK_REPAIR_LOG="$CASE_DIR/requests.log" SUBTRANS_MOCK_FAST_FILE="$case_tmp/input.srt"
+    export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"
+    if [[ $CASE_KIND == batch ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
     if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
     target/debug/examples/mock 0 2>"$CASE_DIR/port" & mock=$!
     for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done

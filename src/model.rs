@@ -65,6 +65,8 @@ pub struct Project {
     pub smart_audit_snapshot: Option<crate::blind_audit::Snapshot>,
     #[serde(default)]
     pub smart_checkpoint: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_ids: Vec<usize>,
     #[serde(default)]
     pub blind_audit_progress: Option<crate::blind_audit::Progress>,
     #[serde(default)]

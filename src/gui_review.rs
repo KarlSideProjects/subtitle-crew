@@ -62,6 +62,11 @@ fn finish_review_session(
 
 impl Studio {
     pub(crate) fn start_full_review(&mut self, selected_only: bool, cx: &mut Context<Self>) {
+        if !self.project.repair_ids.is_empty() && (selected_only || !self.repair_ready()) {
+            self.status = "補齊字幕後再繼續審校".into();
+            cx.notify();
+            return;
+        }
         if self.project.settings.advanced.review_v11 && !selected_only {
             self.start_job(false, true, cx);
             return;
@@ -364,6 +369,7 @@ review_v7"
             this.update(cx, |this, cx| {
                 this.cancel = Some(cancel);
                 if !selected_only {
+                    this.begin_repair_review();
                     this.project.review_session.needs_resume = true;
                     this.flow.review_restart_needed = true;
                     this.revision += 1;

@@ -30,17 +30,24 @@ gui_repair_requests() {
     [[ $mode == success ]] && expected+=$'\nreview'
     [[ $(cat "$log") == "$expected" ]] || { printf '補翻請求順序、次數或終點不符：%s\n' "$log" >&2; return 1; }
 }
+gui_repair_waits_for_review() {
+    local events=$1 requests=$2 started=${3:-1}
+    [[ $(gui_event_count "$events" SMOKE_TRANSLATION_STARTED) == "$started" ]] &&
+        gui_forbid_event "$events" SMOKE_SMART_OUTCOME &&
+        gui_forbid_event "$events" 'SMOKE_JOURNEY_STAGE done' &&
+        gui_forbid_event "$requests" review
+}
 # Only stable, state-changing events are included; journey rendering can repeat.
 gui_repair_events() {
     local log=$1 mode=$2 actual expected failure
     gui_log_check "$log" || return 1
-    actual=$(grep -E '^SMOKE_(TRANSLATION|JOB_ERROR|SMART_OUTCOME|INLINE)' "$log") || return 1
+    actual=$(grep -E '^SMOKE_(TRANSLATION|JOB_ERROR|SMART_OUTCOME|INLINE|REPAIR_CONTINUE|REPAIR_CANCEL_EDIT)' "$log") || return 1
     failure=$'SMOKE_TRANSLATION_STARTED\nSMOKE_JOB_ERROR 譯文可能含有未翻譯內容\nSMOKE_TRANSLATION_FINISHED'
     case $mode in
         success) expected=$'SMOKE_TRANSLATION_STARTED\nSMOKE_SMART_OUTCOME 3 3 0\nSMOKE_TRANSLATION_FINISHED' ;;
         failure) expected=$failure ;;
-        manual) expected="$failure"$'\nSMOKE_INLINE edit\nSMOKE_INLINE_SAVED edit\nSMOKE_TRANSLATION_STARTED\nSMOKE_SMART_OUTCOME 3 3 0\nSMOKE_TRANSLATION_FINISHED' ;;
-        cancel) expected="$failure"$'\nSMOKE_INLINE edit\n'"$failure" ;;
+        manual) expected="$failure"$'\nSMOKE_INLINE edit\nSMOKE_INLINE_SAVED edit\nSMOKE_REPAIR_CONTINUE\nSMOKE_TRANSLATION_STARTED\nSMOKE_SMART_OUTCOME 3 3 0\nSMOKE_TRANSLATION_FINISHED' ;;
+        cancel) expected="$failure"$'\nSMOKE_INLINE edit\nSMOKE_REPAIR_CANCEL_EDIT 1' ;;
         *) printf '未知補翻案例：%s\n' "$mode" >&2; return 1 ;;
     esac
     [[ $actual == "$expected" ]] || { printf '補翻事件順序或內容不符：%s\n' "$log" >&2; return 1; }

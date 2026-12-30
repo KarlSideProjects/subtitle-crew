@@ -27,27 +27,6 @@ struct ModelPicker {
     task: Option<gpui::Task<()>>,
 }
 
-fn finish_manual_translation(
-    flow: &mut crate::gui_flow::Flow,
-    job_error: &mut bool,
-    eligible: bool,
-    cues: &[subtitle_crew::model::Cue],
-) -> bool {
-    if eligible
-        && flow.error_station == Some(2)
-        && flow.error.is_some()
-        && !cues.is_empty()
-        && cues.iter().all(|cue| !cue.translation.trim().is_empty())
-    {
-        flow.error = None;
-        flow.error_station = None;
-        *job_error = false;
-        true
-    } else {
-        false
-    }
-}
-
 fn batch_preview(project: &Project, from: &str, to: &str) -> Result<Vec<BatchChange>, String> {
     if from.is_empty() {
         return Err("尋找文字不可為空".into());
@@ -88,6 +67,7 @@ fn apply_batch(project: &Project, changes: &[BatchChange]) -> Result<Project, St
 
 pub struct Editor {
     kind: &'static str,
+    pub(super) repair_target: Option<(usize, u64)>,
     pub first: gpui::Entity<gui_input::TextInput>,
     second: Option<gpui::Entity<gui_input::TextInput>>,
     revision: u64,
@@ -127,24 +107,18 @@ fn initial_draft(project: &Project, cue: &subtitle_crew::model::Cue) -> Option<S
 }
 
 impl Studio {
-    fn manual_review_after_save(&self) -> bool {
-        self.journey == crate::gui_journey::Journey::Working
-            && !self.project.settings.advanced.hybrid_draft
-            && crate::gui_flow::flow_text(&self.project.settings.advanced, self.mode).smart
-            && self.flow.error_station == Some(2)
-            && self.flow.error.is_some()
-            && self
-                .project
-                .cues
-                .get(self.selected)
-                .is_some_and(|cue| cue.translation.trim().is_empty())
-            && self
-                .project
-                .cues
-                .iter()
-                .filter(|cue| cue.translation.trim().is_empty())
-                .count()
-                == 1
+    pub(super) fn repair_editor_target(&self) -> Option<usize> {
+        self.inline_editor.as_ref()?.repair_target.map(|(id, _)| id)
+    }
+
+    pub(super) fn close_repair_editor(&mut self, cx: &mut Context<Self>) {
+        if self.inline_editor.as_ref().is_some_and(|editor| {
+            editor.repair_target.is_some() && !editor.first.read(cx).composing()
+        }) {
+            self.inline_editor = None;
+            self.status.clear();
+            cx.notify();
+        }
     }
 
     pub(super) fn can_edit_translation(&self, index: usize) -> bool {
@@ -166,6 +140,21 @@ impl Studio {
     }
 
     pub fn open_editor(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        if self.repair_editor_target().is_some() {
+            return;
+        }
+        let repair_target = if kind == "edit" && self.repair_visible() {
+            let Some(cue) = self.project.cues.get(self.selected).filter(|cue| {
+                !cue.locked
+                    && cue.translation.trim().is_empty()
+                    && self.project.repair_ids.contains(&cue.id)
+            }) else {
+                return;
+            };
+            Some((cue.id, cue.version))
+        } else {
+            None
+        };
         let (first, second, multiline) = match kind {
             "edit" => match self.project.cues.get(self.selected) {
                 Some(cue) if self.can_edit_translation(self.selected) => {
@@ -218,6 +207,10 @@ impl Studio {
             let input = gui_input::TextInput::new(first, multiline, cx);
             if kind == "settings" {
                 input.with_placeholder("例如 http://127.0.0.1:8080")
+            } else if repair_target.is_some() {
+                input
+                    .with_placeholder("在這裡輸入譯文")
+                    .with_height(px(90.))
             } else {
                 input
             }
@@ -243,6 +236,7 @@ impl Studio {
         self.status.clear();
         self.inline_editor = Some(Editor {
             kind,
+            repair_target,
             first,
             second,
             revision: self.revision,
@@ -430,11 +424,15 @@ impl Studio {
         })
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.inline_editor.as_ref() else {
             return;
         };
-        if editor.revision != self.revision || self.cancel.is_some() || self.starting {
+        let repair_target = editor.repair_target;
+        if self.starting
+            || (repair_target.is_none()
+                && (editor.revision != self.revision || self.cancel.is_some()))
+        {
             self.status = "資料已變更，請重新開啟表單".into();
             cx.notify();
             return;
@@ -503,84 +501,105 @@ impl Studio {
             cx.notify();
             return;
         }
-        let manual_review = kind == "edit" && self.manual_review_after_save();
         let mut updated = self.project.clone();
-        let result: Result<(), String> = match kind {
-            "edit" => {
-                let cue = updated.cues[self.selected].clone();
-                if self.final_review.is_some() && self.can_edit_translation(self.selected) {
-                    if let Err(message) = subtitle_crew::final_review::export_text(cue.id, &first) {
-                        self.status = message;
-                        cx.notify();
-                        return;
-                    }
-                    // 只在暫存副本解除上一次手改的保護，成功後重新鎖定。
-                    updated.cues[self.selected].locked = false;
-                }
-                if engine::apply_translation(&mut updated, cue.id, cue.version, first) {
-                    updated.series.manual_cues.insert(cue.id);
-                    if self.final_review.is_some() && !engine::toggle_lock(&mut updated, cue.id) {
-                        self.status = "版本已達上限，無法鎖定這句".into();
-                        cx.notify();
-                        return;
-                    }
-                    Ok(())
-                } else {
-                    Err("字幕已保留或資料過期".into())
-                }
+        let result: Result<(), String> = if let Some((id, version)) = repair_target {
+            let text = first.trim();
+            if text.is_empty() {
+                Err("請輸入譯文".into())
+            } else if updated.repair_ids.contains(&id)
+                && updated
+                    .cues
+                    .iter()
+                    .any(|cue| cue.id == id && cue.translation.trim().is_empty())
+                && engine::apply_translation(&mut updated, id, version, text.into())
+            {
+                updated.series.manual_cues.insert(id);
+                Ok(())
+            } else {
+                Err("字幕已保留或資料過期".into())
             }
-            "batch" => apply_batch(&updated, editor.preview.as_ref().unwrap()).map(|next| {
-                updated = next;
-            }),
-            "edit_names" => gui_glossary::apply_names(&mut updated, &first),
-            "confirm_names" | "confirm_glossary" => gui_glossary::apply_rows(&mut updated, &first),
-            "settings" => subtitle_crew::film::model_chat_endpoint(&first).map(|endpoint| {
-                updated.settings.endpoint = endpoint;
-                updated.settings.model = second;
-                if let Some(tuning) = &editor.tuning {
-                    updated.settings.advanced.tuning = tuning.clone();
+        } else {
+            match kind {
+                "edit" => {
+                    let cue = updated.cues[self.selected].clone();
+                    if self.final_review.is_some() && self.can_edit_translation(self.selected) {
+                        if let Err(message) =
+                            subtitle_crew::final_review::export_text(cue.id, &first)
+                        {
+                            self.status = message;
+                            cx.notify();
+                            return;
+                        }
+                        // 只在暫存副本解除上一次手改的保護，成功後重新鎖定。
+                        updated.cues[self.selected].locked = false;
+                    }
+                    if engine::apply_translation(&mut updated, cue.id, cue.version, first) {
+                        updated.series.manual_cues.insert(cue.id);
+                        if self.final_review.is_some() && !engine::toggle_lock(&mut updated, cue.id)
+                        {
+                            self.status = "版本已達上限，無法鎖定這句".into();
+                            cx.notify();
+                            return;
+                        }
+                        Ok(())
+                    } else {
+                        Err("字幕已保留或資料過期".into())
+                    }
                 }
-            }),
-            "advanced" => serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&first)
-                .map_err(|e| e.to_string())
-                .and_then(|advanced| {
-                    advanced.tuning.validate()?;
-                    apply_advanced_preset(&mut updated, advanced);
-                    Ok(())
+                "batch" => apply_batch(&updated, editor.preview.as_ref().unwrap()).map(|next| {
+                    updated = next;
                 }),
-            "review_model" => {
-                updated.settings.advanced.review_model = first;
-                Ok(())
+                "edit_names" => gui_glossary::apply_names(&mut updated, &first),
+                "confirm_names" | "confirm_glossary" => {
+                    gui_glossary::apply_rows(&mut updated, &first)
+                }
+                "settings" => subtitle_crew::film::model_chat_endpoint(&first).map(|endpoint| {
+                    updated.settings.endpoint = endpoint;
+                    updated.settings.model = second;
+                    if let Some(tuning) = &editor.tuning {
+                        updated.settings.advanced.tuning = tuning.clone();
+                    }
+                }),
+                "advanced" => {
+                    serde_json::from_str::<subtitle_crew::model::AdvancedSettings>(&first)
+                        .map_err(|e| e.to_string())
+                        .and_then(|advanced| {
+                            advanced.tuning.validate()?;
+                            apply_advanced_preset(&mut updated, advanced);
+                            Ok(())
+                        })
+                }
+                "review_model" => {
+                    updated.settings.advanced.review_model = first;
+                    Ok(())
+                }
+                "v11_story_model" => {
+                    updated.settings.advanced.v11.story_model = first;
+                    Ok(())
+                }
+                "v11_editor_model" => {
+                    updated.settings.advanced.v11.editor_model = first;
+                    Ok(())
+                }
+                "v11_judge_model" => {
+                    updated.settings.advanced.v11.judge_model = first;
+                    Ok(())
+                }
+                _ => return,
             }
-            "v11_story_model" => {
-                updated.settings.advanced.v11.story_model = first;
-                Ok(())
-            }
-            "v11_editor_model" => {
-                updated.settings.advanced.v11.editor_model = first;
-                Ok(())
-            }
-            "v11_judge_model" => {
-                updated.settings.advanced.v11.judge_model = first;
-                Ok(())
-            }
-            _ => return,
         };
         match result {
             Ok(()) => {
                 let previous = std::mem::replace(&mut self.project, updated);
+                self.update_repair_ids();
                 self.revision += 1;
                 self.restore_review();
                 self.preview_cache.invalidate();
-                let resume_review = finish_manual_translation(
-                    &mut self.flow,
-                    &mut self.job_error,
-                    manual_review,
-                    &self.project.cues,
-                );
                 self.inline_editor = None;
                 self.status = if kind == "batch" {
                     "已套用批次修改"
+                } else if repair_target.is_some() && self.repair_ready() {
+                    "字幕已補齊，可以繼續審校"
                 } else if kind == "edit" {
                     "已更新譯文"
                 } else {
@@ -607,12 +626,6 @@ impl Studio {
                 }
                 if kind == "confirm_names" {
                     self.start(false, cx);
-                }
-                if resume_review {
-                    self.start_full_review(false, cx);
-                    if !self.starting && self.cancel.is_none() {
-                        self.flow.review_restart_needed = true;
-                    }
                 }
                 #[cfg(test)]
                 if smoke_endpoint().is_some() {
@@ -644,8 +657,6 @@ impl Studio {
             "完成".into()
         } else if editor.kind == "edit" && self.final_review.is_some() {
             "儲存並 Pass".into()
-        } else if editor.kind == "edit" && self.manual_review_after_save() {
-            "儲存並接續審校".into()
         } else if editor.kind == "confirm_names" {
             "採用並繼續翻譯".into()
         } else if editor.kind == "confirm_glossary" {
@@ -917,48 +928,6 @@ impl Studio {
 mod tests {
     use super::*;
     use subtitle_crew::model::Cue;
-
-    #[test]
-    fn manual_completion_resumes_only_failed_smart_translation() {
-        let cues = vec![Cue {
-            translation: "完成".into(),
-            ..Default::default()
-        }];
-        let mut flow = crate::gui_flow::Flow::default();
-        flow.error = Some("初翻失敗".into());
-        flow.error_station = Some(2);
-        let mut failed = true;
-        assert!(!finish_manual_translation(
-            &mut flow,
-            &mut failed,
-            false,
-            &cues
-        ));
-        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
-        assert!(!finish_manual_translation(
-            &mut flow,
-            &mut failed,
-            true,
-            &[Cue::default()]
-        ));
-        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
-        flow.error_station = Some(3);
-        assert!(!finish_manual_translation(
-            &mut flow,
-            &mut failed,
-            true,
-            &cues
-        ));
-        assert!(flow.error.is_some() && failed && !flow.review_restart_needed);
-        flow.error_station = Some(2);
-        assert!(finish_manual_translation(
-            &mut flow,
-            &mut failed,
-            true,
-            &cues
-        ));
-        assert!(flow.error.is_none() && !failed && !flow.review_restart_needed);
-    }
 
     #[test]
     fn batch_skips_locked_and_rejects_stale_without_partial_changes() {

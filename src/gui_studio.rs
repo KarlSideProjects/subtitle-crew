@@ -228,6 +228,15 @@ impl WorkflowState {
 impl Studio {
     pub(super) fn workflow_state(&self, pending: usize, issues: usize) -> WorkflowState {
         let active = self.starting || self.cancel.is_some();
+        if !active
+            && !self.flow.stopped
+            && !self.project.repair_ids.is_empty()
+            && self.flow.error.is_none()
+            && !self.job_error
+            && !self.review_system_error()
+        {
+            return WorkflowState::Repairing;
+        }
         workflow_state(
             active,
             self.cancel

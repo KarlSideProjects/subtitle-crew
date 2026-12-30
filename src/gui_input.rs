@@ -39,6 +39,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: Option<&'static str>,
     multiline: bool,
+    input_height: Pixels,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -58,6 +59,7 @@ impl TextInput {
             content: value.into(),
             placeholder: None,
             multiline,
+            input_height: if multiline { px(170.) } else { px(36.) },
             selected_range: end..end,
             selection_reversed: false,
             marked_range: None,
@@ -70,6 +72,11 @@ impl TextInput {
 
     pub fn with_placeholder(mut self, placeholder: &'static str) -> Self {
         self.placeholder = Some(placeholder);
+        self
+    }
+
+    pub(super) fn with_height(mut self, height: Pixels) -> Self {
+        self.input_height = height;
         self
     }
 
@@ -776,7 +783,7 @@ impl Render for TextInput {
                 div()
                     .id("text-input-scroll")
                     .track_scroll(&self.scroll_handle)
-                    .h(if self.multiline { px(170.) } else { px(36.) })
+                    .h(self.input_height)
                     .w_full()
                     .p(px(6.))
                     .overflow_y_scroll()

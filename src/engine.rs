@@ -1135,7 +1135,7 @@ fn rescue_single(
     None
 }
 
-fn recoverable_translation_error(error: &str) -> bool {
+pub fn recoverable_translation_error(error: &str) -> bool {
     matches!(
         error,
         "Invalid translation response"
@@ -1503,7 +1503,7 @@ pub fn start_translation(
     config: TranslationConfig,
     mode: Mode,
 ) -> TranslationJob {
-    start_job(project, config, mode, false, vec![], false)
+    start_job(project, config, mode, false, vec![], false, None)
 }
 
 pub fn start_translation_only(
@@ -1511,7 +1511,16 @@ pub fn start_translation_only(
     config: TranslationConfig,
     mode: Mode,
 ) -> TranslationJob {
-    start_job(project, config, mode, false, vec![], true)
+    start_job(project, config, mode, false, vec![], true, None)
+}
+
+pub fn start_repair(
+    project: Arc<Mutex<Project>>,
+    config: TranslationConfig,
+    mode: Mode,
+    ids: Vec<usize>,
+) -> TranslationJob {
+    start_job(project, config, mode, false, vec![], true, Some(ids))
 }
 
 pub fn start_smart_review(
@@ -1673,7 +1682,7 @@ pub fn start_review(
     config: TranslationConfig,
     mode: Mode,
 ) -> TranslationJob {
-    start_job(project, config, mode, true, vec![], false)
+    start_job(project, config, mode, true, vec![], false, None)
 }
 
 pub fn start_review_excluding(
@@ -1682,7 +1691,7 @@ pub fn start_review_excluding(
     mode: Mode,
     excluded_units: Vec<Vec<usize>>,
 ) -> TranslationJob {
-    start_job(project, config, mode, true, excluded_units, false)
+    start_job(project, config, mode, true, excluded_units, false, None)
 }
 
 fn start_job(
@@ -1692,6 +1701,7 @@ fn start_job(
     review_only: bool,
     excluded_units: Vec<Vec<usize>>,
     translation_only: bool,
+    repair_targets: Option<Vec<usize>>,
 ) -> TranslationJob {
     if config.limits.v11.quality > 0 {
         config.limits.review_v5 = true;
@@ -1721,6 +1731,9 @@ fn start_job(
                 .enumerate()
                 .filter(|(_, cue)| {
                     !cue.locked
+                        && repair_targets
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&cue.id))
                         && if review_only {
                             !config.limits.review_v11 && !cue.translation.trim().is_empty()
                         } else {
@@ -1782,7 +1795,7 @@ fn start_job(
             waiting: Some(Arc::new(Mutex::new((sender.clone(), 0)))),
             ..Default::default()
         };
-        if config.limits.v11.quality > 0 {
+        if config.limits.v11.quality > 0 && repair_targets.is_none() {
             if let Err(error) =
                 crate::v11::story(&project, &config, &mut meter, &worker_cancel, &sender)
             {
@@ -3165,6 +3178,84 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
                 | TranslationEvent::SmartOutcome(_, _)
                 | TranslationEvent::Failed(_, _)
         )));
+    }
+
+    #[test]
+    fn repair_translates_only_selected_missing_cues_and_waits_for_review() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 8192];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                let body = serde_json::json!({"choices":[{"message":{"content":
+                    r#"[{"index":0,"translation":"補好的譯文"}]"#
+                }}]})
+                .to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let project = Arc::new(Mutex::new(Project {
+            cues: [
+                (8, " ", false),
+                (5, "", false),
+                (3, "人工確認", false),
+                (9, "", true),
+            ]
+            .into_iter()
+            .map(|(id, text, locked)| Cue {
+                id,
+                original: format!("Source text {id}"),
+                translation: text.into(),
+                locked,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        }));
+        let mut config = tuning_config(
+            format!("http://{address}/chat/completions"),
+            Default::default(),
+        );
+        config.limits.select_review(11);
+        for id in [8, 5] {
+            let events: Vec<_> =
+                start_repair(project.clone(), config.clone(), Mode::Quick, vec![id, 3, 9])
+                    .events
+                    .into_iter()
+                    .collect();
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, TranslationEvent::Applied(_))));
+            assert!(events.iter().all(|event| match event {
+                TranslationEvent::Applied(applied) => *applied == id,
+                TranslationEvent::SmartProgress(_)
+                | TranslationEvent::SmartOutcome(_, _)
+                | TranslationEvent::Failed(_, _) => false,
+                _ => true,
+            }));
+            let project = project.lock().unwrap();
+            assert_eq!(project.batches.last().unwrap().cue_ids, [id]);
+            assert_eq!(
+                project
+                    .cues
+                    .iter()
+                    .find(|cue| cue.id == id)
+                    .unwrap()
+                    .translation,
+                "補好的譯文"
+            );
+            assert_eq!(project.cues[2].translation, "人工確認");
+            assert!(project.cues[3].translation.is_empty() && project.cues[3].locked);
+            if id == 8 {
+                assert!(project.cues[1].translation.is_empty());
+            }
+        }
+        server.join().unwrap();
     }
 
     #[test]

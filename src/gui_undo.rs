@@ -463,6 +463,7 @@ impl Studio {
         }
         match self.history.apply(&mut self.project, redo) {
             Ok(label) => {
+                self.update_repair_ids();
                 self.revision += 1;
                 self.mode = self.project.settings.advanced.mode;
                 self.preview_cache.invalidate();

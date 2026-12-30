@@ -164,6 +164,7 @@ impl Studio {
         }
         if self.starting
             || self.cancel.is_some()
+            || !self.project.repair_ids.is_empty()
             || self.flow.review_restart_needed
             || self.project.review_session.needs_resume
         {
@@ -218,6 +219,7 @@ impl Studio {
             eprintln!("SMOKE_JOURNEY {name}");
         }
         let (pending, _) = self.preview_cache.get(self.revision, &self.project.cues);
+        let repairing = self.repair_visible();
         if !self.no_file {
             self.journey_quality();
         }
@@ -243,7 +245,9 @@ impl Studio {
             Journey::Ready => (1, "ready"),
             Journey::Working => {
                 use crate::gui_cat::CatStage;
-                if !active && pending == 0 && self.review_incomplete() {
+                if repairing {
+                    (3, "translating")
+                } else if !active && pending == 0 && self.review_incomplete() {
                     (4, "reviewing")
                 } else {
                     let step = working_step(display.stage, pending);
@@ -272,6 +276,7 @@ impl Studio {
         let page = match self.journey {
             Journey::Home => self.journey_home(loading, cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
+            Journey::Working if repairing => self.repair_summary(pending, cx),
             Journey::Working => self.journey_working(window, cx),
             Journey::Review => self.journey_review(cx),
             Journey::Done => self.journey_done(all_passed, cx),
@@ -307,6 +312,18 @@ impl Studio {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some((id, _)) = this
+                    .inline_editor
+                    .as_ref()
+                    .and_then(|editor| editor.repair_target)
+                {
+                    if event.keystroke.key == "escape" {
+                        this.repair_cancel_edit(id, cx);
+                    } else if event.keystroke.key == "enter" && event.keystroke.modifiers.control {
+                        this.repair_save_edit(id, cx);
+                    }
+                    return;
+                }
                 this.history_shortcut(event, window, cx);
             }))
             .flex()
@@ -487,7 +504,7 @@ impl Studio {
                                     .text_color(rgb(0xa65e16))
                                     .child(message.clone())
                             }))
-                            .when(loading.is_none(), |panel| {
+                            .when(loading.is_none() && !repairing, |panel| {
                                 panel.child(div().text_sm().text_color(rgb(0x6b584e)).child(next))
                             }),
                     )
@@ -496,7 +513,14 @@ impl Studio {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.crew_sidebar(step, pending, issues, loading, display, cx)),
+                            .when(repairing, |panel| {
+                                panel.child(self.repair_list(pending, issues, cx))
+                            })
+                            .when(!repairing, |panel| {
+                                panel.child(
+                                    self.crew_sidebar(step, pending, issues, loading, display, cx),
+                                )
+                            }),
                     ),
             )
     }
