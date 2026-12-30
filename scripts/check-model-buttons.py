@@ -111,10 +111,21 @@ def exercise(window, output, real):
             click(field_x, 268, "key", "ctrl+a", "ctrl+c")
             assert clipboard() == model, "清單選取未填入實際模型名稱"
 
+    def resize(width, height):
+        xdo("windowsize", "--sync", window, width, height)
+        # --sync only waits for X11; clicks still hit the old layout until GPUI redraws the card.
+        card = (width - 850) // 2
+        wait_for(
+            lambda: capture(card - 2, 342, 6, 1),
+            lambda frame: pixel(frame, 6, 0, 0) == bytes.fromhex("faf3e7")
+            and pixel(frame, 6, 5, 0) == bytes.fromhex("fffdf9"),
+            f"{width}x{height} 設定頁未依新尺寸重畫",
+        )
+
     xdo("windowfocus", "--sync", window)
     try:
         for width, height in ((1200, 760), (980, 660)):
-            xdo("windowsize", "--sync", window, width, height)
+            resize(width, height)
             left = (width - 850) // 2 + 24
             field_x = (width - 820) // 2 + 55
             label = f"{width}x{height}"
@@ -166,6 +177,7 @@ def exercise(window, output, real):
                 check_editor(field_x, model, choose=False)
                 capture(0, 0, width, height, output / f"model-reopened-{label}.png")
                 xdo("key", "Escape")
+        resize(1200, 760)
     except (AssertionError, subprocess.SubprocessError):
         capture(0, 0, width, height, output / f"model-buttons-failed-{label}.png")
         raise

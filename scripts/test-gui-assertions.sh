@@ -69,6 +69,13 @@ gui_repair_events "$log" cancel
 sed -i '5i SMOKE_INLINE_SAVED edit' "$log"
 if gui_repair_events "$log" cancel 2>/dev/null; then exit 1; fi
 
+printf '%s\n' 'SMOKE_JOURNEY home' SMOKE_FILE_CANCELLED > "$log"
+if gui_home_redrawn "$log" SMOKE_FILE_CANCELLED; then exit 1; fi
+printf '%s\n' 'SMOKE_JOURNEY home' >> "$log"
+gui_home_redrawn "$log" SMOKE_FILE_CANCELLED
+printf '%s\n' SMOKE_FILE_CANCELLED >> "$log"
+if gui_home_redrawn "$log" SMOKE_FILE_CANCELLED; then exit 1; fi
+
 printf '%s\n' 'SMOKE_FILE_LOADING 讀取字幕檔' 'SMOKE_FILE_ELAPSED 1' 'SMOKE_FILE_LOADING 整理字幕' 'SMOKE_FILE_LOADED' > "$log"
 gui_loading_events "$log"
 for mutation in '1p' '2p' '2d' '1d' '2a SMOKE_FILE_LOADING 讀取字幕檔'; do

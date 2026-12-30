@@ -21,6 +21,17 @@ trap 'gui_probe_exit "$?"; stop_video_holds; kill -CONT "$SMOKE_MOCK_PID" 2>/dev
 wait_event() {
     gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 40))"
 }
+wait_home_after() {
+    local deadline=$((SECONDS + 40))
+    wait_event "$1"
+    until gui_home_redrawn "$SMOKE_LOG/journey.log" "$1"; do
+        if ! kill -0 "$app" 2>/dev/null || (( SECONDS >= deadline )); then
+            printf '首頁未在事件後重畫：%s\n' "$1" >&2
+            return 1
+        fi
+        sleep .2
+    done
+}
 for n in {1..150}; do
     window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
     [[ -n $window ]] && break
@@ -124,9 +135,9 @@ fi
 if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
     sleep 1
     choose_file
-    wait_event SMOKE_FILE_CANCELLED
+    wait_home_after SMOKE_FILE_CANCELLED
     choose_file
-    wait_event SMOKE_FILE_FAILED
+    wait_home_after SMOKE_FILE_FAILED
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
     choose_file
     wait_event 'SMOKE_FILE_LOADING 讀取字幕檔' 2
@@ -155,9 +166,8 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event SMOKE_ASR_PICKER
     capture audio-tracks
     xdotool key Escape
-    wait_event SMOKE_ASR_CANCELLED
+    wait_home_after SMOKE_ASR_CANCELLED
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
-    sleep .6
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event SMOKE_ASR_PICKER 2
     sleep .6
