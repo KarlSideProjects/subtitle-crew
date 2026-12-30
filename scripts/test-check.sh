@@ -2,6 +2,11 @@
 # Exercise check.sh's exit statuses without starting Cargo or a desktop.
 set -euo pipefail
 unset GITHUB_OUTPUT
+# Window timeouts must never include a wait for Cargo's shared build lock.
+if grep -nE 'cargo test .*gui_tests::gui_smoke -- ' "$(dirname "$0")"/gui-{smoke,journey-smoke,preview}.sh; then
+    echo '視窗測試必須直接啟動已建置的 SMOKE_APP' >&2
+    exit 1
+fi
 "$(dirname "$0")/test-gui-assertions.sh"
 "$(dirname "$0")/test-gui-diagnostics.sh"
 tmp=$(mktemp -d)

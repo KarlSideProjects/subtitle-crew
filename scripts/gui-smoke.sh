@@ -10,7 +10,7 @@ if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_SMOKE_AMBIGUOUS="$SMOKE_TMP/ambiguous"
     unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
+    "$SMOKE_APP" gui_tests::gui_smoke --ignored --exact --nocapture >"$SMOKE_LOG/app.log" 2>&1 &
     app=$!
     gui_probe_start "$SMOKE_LOG" "$SMOKE_LOG/app.log" "${0##*/}"
     trap 'gui_probe_exit "$?"; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" 2>/dev/null || true' EXIT
@@ -372,8 +372,8 @@ fi
 if [[ ${1:-} != --mock-built ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
-if [[ ${1:-} == --preview-only ]]; then
-    SMOKE_APP=$(cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run \
+# Resolve once, before any window startup timeout. Core tests build concurrently.
+SMOKE_APP=$(cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run \
         --message-format=json 2>> "$SMOKE_LOG/build.log" | tee -a "$SMOKE_LOG/build.log" | python3 -c '
 import json, sys
 for line in sys.stdin:
@@ -382,11 +382,12 @@ for line in sys.stdin:
         if result["target"]["name"] == "subtitle-crew" and result["profile"]["test"]:
             print(result["executable"])
 ')
-    [[ -x $SMOKE_APP ]]
-    export SMOKE_APP SUBTRANS_MOCK_PREVIEW_HOLD="$SMOKE_TMP/preview-hold"
+[[ -x $SMOKE_APP ]]
+export SMOKE_APP
+unset SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_PREVIEW_SMOKE
+if [[ ${1:-} == --preview-only ]]; then
+    export SUBTRANS_MOCK_PREVIEW_HOLD="$SMOKE_TMP/preview-hold"
     unset SUBTRANS_MOCK_FAST_FILE SUBTRANS_MOCK_LOG
-else
-    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >> "$SMOKE_LOG/build.log" 2>&1
 fi
 export SUBTRANS_MOCK_MODELS_FILE="$SMOKE_TMP/models-mode"
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
