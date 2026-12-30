@@ -24,9 +24,10 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event 'SMOKE_JOURNEY ready'
     sleep 2
-    xdotool mousemove --window "$window" 200 623 click 1
+    xdotool mousemove --window "$window" 200 590 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     sleep 2
+    gui_forbid_event "$CASE_DIR/app.log" SMOKE_FILM_LOOKUP
     screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
     screenshot 1200x760 initial
     if [[ $CASE_KIND == success ]]; then

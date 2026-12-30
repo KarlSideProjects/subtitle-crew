@@ -1825,10 +1825,13 @@ impl Studio {
                 }
                 .into(),
             )
-        } else if self.should_offer_film() {
-            (2, "上網查片名再翻，或只用字幕翻譯".into())
-        } else if needs_scan && p.original_baseline.is_none() {
+        } else if p.settings.advanced.review_v9
+            && needs_scan
+            && (pending == n || p.original_baseline.is_none())
+        {
             (1, "按「整理名詞再翻譯」開始".into())
+        } else if state == crate::gui_studio::WorkflowState::Ready && pending > 0 {
+            (2, format!("共 {pending} 句  →  開始翻譯"))
         } else if pending > 0 {
             (2, format!("還有 {pending} 句  →  繼續補翻"))
         } else if all_passed && saved {
@@ -1982,8 +1985,8 @@ impl Studio {
                     .child(div().flex_1())
                     .when(
                         self.journey == crate::gui_journey::Journey::Workbench
-                            && !running && !self.should_offer_film() && self.can_find_film(),
-                        |row| row.child(self.film_button(cx)),
+                            && !running && self.can_find_film(),
+                        |row| row.child(self.film_button("film", cx)),
                     )
                     .when(v11, |row| row.children(branches.into_iter().enumerate().map(|(index, (label, done, count))| {
                         let seen = f.smart.total > 0;

@@ -301,7 +301,7 @@ touch "$SUBTRANS_MOCK_JOURNEY_FILE"
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 12 -i "$DISPLAY+172,110" -t 15 -c:v mpeg4 "$SMOKE_LOG/journey-translation-operation.mp4" &
 translation_recording=$!
 kill -STOP "$SMOKE_MOCK_PID"
-xdotool mousemove --window "$window" 200 623 click 1
+xdotool mousemove --window "$window" 200 590 click 1
 wait_event 'SMOKE_JOURNEY working'
 wait_event 'SMOKE_JOURNEY_STAGE glossary'
 capture glossary

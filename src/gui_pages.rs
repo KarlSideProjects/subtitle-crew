@@ -313,18 +313,8 @@ impl Studio {
             })
             .child(self.version_choices(cx))
             .child(
-                div()
-                    .id("journey_film")
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0xad452a))
-                    .child("＋ 提供片名、連結或劇情介紹")
-                    .on_click(cx.listener(|this, _, _, cx| this.find_film(cx))),
-            )
-            .child(
                 preview_smoke_control(primary("journey_start", "開始全片翻譯  →"), "start")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.skip_film();
                         this.start(false, cx);
                         if this.starting || this.cancel.is_some() {
                             this.journey = Journey::Working;
@@ -334,25 +324,27 @@ impl Studio {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x6b584e))
-                    .child("只用字幕也能翻譯，不會自動上網。"),
-            )
-            .child(
-                div()
-                    .id("ready_preview")
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0xad452a))
-                    .child(if self.show_preview {
-                        "收合原文與影片畫格 ▴"
-                    } else {
-                        "查看原文與影片畫格 ▾"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_preview = !this.show_preview;
-                        cx.notify();
-                    })),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("ready_preview")
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child(if self.show_preview {
+                                "收合原文與影片畫格 ▴"
+                            } else {
+                                "查看原文與影片畫格 ▾"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_preview = !this.show_preview;
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.film_button("journey_film", cx)),
             )
             .child(self.ass_button("ready_ass", cx))
             .when(self.show_preview, |panel| {

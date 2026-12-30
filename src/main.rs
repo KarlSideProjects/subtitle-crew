@@ -3994,10 +3994,10 @@ impl Studio {
                                 .rounded_md()
                                 .bg(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xad452a } else { 0xffe7cd }))
                                 .text_color(rgb(if id == next_step && !(pending == 0 && issues > 0 && !needs_v11) && self.cancel.is_none() { 0xfffdf9 } else { 0x432d26 }))
-                                .child(if id == "start_main" && self.workflow_state(pending, issues) == gui_studio::WorkflowState::Cancelling { "正在取消".to_string() } else if id == "start_main" && self.cancel.is_some() { "取消任務".to_string() } else if id == "start_main" && self.starting { "準備中…".to_string() } else if id == "start_main" && pending > 0 && pending < count && (self.project.original_baseline.is_some() || !self.project.settings.advanced.review_v9 || self.project.glossary.complete) { self.workflow_state(pending, issues).action(pending) } else if id == "start_main" && self.should_offer_film() { "2 上網查片名再翻".to_string() } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯".to_string()} else if id == "start_main" { workbench_start_label(count, pending, self.project.smart_checkpoint.is_some()).to_string() } else { label.to_string() })
+                                .child(if id == "start_main" && self.workflow_state(pending, issues) == gui_studio::WorkflowState::Cancelling { "正在取消".to_string() } else if id == "start_main" && self.cancel.is_some() { "取消任務".to_string() } else if id == "start_main" && self.starting { "準備中…".to_string() } else if id == "start_main" && pending > 0 && pending < count && (self.project.original_baseline.is_some() || !self.project.settings.advanced.review_v9 || self.project.glossary.complete) { self.workflow_state(pending, issues).action(pending) } else if id=="start_main" && self.project.settings.advanced.review_v9 && !self.project.glossary.complete && pending>0 {"2 整理名詞再翻譯".to_string()} else if id == "start_main" { workbench_start_label(count, pending, self.project.smart_checkpoint.is_some()).to_string() } else { label.to_string() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if id == "start_main" {
-                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { if this.should_offer_film() { this.find_film(cx); } else { this.start(false, cx); } }
+                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start(false, cx); }
                                     } else {
                                         this.action(id, cx);
                                     }
@@ -4008,7 +4008,6 @@ impl Studio {
                         header.child(self.original_srt_button("workbench_original_srt", cx))
                     })
                     .when(self.all_translations_passed(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
-                    .when(self.should_offer_film() && self.cancel.is_none() && !self.starting, |header| header.child(div().id("subtitle_only").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("只用字幕翻譯").on_click(cx.listener(|this, _, _, cx| { this.skip_film(); this.start(false, cx); }))))
                     .when(pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
                     .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("返回引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(
@@ -4561,7 +4560,7 @@ impl Studio {
                             .child(div().text_color(rgb(if selected_findings.is_empty() { 0x806d62 } else { 0xa65e16 })).child(
                                 if suggestion.is_some() && selected_findings.is_empty() { String::new() } else if selected_findings.is_empty() {
                                     if selected.translation.trim().is_empty() {
-                                        if self.cancel.is_some() || self.starting { "這句還沒翻好，請稍等。".to_string() } else if self.should_offer_film() { "選擇上網查片名，或只用字幕翻譯。".to_string() } else { "這句還沒翻譯，按上方按鈕開始。".to_string() }
+                                        if self.cancel.is_some() || self.starting { "這句還沒翻好，請稍等。".to_string() } else { "這句還沒翻譯，按上方按鈕開始。".to_string() }
                                     } else {
                                         "這句目前沒有需要注意的地方。".to_string()
                                     }

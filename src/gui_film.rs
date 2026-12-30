@@ -14,7 +14,6 @@ pub struct Lookup {
     job: Option<Arc<AtomicBool>>,
     candidate: Option<Film>,
     stage: &'static str,
-    attempted: bool,
 }
 impl Lookup {
     pub fn new(filename: String) -> Self {
@@ -94,25 +93,6 @@ fn lookup(
 }
 
 impl Studio {
-    pub fn should_offer_film(&self) -> bool {
-        !self.no_file
-            && !self.lookup.attempted
-            && self.project.settings.advanced.review_v10
-            && self.project.film.is_none()
-            && self.can_find_film()
-            && self
-                .project
-                .cues
-                .iter()
-                .all(|cue| cue.translation.trim().is_empty())
-    }
-    pub fn skip_film(&mut self) {
-        #[cfg(test)]
-        if smoke_endpoint().is_some() {
-            eprintln!("SMOKE_SUBTITLE_ONLY");
-        }
-        self.lookup.attempted = true;
-    }
     pub fn can_find_film(&self) -> bool {
         self.project.film.is_some()
             || (!self.lookup.filename.is_empty()
@@ -122,18 +102,18 @@ impl Studio {
                     .iter()
                     .any(|c| !c.locked && c.translation.trim().is_empty()))
     }
-    pub fn film_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn film_button(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let applied = self.project.film.is_some();
         div()
-            .id("film")
+            .id(id)
             .cursor_pointer()
-            .px_2()
-            .rounded_md()
-            .bg(rgb(0xdef5ed))
-            .text_color(rgb(0x075e4a))
-            .child(if self.project.film.is_some() {
-                "已套用片介 ▾"
+            .flex_shrink_0()
+            .text_sm()
+            .text_color(rgb(if applied { 0x075e4a } else { 0x806d62 }))
+            .child(if applied {
+                "補充背景（已套用） ▾"
             } else {
-                "上網查片名再翻"
+                "補充背景（選填）"
             })
             .on_click(cx.listener(|this, _, _, cx| this.find_film(cx)))
     }
@@ -153,7 +133,6 @@ impl Studio {
             self.open_editor("film_input", cx);
             return;
         }
-        self.lookup.attempted = true;
         if let Some(film) = self.project.film.clone() {
             self.lookup.candidate = Some(film);
             cx.notify();
@@ -161,7 +140,6 @@ impl Studio {
     }
 
     pub fn start_film(&mut self, title: String, summary: String, cx: &mut Context<Self>) {
-        self.lookup.attempted = true;
         let revision = self.revision;
         let job = Arc::new(AtomicBool::new(false));
         self.lookup.job = Some(job.clone());
@@ -214,7 +192,6 @@ impl Studio {
                             this.flow.log(this.status.clone());
                         }
                         Err(LookupError::Input(reason)) => {
-                            this.lookup.attempted = false;
                             this.status = format!("{reason}，請重新輸入");
                             this.flow.log(this.status.clone());
                         }

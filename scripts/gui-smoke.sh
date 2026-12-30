@@ -49,24 +49,22 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/quality-small.png"
     xdotool windowsize "$window" 1200 760
     sleep 1
-    # Exercise the actual subtitle-only button before any lookup.
-    xdotool mousemove --window "$window" 900 50 click 1
-    wait_event SMOKE_SUBTITLE_ONLY
+    xdotool mousemove --window "$window" 460 50 click 1
     wait_event SMOKE_TRANSLATION_STARTED
     # The event precedes the frame that replaces the toolbar buttons.
     sleep .5
     gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
-    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_LOOKUP
     xdotool mousemove --window "$window" 460 50 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     sleep .5
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_LOOKUP
     xdotool mousemove --window "$window" 50 90 click 1
     wait_event SMOKE_FILE_LOADED 2
     wait_event 'SMOKE_VIDEO_TRACK 2'
     test -f "$SMOKE_TMP/original.srt"
     grep -q 'Second track only' "$SMOKE_TMP/original.srt"
     touch "$SUBTRANS_SMOKE_AMBIGUOUS"
-    xdotool mousemove --window "$window" 488 50 click 1
+    xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input'
     sleep .4
     xdotool windowfocus "$window" key ctrl+Return

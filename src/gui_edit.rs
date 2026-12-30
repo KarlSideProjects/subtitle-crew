@@ -635,7 +635,7 @@ impl Studio {
             "advanced" => "進階設定",
             "edit_names" => "編輯字庫",
             "confirm_names" | "confirm_glossary" => "確認不確定的名詞",
-            "film_input" => "提供片名或劇情介紹",
+            "film_input" => "補充背景",
             "glossary_details" => "待確認的名字",
             _ => "設定模型",
         };
@@ -769,6 +769,7 @@ impl Studio {
                             .when(editor.kind == "film_input", |d| {
                                 d.child("片名或影片連結（選填）")
                                     .child(div().text_sm().child("填寫劇情介紹時不會查詢網站。"))
+                                    .child(div().text_sm().child("確認片介後開始翻譯。找不到可靠的片介時，會直接開始翻譯。"))
                             })
                             .when(editor.kind == "batch" && preview.is_none(), |d| {
                                 d.child("尋找文字")
