@@ -46,6 +46,7 @@ def scene(path, time=None):
 
 def match_scene(path, expected, atlases):
     data, width, left, scene_top = scene(path)
+    require_actor(path, data, width)
 
     def score(atlas, top, frame):
         x0, y0 = (frame % 6) * 151, (frame // 6) * 101
@@ -68,10 +69,23 @@ def match_scene(path, expected, atlases):
         raise SystemExit(f"Wrong crew stage in {path}: {best:.1f} vs {other:.1f}")
 
 
+def actor_bounds(path):
+    return (202, 143, 84, 69) if "-small." in path else (192, 113, 67, 55)
+
+
+def require_actor(path, data, width):
+    # The left scene can finish loading before the progress card.
+    x0, y0, w, h = actor_bounds(path)
+    red = [data[(y * width + x) * 3] for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+    if sum(value < 150 for value in red) < 60 or max(red) < 240:
+        raise SystemExit(1 if sys.argv[1] == "--ready" else f"Missing progress card character in {path}")
+
+
 stages = {"home": 1, "ready": 2, "glossary": 3, "working": 4,
           "reviewing": 5, "editing": 6, "verifying": 6, "review": 6, "done": 7}
 if len(sys.argv) == 3 and sys.argv[1] == "--ready":
     data, width, left, top = scene(sys.argv[2])
+    require_actor(sys.argv[2], data, width)
     colored = sum(max(pixel) - min(pixel) > 45 and min(pixel) < 210
                   for y in range(top, top + 101) for x in range(left, left + 151)
                   if (pixel := data[(y * width + x) * 3:(y * width + x) * 3 + 3]))
@@ -99,7 +113,7 @@ for path in videos:
     if changed < 300:
         raise SystemExit(f"Crew motion not detected in {path}: {changed=}")
     # Restrict this check to the large character, excluding counters and the relay strip.
-    x0, y0, w, h = (202, 143, 84, 69) if "-small." in path else (192, 113, 67, 55)
+    x0, y0, w, h = actor_bounds(path)
     actor_changed = sum(abs(first[i] - second[i]) > 35
                         for y in range(y0, y0 + h)
                         for i in range((y * width + x0) * 3, (y * width + x0 + w) * 3))

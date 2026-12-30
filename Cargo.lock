@@ -5076,7 +5076,7 @@ dependencies = [
 
 [[package]]
 name = "subtitle-crew"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "embed-resource",
  "ferrous-opencc",

@@ -579,7 +579,7 @@ mod tests {
         let input = std::env::var_os("COHERE_SYNTHETIC_MOVIE").unwrap();
         let path = Path::new(&input);
         assert!(video::tracks(path).unwrap().is_empty());
-        let tracks = video::audio_tracks(path).unwrap();
+        let tracks = video::audio_tracks(path, &AtomicBool::new(false)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (live, live_rx) = std::sync::mpsc::channel();
         let cues = transcribe(path, &tracks[1], &AtomicBool::new(false), &tx, &live).unwrap();

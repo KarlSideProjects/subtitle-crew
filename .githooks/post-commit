@@ -4,3 +4,4 @@ cd "$(git rev-parse --show-toplevel)" || exit 0
 if command -v codebase-memory-mcp >/dev/null; then
     ./scripts/update-code-index.sh || echo '提交已完成。索引更新未通過，可稍後執行 scripts/update-code-index.sh。' >&2
 fi
+./.githooks/graphify

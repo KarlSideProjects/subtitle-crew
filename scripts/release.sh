@@ -22,6 +22,9 @@ mkdir -p target
 exec 9>target/release.lock
 flock -n 9 || exit 1
 ulimit -c 0
+if [[ $(git config --local --bool --get subtitlecrew.graphify) == true ]]; then
+    python3 -I -B scripts/graphify_sync.py --force
+fi
 ./scripts/test-check.sh
 ./scripts/check.sh
 ./scripts/gpu-matrix.sh "$@" --report target/GPU-matrix.md

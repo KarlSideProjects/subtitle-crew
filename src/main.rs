@@ -157,6 +157,7 @@ struct Studio {
     flow: Flow,
     journey: gui_journey::Journey,
     file_loading: Option<gui_journey::FileLoading>,
+    video_cancel: Option<Arc<AtomicBool>>,
     show_settings: bool,
     video_source: Option<(String, Vec<video::Track>, usize)>,
     audio_import: Option<gui_files::AudioImport>,
@@ -2649,14 +2650,14 @@ impl Studio {
                         let tracks = if action == "track" {
                             video_source.as_ref().unwrap().1.clone()
                         } else {
-                            video::tracks(path)?
+                            video::tracks_for_import(path, &transcribe_cancel)?
                         };
                         if retry_audio.is_some() && !tracks.is_empty() {
                             return Err("影片已變更，請重新選擇影片或放棄這次救援".into());
                         }
                         let (cues, track, asr_track) = if action == "video" && tracks.is_empty() {
                             let _ = progress.send("尋找影片音軌");
-                            let audio = video::audio_tracks(path)?;
+                            let audio = video::audio_tracks(path, &transcribe_cancel)?;
                             let prior = if let Some(job) = retry_audio.as_ref() {
                                 let known = audio.iter().find(|track| track.index == job.index);
                                 if !known.is_some_and(|track| job.matches(path, track)) {
@@ -2713,28 +2714,30 @@ impl Studio {
                                 .find(|track| Some(track.index) == index)
                                 .ok_or("影片沒有可用的字幕軌")?;
                             let _ = progress.send("取出影片字幕");
-                            let cues = video::extract(path, track)?;
+                            let cues = video::extract(path, track, &transcribe_cancel)?;
                             let _ = progress.send("整理影片與字幕");
                             (cues, track.clone(), None)
                         };
-                        if let Ok(frame) = dependencies::command("ffmpeg")
-                            .args(["-v", "error", "-i"])
-                            .arg(path)
-                            .args([
-                                "-frames:v",
-                                "1",
-                                "-vf",
-                                "scale=960:-2",
-                                "-f",
-                                "image2pipe",
-                                "-vcodec",
-                                "png",
-                                "-",
-                            ])
-                            .output()
-                        {
-                            if frame.status.success() && !frame.stdout.is_empty() {
-                                let _ = preview_sender.send(frame.stdout);
+                        if let Ok(frame) = video::run(
+                            dependencies::command("ffmpeg")
+                                .args(["-v", "error", "-i"])
+                                .arg(path)
+                                .args([
+                                    "-frames:v",
+                                    "1",
+                                    "-vf",
+                                    "scale=960:-2",
+                                    "-f",
+                                    "image2pipe",
+                                    "-vcodec",
+                                    "png",
+                                    "-",
+                                ]),
+                            "ffmpeg",
+                            &transcribe_cancel,
+                        ) {
+                            if !frame.is_empty() {
+                                let _ = preview_sender.send(frame);
                             }
                         }
                         let title = if asr_track.is_some() {
@@ -2761,7 +2764,7 @@ impl Studio {
                             Some(Project {
                                 original_baseline: new_baseline(&cues),
                                 original_path: Some(p.clone()),
-                                video_fps: video::fps(path),
+                                video_fps: video::fps(path, &transcribe_cancel),
                                 video_path: Some(p.clone()),
                                 video_track: subtitle_track,
                                 asr_track,
@@ -2999,15 +3002,20 @@ impl Studio {
             }
         });
         cx.spawn(async move |this, cx| {
+            let mut action = action;
             let mut progress_tick = None;
             loop {
                 if let Ok((file, tracks, select, prior)) = audio_receiver.try_recv() {
                     progress_tick = Some(Instant::now());
                     this.update(cx, |this, cx| {
-                        if this.revision != revision || this.audio_import.is_some() {
+                        if this.revision != revision
+                            || this.audio_import.is_some()
+                            || audio_cancel.load(Ordering::Relaxed)
+                        {
                             return;
                         }
                         this.file_loading = None;
+                        this.video_cancel = None;
                         this.audio_import = Some(gui_files::AudioImport::new(
                             file,
                             tracks,
@@ -3056,6 +3064,10 @@ impl Studio {
                                     eprintln!("SMOKE_ASR_DEVICE {label}");
                                 }
                             } else if home_file_load {
+                                action = kind_receiver.try_recv().unwrap_or(action);
+                                if action == "video" {
+                                    this.video_cancel = Some(audio_cancel.clone());
+                                }
                                 let started = *progress_tick.get_or_insert_with(Instant::now);
                                 if !gui_journey::FileLoading::advance(
                                     &mut this.file_loading,
@@ -3108,6 +3120,24 @@ impl Studio {
             }
             let result = work.await;
             let action = kind_receiver.try_recv().unwrap_or(action);
+            #[cfg(test)]
+            let hold_success_for_cancel = smoke_file
+                && action == "video"
+                && matches!(result, Some(Ok((Some(_), _))))
+                && std::env::var_os("SUBTRANS_SMOKE_VIDEO_RACE_FILE")
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .is_some_and(|fixture| fixture.trim() == "race");
+            #[cfg(test)]
+            if hold_success_for_cancel {
+                eprintln!("SMOKE_FILE_RESULT_PENDING");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !audio_cancel.load(Ordering::Relaxed) {
+                    assert!(Instant::now() < deadline, "成功結果待套用時未收到取消");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+            }
             this.update(cx, |this, cx| {
                 if this
                     .audio_import
@@ -3117,6 +3147,7 @@ impl Studio {
                     return;
                 }
                 this.file_loading = None;
+                this.video_cancel = None;
                 let last_device = this
                     .flow
                     .dialog
@@ -3124,6 +3155,9 @@ impl Studio {
                     .and_then(|(_, label)| asr::device_name(label));
                 let audio = this.audio_import.take();
                 let audio_cancelled = audio.is_some() && audio_cancel.load(Ordering::Relaxed);
+                #[cfg(test)]
+                let before_cancel = hold_success_for_cancel
+                    .then(|| (this.revision, serde_json::to_value(&this.project).unwrap()));
                 #[cfg(test)]
                 let mut local_succeeded = false;
                 if let Ok(slot) = audio_rescue_receiver.try_recv() {
@@ -3137,7 +3171,14 @@ impl Studio {
                     this.saved_project = Some(saved);
                     this.progress_file = progress_file_receiver.try_recv().ok();
                 }
-                if audio_cancelled {
+                if audio.is_none() && audio_cancel.load(Ordering::Relaxed) {
+                    this.status = "已取消影片讀取，可以重新選檔".into();
+                    this.flow.log("已取消影片讀取");
+                    #[cfg(test)]
+                    if smoke_file {
+                        eprintln!("SMOKE_FILE_CANCELLED");
+                    }
+                } else if audio_cancelled {
                     this.flow.log("已取消語音辨識");
                     #[cfg(test)]
                     if smoke_endpoint().is_some() {
@@ -3426,6 +3467,12 @@ impl Studio {
                     }
                     this.flow.log(format!("{task} · 已取消"));
                     this.status = format!("已取消{task}");
+                }
+                #[cfg(test)]
+                if let Some((revision, project)) = before_cancel {
+                    assert_eq!(this.revision, revision);
+                    assert_eq!(serde_json::to_value(&this.project).unwrap(), project);
+                    eprintln!("SMOKE_FILE_PROJECT_PRESERVED");
                 }
                 if action == "local" {
                     this.settings_local_notice = Some((this.revision, this.status.clone()));
@@ -4810,6 +4857,10 @@ impl Render for CloseWindowTooltip {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        if std::env::var_os("SUBTRANS_CREW_SMOKE").is_some() {
+            return gui_cat::crew_smoke();
+        }
         let page = self.render_page(window, cx);
         let blind_smoke = cfg!(test) && std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some();
         if !needs_window_close_button(window.window_decorations(), blind_smoke) {
@@ -5008,6 +5059,7 @@ fn main() {
                             gui_journey::Journey::Ready
                         },
                         file_loading: None,
+                        video_cancel: None,
                         video_source: initial_video,
                         audio_import: None,
                         original_path: if no_file { None } else { original_path },

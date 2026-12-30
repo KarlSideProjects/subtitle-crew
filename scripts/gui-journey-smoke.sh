@@ -6,7 +6,18 @@ export SUBTRANS_JOURNEY_SMOKE=1
 "$SMOKE_APP" gui_tests::gui_smoke --ignored --exact --nocapture >"$SMOKE_LOG/journey.log" 2>&1 &
 app=$!
 gui_probe_start "$SMOKE_LOG" "$SMOKE_LOG/journey.log" "${0##*/}"
-trap 'gui_probe_exit "$?"; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
+stop_video_holds() {
+    [[ ${GUI_LOADING_VIDEO:-} == 1 ]] || return 0
+    local record pid
+    for record in "$SMOKE_LOG/"*.pid; do
+        [[ -s $record ]] || continue
+        read -r pid < "$record"
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -zFxq -- "$SMOKE_TMP/hold-video" "/proc/$pid/cmdline" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+}
+trap 'gui_probe_exit "$?"; stop_video_holds; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
 wait_event() {
     gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 40))"
 }
@@ -46,9 +57,72 @@ capture() {
     sleep 1
 }
 wait_event 'SMOKE_JOURNEY home'
+choose_file() { xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1; }
+if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
+    log="$SMOKE_LOG/journey.log"
+    cancel_video() {
+        local cancelled homes loading event
+        cancelled=$(gui_event_count "$log" SMOKE_FILE_CANCELLED)
+        homes=$(gui_event_count "$log" 'SMOKE_JOURNEY_STAGE home')
+        loading=$(gui_event_count "$log" SMOKE_FILE_LOADING)
+        xdotool mousemove --window "$window" 305 539 click 1
+        local deadline=$((SECONDS + 5))
+        gui_probe_wait SMOKE_FILE_CANCELLED "$((cancelled + 1))" "$deadline"
+        gui_probe_wait 'SMOKE_JOURNEY_STAGE home' "$((homes + 1))" "$deadline"
+        [[ $(gui_event_count "$log" SMOKE_FILE_LOADING) == "$loading" ]]
+        for event in SMOKE_FILE_LOADED SMOKE_FILE_FAILED SMOKE_ASR_PICKER SMOKE_VIDEO_TRACK 'SMOKE_JOURNEY ready'; do
+            gui_forbid_event "$log" "$event"
+        done
+        sha256sum -c "$SMOKE_TMP/hash"
+    }
+    expected=
+    elapsed=0
+    sleep 1
+    for stage in probe extract preview fps-rate fps; do
+        echo "$stage" > "$SMOKE_LOG/case"
+        expected+="$stage"$'\n'
+        case $stage in
+            probe) label='尋找影片字幕軌'; tool=$REAL_FFPROBE ;;
+            extract) label='取出影片字幕'; tool=$REAL_FFMPEG ;;
+            preview) label='整理影片與字幕'; tool=$REAL_FFMPEG ;;
+            fps-rate|fps) label='整理影片與字幕'; tool=$REAL_FFPROBE ;;
+        esac
+        count=$(gui_event_count "$log" "SMOKE_FILE_LOADING $label")
+        choose_file
+        wait_event "SMOKE_FILE_LOADING $label" "$((count + 1))"
+        elapsed=$((elapsed + 1))
+        wait_event 'SMOKE_FILE_ELAPSED 1' "$elapsed"
+        pid=$(cat "$SMOKE_LOG/$stage.pid")
+        [[ $pid =~ ^[1-9][0-9]*$ ]]
+        [[ /proc/$pid/exe -ef $tool ]]
+        capture "$stage"
+        cancel_video
+        if kill -0 "$pid" 2>/dev/null; then
+            printf '取消後程序尚未回收：%s (%s)\n' "$stage" "$pid" >&2
+            exit 1
+        fi
+        diff -u <(printf '%s' "$expected") "$SMOKE_LOG/$stage.commands"
+    done
+    echo race > "$SMOKE_LOG/case"
+    choose_file
+    wait_event SMOKE_FILE_RESULT_PENDING
+    diff -u <(printf '%s' "$expected") "$SMOKE_LOG/race.commands"
+    cancel_video
+    wait_event SMOKE_FILE_PROJECT_PRESERVED
+    echo reopen > "$SMOKE_LOG/case"
+    choose_file
+    wait_event 'SMOKE_VIDEO_TRACK 2'
+    wait_event SMOKE_FILE_LOADED
+    wait_event 'SMOKE_JOURNEY ready'
+    diff -u <(printf '%s' "$expected") "$SMOKE_LOG/reopen.commands"
+    [[ $(gui_event_count "$log" SMOKE_FILE_LOADED) == 1 ]]
+    [[ $(gui_event_count "$log" SMOKE_FILE_CANCELLED) == "$((elapsed + 1))" ]]
+    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片或字幕檔') == "$((elapsed + 2))" ]]
+    gui_loading_events "$log"
+    exit 0
+fi
 if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
     sleep 1
-    choose_file() { xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1; }
     choose_file
     wait_event SMOKE_FILE_CANCELLED
     choose_file
@@ -64,7 +138,7 @@ if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
     timeout 5s sh -c 'cat "$SMOKE_TMP/second.srt" > "$SMOKE_TMP/slow.srt"'
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
-    [[ $(grep -cF '選擇影片或字幕檔' "$SMOKE_LOG/dialogs.log") == 3 ]]
+    [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片或字幕檔') == 3 ]]
     gui_loading_events "$SMOKE_LOG/journey.log"
     exit 0
 fi

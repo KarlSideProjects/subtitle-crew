@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtitle_crew::{model::Cue, srt};
 
 #[derive(Clone, Debug)]
@@ -35,18 +36,50 @@ fn input_options(command: &mut Command) -> &mut Command {
     ])
 }
 
-fn run(command: &mut Command, tool: &str) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("找不到 {tool}，請安裝 FFmpeg 並加入 PATH")
-        } else {
-            format!("無法啟動 {tool}：{error}")
-        }
-    })?;
-    if !output.status.success() {
-        return Err(format!("{tool} 無法讀取此影片或字幕軌"));
+pub fn run(command: &mut Command, tool: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消影片讀取".into());
     }
-    Ok(output.stdout)
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("找不到 {tool}，請安裝 FFmpeg 並加入 PATH")
+            } else {
+                format!("無法啟動 {tool}：{error}")
+            }
+        })?;
+    // Drain the pipe concurrently so large subtitle tracks cannot block the child.
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut data = Vec::new();
+            stdout.read_to_end(&mut data).map(|_| data)
+        });
+        loop {
+            let status = child.try_wait();
+            if cancel.load(Ordering::Relaxed) || status.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(status
+                    .err()
+                    .map_or_else(|| "已取消影片讀取".into(), |e| e.to_string()));
+            }
+            if let Ok(Some(status)) = status {
+                if !status.success() {
+                    return Err(format!("{tool} 無法讀取此影片或字幕軌"));
+                }
+                return reader
+                    .join()
+                    .map_err(|_| format!("無法讀取 {tool} 輸出"))?
+                    .map_err(|e| e.to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    })
 }
 
 fn valid_language(code: &str) -> bool {
@@ -119,13 +152,14 @@ struct Probe {
     format: serde_json::Value,
 }
 
-fn probe_streams(path: &Path) -> Result<Probe, String> {
+fn probe_streams(path: &Path, cancel: &AtomicBool) -> Result<Probe, String> {
     let path = local_path(path)?;
     let output = run(
         input_options(&mut crate::dependencies::command("ffprobe"))
             .args(["-show_streams", "-show_format", "-of", "json"])
             .arg(path),
         "ffprobe",
+        cancel,
     )
     .map_err(|error| {
         if error.starts_with("ffprobe 無法讀取") {
@@ -178,10 +212,14 @@ fn track_info(stream: &serde_json::Value) -> Result<Track, String> {
 }
 
 pub fn tracks(path: &Path) -> Result<Vec<Track>, String> {
+    tracks_for_import(path, &AtomicBool::new(false))
+}
+
+pub fn tracks_for_import(path: &Path, cancel: &AtomicBool) -> Result<Vec<Track>, String> {
     let mut tracks = Vec::new();
     let mut image_count = 0;
     let mut unknown_count = 0;
-    for stream in probe_streams(path)?.streams {
+    for stream in probe_streams(path, cancel)?.streams {
         if stream["codec_type"].as_str() != Some("subtitle") {
             continue;
         }
@@ -264,8 +302,8 @@ fn audio_duration_ms(stream: &serde_json::Value, format: &serde_json::Value) -> 
         .or_else(|| number(&format["duration"]).and_then(millis))
 }
 
-pub fn audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
-    probed_audio_tracks(&probe_streams(path)?)
+pub fn audio_tracks(path: &Path, cancel: &AtomicBool) -> Result<Vec<Track>, String> {
+    probed_audio_tracks(&probe_streams(path, cancel)?)
 }
 
 fn probed_audio_tracks(probe: &Probe) -> Result<Vec<Track>, String> {
@@ -366,7 +404,7 @@ pub fn review_playback_command(
     overlay: Option<Overlay<'_>>,
 ) -> Result<Command, String> {
     let path = local_path(path)?;
-    let probe = probe_streams(&path)?;
+    let probe = probe_streams(&path, &AtomicBool::new(false))?;
     let duration = duration_ms as f64 / 1000.0;
     let seek = start_ms as f64 / 1000.0;
     let start = number(&probe.format["start_time"]).unwrap_or_default() + seek;
@@ -496,7 +534,7 @@ pub fn extracted_audio_ms(wav: &Path, data_start: &mut Option<u64>) -> Option<u6
     Some(length.saturating_sub((*data_start)?) / 32)
 }
 
-pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
+pub fn extract(path: &Path, track: &Track, cancel: &AtomicBool) -> Result<Vec<Cue>, String> {
     let path = local_path(path)?;
     let output = run(
         input_options(&mut crate::dependencies::command("ffmpeg"))
@@ -504,6 +542,7 @@ pub fn extract(path: &Path, track: &Track) -> Result<Vec<Cue>, String> {
             .arg(path)
             .args(["-map", &format!("0:{}", track.index), "-f", "srt", "pipe:1"]),
         "ffmpeg",
+        cancel,
     )?;
     let text = String::from_utf8(output).map_err(|_| "字幕文字不是有效的 UTF-8".to_string())?;
     let cues = srt::parse(&text).map_err(|_| "無法解析擷取的字幕".to_string())?;
@@ -584,11 +623,16 @@ mod tests {
             .success());
         let found = tracks(&video).unwrap();
         assert_eq!(found.len(), 2);
-        assert_eq!(extract(&video, &found[1]).unwrap()[0].original, "second");
-        assert!(audio_tracks(&video).unwrap_err().contains("沒有音軌"));
+        assert_eq!(
+            extract(&video, &found[1], &AtomicBool::new(false)).unwrap()[0].original,
+            "second"
+        );
+        assert!(audio_tracks(&video, &AtomicBool::new(false))
+            .unwrap_err()
+            .contains("沒有音軌"));
         #[cfg(target_os = "linux")]
         {
-            let cues = extract(&video, &found[0]).unwrap();
+            let cues = extract(&video, &found[0], &AtomicBool::new(false)).unwrap();
             let overlay = Overlay {
                 dir: &dir,
                 style: Default::default(),
@@ -733,7 +777,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(tracks(&video).unwrap().is_empty());
-        let audio = audio_tracks(&video).unwrap();
+        let audio = audio_tracks(&video, &AtomicBool::new(false)).unwrap();
         assert_eq!(audio.len(), 2);
         assert!(audio[0].default);
         assert_eq!(audio[1].index, 2);
@@ -839,7 +883,7 @@ mod tests {
     }
 }
 
-pub fn fps(path: &Path) -> Option<(u32, u32)> {
+pub fn fps(path: &Path, cancel: &AtomicBool) -> Option<(u32, u32)> {
     let path = local_path(path).ok()?;
     let output = run(
         input_options(&mut crate::dependencies::command("ffprobe"))
@@ -853,6 +897,7 @@ pub fn fps(path: &Path) -> Option<(u32, u32)> {
             ])
             .arg(&path),
         "ffprobe",
+        cancel,
     )
     .ok()?;
     let data: serde_json::Value = serde_json::from_slice(&output).ok()?;
@@ -881,6 +926,7 @@ pub fn fps(path: &Path) -> Option<(u32, u32)> {
             ])
             .arg(path),
         "ffprobe",
+        cancel,
     )
     .ok()?;
     let text = std::str::from_utf8(&frames).ok()?;

@@ -4,6 +4,8 @@
 
 查程式結構時，`codebase-memory` 指定 `project="subtitle-crew"`，先核對 `index_status.root_path` 與本庫根目錄相同。查補翻、手改或續審時看[補翻導覽](.agents/skills/subtitle-crew-dev/SKILL.md#補翻導覽)。
 
+查圖前與交付前依[Graphify 智慧同步](.agents/skills/subtitle-crew-dev/SKILL.md#graphify-智慧同步)自動比對本機圖譜，處理待核對的文件與圖層。
+
 ## 分工
 
 - 工作流程與架構由 GPT-6.3 Astra high 主導，向 AGY Carbon high 諮詢。介面與美感由 Astra high 主導，向 AGY Neon high 取得第二意見。

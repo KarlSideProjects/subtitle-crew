@@ -8,7 +8,8 @@ log=$tmp/events.log
 printf '%s\n' 'SMOKE_TRANSLATION_STARTED' > "$log"
 gui_require_event "$log" SMOKE_TRANSLATION_STARTED
 gui_forbid_event "$log" 'SMOKE_INLINE confirm_names'
-for event in 'SMOKE_INLINE confirm_names' 'SMOKE_JOURNEY exported' SMOKE_HYBRID_REVIEW; do
+for event in 'SMOKE_INLINE confirm_names' 'SMOKE_JOURNEY exported' SMOKE_HYBRID_REVIEW \
+    SMOKE_FILE_LOADED SMOKE_FILE_FAILED SMOKE_ASR_PICKER SMOKE_VIDEO_TRACK 'SMOKE_JOURNEY ready'; do
     printf '%s\n' "$event" >> "$log"
     if gui_forbid_event "$log" "$event" 2>/dev/null; then exit 1; fi
 done

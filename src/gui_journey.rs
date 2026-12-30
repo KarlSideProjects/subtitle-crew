@@ -561,7 +561,27 @@ impl Studio {
                                 .flex_col()
                                 .child(div().font_weight(FontWeight::BOLD).child(label))
                                 .child(div().text_xs().child(format!("已耗時 {elapsed} 秒"))),
-                        ),
+                        )
+                        .when_some(self.video_cancel.clone(), |bar, cancel| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return bar.child(div().text_sm().child("取消中…"));
+                            }
+                            bar.child(
+                                div()
+                                    .id("cancel-video-import")
+                                    .cursor_pointer()
+                                    .rounded_lg()
+                                    .bg(rgb(0xfff5eb))
+                                    .text_color(rgb(0x96391f))
+                                    .px_3()
+                                    .py_2()
+                                    .child("取消")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cancel.store(true, Ordering::Relaxed);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(loading.is_none(), |panel| {

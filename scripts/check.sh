@@ -5,7 +5,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 usage() {
-    printf '用法：%s [--no-gui | --asr | --settings | --loading | --preview | --ui | --windows]\n' "$0" >&2
+    printf '用法：%s [--no-gui | --asr | --settings | --loading | --crew | --preview | --ui | --windows]\n' "$0" >&2
     exit 2
 }
 (( $# <= 1 )) || usage
@@ -95,9 +95,14 @@ run_selected() {
             cargo test --locked --offline --bin subtitle-crew gui_settings::tests
             ./scripts/gui-smoke.sh --settings-only
             ;;
+        --crew)
+            cargo test --locked --offline --bin subtitle-crew gui_cat::tests
+            ./scripts/gui-smoke.sh --crew-only
+            ;;
         --loading) ./scripts/gui-smoke.sh --loading-only ;;
         --preview) ./scripts/capture-ui.sh ;;
         --ui)
+            ./scripts/gui-smoke.sh --crew-only
             ./scripts/capture-ui.sh
             ./scripts/gui-smoke.sh
             ./scripts/gui-blind-smoke.sh
@@ -144,6 +149,8 @@ preflight() {
     python3 -B scripts/test_film_manifest.py
     python3 -B scripts/test_film_job.py
     python3 -B scripts/test_film_report.py
+    python3 -B scripts/test_graphify_sync.py
+    python3 -B scripts/test_graphify_build.py
     ./scripts/test-hook.sh
     ./scripts/test-setup-subtrans.sh
     ./scripts/test-gui-assertions.sh
@@ -188,6 +195,7 @@ tests=$phase_pid
 status=0
 wait "$tests" || { status=$?; echo "核心驗收失敗 ($status)" >&2; }
 wait "$gui" || { status=$?; echo "GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-smoke.sh" >&2; }
+check_phase gui-crew-smoke ./scripts/gui-smoke.sh --crew-only || { status=$?; echo "角色驗收失敗 ($status)，可單跑 ./scripts/check.sh --crew" >&2; }
 check_phase gui-preview-smoke ./scripts/capture-ui.sh --suite || { status=$?; echo "預覽驗收失敗 ($status)，可單跑 ./scripts/check.sh --preview" >&2; }
 check_phase gui-blind-smoke ./scripts/gui-blind-smoke.sh || { status=$?; echo "盲審 GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-blind-smoke.sh" >&2; }
 check_phase gui-hybrid-smoke ./scripts/gui-hybrid-smoke.sh || { status=$?; echo "混合初翻 GUI 驗收失敗 ($status)，可單跑 ./scripts/gui-hybrid-smoke.sh" >&2; }

@@ -22,6 +22,7 @@ git diff --cached --name-only --diff-filter=ACMR -z | check_paths
 
 git diff --cached --check
 python3 - <<'PY'
+import posixpath
 import re
 import subprocess
 import sys
@@ -31,12 +32,18 @@ def git(*args):
     return subprocess.check_output(['git', *args], stderr=subprocess.DEVNULL)
 
 
-def missing(revision):
-    if revision == ':':
-        paths = set(git('ls-files', '-z').decode().split('\0'))
-    else:
-        paths = set(git('ls-tree', '-r', '--name-only', '-z', revision[:-1]).decode().split('\0'))
+# shortcut: matches plain and raw paths, use a Rust lexer if escaped paths or nested comments are needed.
+include_bytes = re.compile(
+    r'\binclude_bytes\s*!\s*[([{]\s*'
+    r'(?:"(?P<path>[^"\\]*)"|r(?P<hashes>#*)"(?P<raw_path>.*?)"(?P=hashes))'
+    r'\s*,?\s*[])}]'
+    r'|//[^\n]*|/\*.*?\*/|r(?P<string_hashes>#*)".*?"(?P=string_hashes)'
+    r"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""",
+    re.S,
+)
 
+
+def missing(revision, paths):
     def content(path):
         if path not in paths:
             return ''
@@ -54,16 +61,44 @@ def missing(revision):
     if re.search(r'^\s*(?:pub\s+)?mod\s+hybrid\s*;', content('src/lib.rs'), re.M):
         if 'scripts/setup-subtrans.sh' not in paths:
             result.add('混合初翻：缺少 scripts/setup-subtrans.sh')
+
+    scope = ['--cached'] if revision == ':' else [revision[:-1]]
+    sources = subprocess.run(
+        ['git', 'grep', '-lzF', '-e', 'include_bytes', *scope, '--', '*.rs'],
+        capture_output=True,
+    )
+    if sources.returncode != 1:
+        sources.check_returncode()
+    for name in sources.stdout.decode().split('\0')[:-1]:
+        source = name if revision == ':' else name.removeprefix(revision)
+        for match in include_bytes.finditer(content(source)):
+            path = match.group('path') if match.group('path') is not None else match.group('raw_path')
+            if path is not None:
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+                if target not in paths:
+                    result.add(f'{source}：缺少 include_bytes! 引用的 {target}')
     return result
 
 
 try:
     git('rev-parse', '--verify', 'HEAD')
 except subprocess.CalledProcessError:
+    committed_paths = set()
     baseline = set()
 else:
-    baseline = missing('HEAD:')
-new_missing = missing(':') - baseline
+    committed_paths = set(git('ls-tree', '-r', '--name-only', '-z', 'HEAD').decode().split('\0')[:-1])
+    baseline = missing('HEAD:', committed_paths)
+
+staged_paths = committed_paths.copy()
+changes = git(
+    'diff', '--cached', '--no-renames', '--ita-invisible-in-index', '--diff-filter=AD', '--name-status', '-z'
+).decode().split('\0')
+for status, path in zip(changes[::2], changes[1::2]):
+    if status == 'A':
+        staged_paths.add(path)
+    else:
+        staged_paths.discard(path)
+new_missing = missing(':', staged_paths) - baseline
 if new_missing:
     for item in sorted(new_missing):
         print(f'暫存內容不完整：{item}', file=sys.stderr)

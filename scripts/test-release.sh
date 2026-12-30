@@ -14,6 +14,7 @@ echo 'version = "1.2.3"' >Cargo.toml
 cat >bin/git <<'MOCK'
 #!/bin/bash
 case "$1" in
+    config) echo true ;;
     rev-parse) echo abc ;;
     ls-remote) if [[ $3 == refs/heads/main ]]; then echo 'abc refs/heads/main'; fi ;;
 esac
@@ -50,7 +51,12 @@ ln -s ../../bin/build scripts/linux/build.sh
 for p in bin/cargo scripts/check.sh scripts/test-check.sh scripts/linux/verify.sh; do ln -s /bin/true "$p"; done
 echo 'echo report >target/GPU-matrix.md' >scripts/gpu-matrix.sh
 chmod +x scripts/gpu-matrix.sh
-for CASE in version hash debhash ci packages success; do
+cat >scripts/graphify_sync.py <<'MOCK'
+import os, sys
+assert sys.argv[1:] == ["--force"]
+sys.exit(1 if os.environ["CASE"] == "graphify" else 0)
+MOCK
+for CASE in version graphify hash debhash ci packages success; do
     export CASE
     rm -f published draft actions
     version=v1.2.3

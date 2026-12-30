@@ -22,3 +22,5 @@ __pycache__/
 
 *.subtrans-lock
 *.before-series-*.json
+
+/graphify-out/

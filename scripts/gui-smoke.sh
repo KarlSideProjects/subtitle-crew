@@ -284,7 +284,7 @@ PYJSON
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-semantic.png"
     exit
 fi
-unset VK_DRIVER_FILES GUI_LOADING_ONLY GUI_SETTINGS_ONLY SUBTRANS_JOURNEY_LEGACY SMOKE_ASR_VIDEO SMOKE_ASR_OUTPUT
+unset SUBTRANS_CREW_SMOKE VK_DRIVER_FILES GUI_LOADING_ONLY GUI_LOADING_VIDEO GUI_SETTINGS_ONLY SUBTRANS_JOURNEY_LEGACY SMOKE_ASR_VIDEO SMOKE_ASR_OUTPUT SUBTRANS_SMOKE_VIDEO_RACE_FILE
 for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do
     if [[ -r $icd ]]; then
         export VK_DRIVER_FILES="$icd"
@@ -297,6 +297,7 @@ if [[ -z ${VK_DRIVER_FILES:-} || ! -r $VK_DRIVER_FILES ]]; then
 fi
 source scripts/gui-run.sh
 suite=gui-smoke
+if [[ ${1:-} == --crew-only ]]; then suite=gui-crew-smoke; fi
 if [[ ${1:-} == --preview-only ]]; then suite=gui-preview-smoke; fi
 SMOKE_LOG=$(gui_run_dir "$suite")
 export SMOKE_LOG
@@ -324,7 +325,9 @@ case "$*" in
   *--version*) echo '4.0';;
   *'選擇含有內嵌字幕的影片'*) echo "$SMOKE_TMP/input.mkv";;
   *'選擇影片或字幕檔'*)
-    if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
+    if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
+        echo "$SMOKE_TMP/input.mkv"
+    elif [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
         case $(grep -cF '選擇影片或字幕檔' "$SMOKE_LOG/dialogs.log") in
             1) exit 1 ;;
             2) echo "$SMOKE_TMP/missing.srt" ;;
@@ -369,7 +372,7 @@ sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
 fi
 : > "$SMOKE_LOG/dialogs.log"
 : > "$SMOKE_LOG/build.log"
-if [[ ${1:-} != --mock-built ]]; then
+if [[ ${1:-} != --mock-built && ${1:-} != --crew-only ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
 # Resolve once, before any window startup timeout. Core tests build concurrently.
@@ -384,6 +387,12 @@ for line in sys.stdin:
 ')
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
+if [[ ${1:-} == --crew-only ]]; then
+    unset WAYLAND_DISPLAY
+    SUBTRANS_CREW_SMOKE=1 SUBTRANS_JOURNEY_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT=http://127.0.0.1:1/v1/chat/completions \
+        timeout 45s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' python3 -B scripts/check_crew.py
+    exit
+fi
 unset SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_PREVIEW_SMOKE
 if [[ ${1:-} == --preview-only ]]; then
     export SUBTRANS_MOCK_PREVIEW_HOLD="$SMOKE_TMP/preview-hold"
@@ -417,10 +426,40 @@ if [[ ${1:-} == --settings-only ]]; then
     exit
 fi
 if [[ ${1:-} == --loading-only || $# == 0 || ${1:-} == --mock-built ]]; then
-    mkdir "$SMOKE_LOG/loading"
-    mkfifo "$SMOKE_TMP/slow.srt"
+    mkdir -p "$SMOKE_LOG/loading/video"
+    mkfifo "$SMOKE_TMP/slow.srt" "$SMOKE_TMP/hold-video"
     GUI_LOADING_ONLY=1 SMOKE_LOG="$SMOKE_LOG/loading" TMPDIR="$SMOKE_TMP" \
-        timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/journey-session.log" 2>&1
+        timeout 60s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/journey-session.log" 2>&1
+    mkdir "$SMOKE_TMP/slow-video"
+    cat > "$SMOKE_TMP/slow-video/ffmpeg" <<'VIDEO_TOOL'
+#!/usr/bin/env bash
+set -euo pipefail
+tool=$REAL_FFMPEG
+if [[ ${0##*/} == ffprobe ]]; then tool=$REAL_FFPROBE; fi
+if [[ " $* " == *" $SMOKE_TMP/input.mkv "* ]]; then
+    case " $* " in
+        *' -show_streams '*) stage=probe ;;
+        *' -f srt pipe:1 '*) stage=extract ;;
+        *' -frames:v 1 '*) stage=preview ;;
+        *' stream=avg_frame_rate,r_frame_rate '*) stage=fps-rate ;;
+        *' -show_packets '*) stage=fps ;;
+        *) exit 1 ;;
+    esac
+    fixture=$(cat "$SMOKE_LOG/case")
+    echo "$stage" >> "$SMOKE_LOG/$fixture.commands"
+    if [[ $stage == "$fixture" ]]; then
+        echo "$$" > "$SMOKE_LOG/$stage.pid"
+        exec "$tool" -v error -i "$SMOKE_TMP/hold-video"
+    fi
+fi
+exec "$tool" "$@"
+VIDEO_TOOL
+    chmod +x "$SMOKE_TMP/slow-video/ffmpeg"
+    ln -s ffmpeg "$SMOKE_TMP/slow-video/ffprobe"
+    REAL_FFMPEG="$(command -v ffmpeg)" REAL_FFPROBE="$(command -v ffprobe)" PATH="$SMOKE_TMP/slow-video:$PATH" \
+    GUI_LOADING_VIDEO=1 SUBTRANS_SMOKE_VIDEO_RACE_FILE="$SMOKE_LOG/loading/video/case" \
+    SMOKE_LOG="$SMOKE_LOG/loading/video" TMPDIR="$SMOKE_TMP" \
+        timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/video/journey-session.log" 2>&1
     [[ ${1:-} != --loading-only ]] || exit 0
 fi
 # Exercise the actual picker and FFmpeg, substituting only the recognizer.

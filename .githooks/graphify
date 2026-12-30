@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+[[ -z ${GRAPHIFY_SKIP_HOOK:-} && $(git config --local --bool --get subtitlecrew.graphify) == true ]] || exit 0
+python3 -I -B scripts/graphify_sync.py --hook || echo 'Graphify 排程失敗，請檢查本機設定。' >&2

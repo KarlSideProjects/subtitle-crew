@@ -47,6 +47,36 @@ git add src/main.rs
 printf 'pub fn example() {}\n' > src/missing.rs
 if ./.githooks/pre-commit >/dev/null 2>&1; then echo 'Unstaged module accepted' >&2; exit 1; fi
 git reset -q HEAD -- src/main.rs
+mkdir -p src/nested assets/crew
+asset=assets/crew/test-thumbnail-with-a-long-name-to-keep-the-macro-on-separate-lines.png
+cat > src/nested/thumbnail.rs <<'RS'
+// include_bytes!("missing-comment.png")
+pub const EXAMPLE: &str = r#"include_bytes!("missing-literal.png")"#;
+pub const THUMBNAIL: &[u8] = include_bytes!(
+    "../../assets/crew/test-thumbnail-with-a-long-name-to-keep-the-macro-on-separate-lines.png",
+);
+RS
+printf 'synthetic thumbnail\n' > "$asset"
+git add src/nested/thumbnail.rs
+check_missing_thumbnail() {
+    if ./.githooks/pre-commit >"$tmp/hook.log" 2>&1 ||
+        ! grep -Fq "src/nested/thumbnail.rs：缺少 include_bytes! 引用的 $asset" "$tmp/hook.log"; then
+        cat "$tmp/hook.log" >&2
+        echo 'Missing staged thumbnail was not reported' >&2
+        exit 1
+    fi
+}
+check_missing_thumbnail
+git add -N "$asset"
+check_missing_thumbnail
+git add "$asset"
+mv "$asset" "$tmp/thumbnail.png"
+./.githooks/pre-commit
+mv "$tmp/thumbnail.png" "$asset"
+git commit -qm 'Synthetic thumbnail'
+git rm --cached -q "$asset"
+check_missing_thumbnail
+git reset -q HEAD -- "$asset"
 printf 'fn main( {\n' > good.rs
 ./.githooks/pre-commit
 printf 'fn main( {\n' > bad.rs

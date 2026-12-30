@@ -7,6 +7,14 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 先讀根目錄 [AGENTS.md](../../../AGENTS.md)，依使用者指定分工。遵守其範圍、授權與交付規定。未經同意不推送或上傳字幕。原始字幕置於私人驗收目錄，真實輸入、模型輸出、截圖、個人路徑與憑證不入庫。
 
+## Graphify 智慧同步
+
+開始查圖前與交付前主動跑 `python3 -I -B scripts/graphify_sync.py`。未啟用即略過，設定見[版本管理](../../../docs/版本管理.md#graphify-智慧同步)。不要逐次存檔建圖。程式結構查詢仍照 AGENTS.md 核對 codebase-memory。
+
+- 若列出文件或 SVG，逐一核對變更、刪除與舊關係。機械抽取只保證程式結構和 Markdown 標題，不能代替理解七站流程或角色分層。需要時修訂本機 `graphify-out/.graphify_semantic.json`，再加 `--force` 重建，確認關係、來源與離線圖正確後才加 `--reviewed` 清除待核對清單。未完成要保留待核對項目。
+- 曾遇到單行修改後增量更新漏掉跨檔呼叫。維持完整關係重算與逐檔快取，不能只靠變更行數或最新提交判斷。建圖中途變更、失敗或驗證未過，均應保留上次成功結果。
+- 改鉤子或同步策略時，跑 `python3 -B scripts/test_graphify_sync.py` 和 `python3 -B scripts/test_graphify_build.py`，另在啟用環境實跑兩次，第二次須略過建圖。確認離線頁能開啟、跨檔呼叫與七站關係仍在，私人資料未入圖。
+
 ## 按任務選讀
 
 改到派工、補缺、取消、進度存讀、工站顯示或失敗診斷時，依[續跑與取消案例](references/回歸案例.md#未翻句與審校失敗同時出現)驗證目標編號、重開後失效範圍、狀態與下一步。改 GUI 事件斷言要先注入禁止事件並確認驗收會失敗。
@@ -25,7 +33,9 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證雙欄譯文預覽、批次通過與復原、查看爭議、儲存並 Pass 自動換句、全審後從終審、引導頁和工作台正式匯出 SRT、未全審另存草稿、強制通過二次確認、返回續審、Pass 自動換句、快捷鍵與撤回、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
 - **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
-- **七站動畫、完成勾、即時雙語預覽或錄影**　先跑 `./scripts/check.sh --preview`。依[畫面與事件驗收](references/介面與字庫.md#站號與即時雙語預覽)核對兩種尺寸和同輪素材，再跑完整驗收。
+- **七站角色、圖集或進度卡**　先跑 `./scripts/check.sh --crew`。[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)涵蓋首屏時間、動作、透明邊界和提交漏圖。
+- **開影片或中斷取字幕**　跑 `./scripts/check.sh --loading`，依[影片中斷驗收](references/介面與字庫.md#影片中斷驗收)核對程序退出、晚到結果與重開。選音軌後另跑 `--asr`。
+- **完成勾、即時雙語預覽或錄影**　先跑 `./scripts/check.sh --preview`。依[畫面與事件驗收](references/介面與字庫.md#站號與即時雙語預覽)核對兩種尺寸和同輪素材，再跑完整驗收。
 - **測試、CI、Git 掛鉤**　讀 docs/版本管理.md 與驗收「每次改進的固定驗證」。改驗收腳本先跑 `./scripts/test-check.sh`，再核對路徑保護、格式、非法參數及完整流程。保存輸出與退出碼，修正後從頭重跑。
 
 改混合初翻或執行全片驗收時，依[同版實測與離線重驗](../../../docs/驗收.md#同版實測與離線重驗)查核建置紀錄、取消與交接、假成功和暫存快照。缺少版本證據或跨版本的結果只報離線重驗或分段補審，禁止併稱同版全片通過。
@@ -58,11 +68,14 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
 | 發行兩個平台 | `scripts/release.sh` |
 | 雙語預覽錄影與固定驗證 | `scripts/capture-ui.sh` `scripts/gui-preview.sh` `assets/cat/check_preview.py` `scripts/preview_report.py` `scripts/test_preview_report.py` |
+| 七站主角首次出現與動作 | `src/gui_cat.rs#crew_smoke` `scripts/check_crew.py` `assets/cat/check_capture.py` |
+| 影片擷取取消與重開 | `src/video.rs#run` `scripts/gui-smoke.sh` `scripts/gui-journey-smoke.sh` |
+| 暫存素材完整性 | `.githooks/pre-commit` `scripts/test-hook.sh` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |
 | 程式碼索引檢查與更新 | `scripts/update-code-index.sh` |
 
-分項驗收用 `./scripts/check.sh` 加 `--preview`、`--loading`、`--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
+分項驗收用 `./scripts/check.sh` 加 `--crew`、`--preview`、`--loading`、`--asr`、`--settings`、`--ui` 或 `--windows`。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
 
 已獲完整模型實測授權時，可用 `./scripts/gpu-matrix.sh --cpu <CPU環境的bin> --cuda <CUDA環境的bin> --rocm <ROCm環境的bin> --amd-fallback <不相容AMD環境的bin>`，各硬體選項均可省略。套件、合成語音工具與驅動請先準備好。報告預設寫到 `target/GPU-matrix.md`，只含已驗證裝置與通過、失敗、未驗證狀態。個別測試的本機日誌留在 `target/gpu-matrix.*`。預期 ROCm 卻轉 CPU 時會判失敗，專用 fallback 測試才允許經檢查後轉 CPU。
 

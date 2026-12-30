@@ -1,0 +1,17 @@
+target/
+私人驗收/
+private/
+private-acceptance/
+.env*
+graphify-out/
+*.png
+*.gif
+*.jpg
+*.mp4
+*.mkv
+*.srt
+*.ass
+*.vtt
+*.ssa
+*.wav
+*.mp3

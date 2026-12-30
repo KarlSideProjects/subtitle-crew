@@ -16,6 +16,8 @@ cp "$(dirname "$0")/"{check.sh,gui-run.sh} "$tmp/scripts/"
 cd "$tmp"
 export HOME=$PWD
 touch start.sh scripts/test_cohere_infer.py .agents/skills/subtitle-crew-dev/scripts/test_gate27.py
+touch scripts/test_graphify_build.py
+printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("GRAPH_TEST", "0")))' > scripts/test_graphify_sync.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("BENCHMARK", "0")))' > scripts/test_benchmark.py
 printf '%s\n' 'import os, sys' 'sys.exit(int(os.environ.get("CARDS", "0")))' > scripts/test_screen_cards.py
 for test in manifest job report; do
@@ -48,7 +50,7 @@ case " ${BLOCK_PHASES:-} " in
 esac
 SH
 printf '%s\n' 'bash scripts/block-phase.sh core' 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
-printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'bash scripts/block-phase.sh gui-smoke' 'exit "$GUI"' > scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'if [[ ${1:-} == --crew-only ]]; then gui_run_dir gui-crew-smoke >/dev/null || exit 2; echo crew >> calls; exit "${CREW:-0}"; fi' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'bash scripts/block-phase.sh gui-smoke' 'exit "$GUI"' > scripts/gui-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'bash scripts/block-phase.sh gui-blind-smoke' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
@@ -67,6 +69,8 @@ check_status() {
     [[ $status == "$3" ]] || { echo "Expected $3, got $status" >&2; exit 1; }
 }
 check_status 0 0 0
+[[ $(grep -cx crew calls) == 1 ]]
+CREW=18 check_status 0 0 18
 PREVIEW=17 check_status 0 0 17
 check_status 7 0 7
 check_status 0 3 3
@@ -101,6 +105,11 @@ for mode in asr settings; do
 done
 
 : > calls
+CREW=19 check_status 99 3 19 --crew
+[[ $(cat calls) == $'cargo test --locked --offline --bin subtitle-crew gui_cat::tests\ncrew' ]]
+rm -r target/gui-runs
+
+: > calls
 check_status 99 3 3 --loading
 [[ $(cat calls) == 'gui --loading-only' ]]
 rm -r target/gui-runs
@@ -111,7 +120,7 @@ PREVIEW=17 check_status 99 0 17 --preview
 rm -r target/gui-runs
 : > calls
 check_status 99 0 0 --ui
-[[ $(cat calls) == $'preview\ngui ' && -e hybrid-ran && -e repair-ran ]]
+[[ $(cat calls) == $'crew\npreview\ngui ' && -e hybrid-ran && -e repair-ran ]]
 rm -r target/gui-runs
 
 : > calls
@@ -121,6 +130,9 @@ OS=Windows_NT check_status 99 77 0 --windows
     'powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/Verify.ps1 -SkipWindow')" ]]
 EXTRA_CHECK=13 check_status 0 0 13 --no-gui
 mv target/full-runs target/gui-runs
+status=0
+GRAPH_TEST=13 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
+[[ $status == 13 ]] || exit 1
 status=0
 HOOK=9 CORE=0 GUI=0 ./scripts/check.sh --no-gui || status=$?
 [[ $status == 9 ]] || { echo "Expected hook failure 9, got $status" >&2; exit 1; }
@@ -154,7 +166,7 @@ after=$(find target/gui-runs -mindepth 1 -maxdepth 1 -type d | wc -l)
 [[ $((after - before)) == 2 ]]
 for run in target/gui-runs/run.*; do
     grep -qE '^phase=gui-smoke elapsed=[0-9]+s status=[03]$' "$run/phases.txt"
-    for suite in gui-smoke gui-preview-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
+    for suite in gui-smoke gui-crew-smoke gui-preview-smoke gui-blind-smoke gui-hybrid-smoke gui-repair-smoke; do
         [[ -d $run/$suite ]] || { echo "Missing $suite in $run" >&2; exit 1; }
     done
 done

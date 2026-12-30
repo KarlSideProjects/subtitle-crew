@@ -102,10 +102,38 @@ const STATIONS: [&[u8]; 7] = [
     include_bytes!("../assets/crew/squirrel.png"),
     include_bytes!("../assets/crew/firefly.png"),
 ];
+const STATION_ICONS: [&[u8]; 7] = [
+    include_bytes!("../assets/crew/pelican-small.png"),
+    include_bytes!("../assets/crew/crab-small.png"),
+    include_bytes!("../assets/crew/cat-small.png"),
+    include_bytes!("../assets/crew/owl-small.png"),
+    include_bytes!("../assets/crew/hedgehog-small.png"),
+    include_bytes!("../assets/crew/squirrel-small.png"),
+    include_bytes!("../assets/crew/firefly-small.png"),
+];
+const ICON_SIZE: u32 = 37;
 const STATION_FRAMES: usize = 36;
+const STATION_COLUMNS: usize = STATION_FRAMES / 2;
+
+fn card_frame_size(station: usize) -> u32 {
+    if station == 2 {
+        168
+    } else {
+        144
+    }
+}
+
+// Two rows per action keep the full-resolution atlas below 4096 pixels.
+fn station_cell(action: Action, index: usize) -> (usize, usize) {
+    (
+        index % STATION_COLUMNS,
+        action as usize * 2 + index / STATION_COLUMNS,
+    )
+}
+
 pub(super) const STATION_DURATION: Duration = Duration::from_millis(2400);
 
-// Row order in each character's sheet, shared with render.html.
+// Action order in each character's sheet, shared with render.html.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Idle,
@@ -141,29 +169,27 @@ fn station_frame(progress: f32) -> usize {
 
 pub(super) fn station_character(station: usize, size: Pixels, motion: Motion) -> Div {
     static SHEETS: [OnceLock<Arc<Image>>; 7] = [const { OnceLock::new() }; 7];
-    let sheet = SHEETS[station].get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            STATIONS[station].to_vec(),
-        ))
-    });
+    static ICONS: [OnceLock<Arc<Image>>; 7] = [const { OnceLock::new() }; 7];
+    let (cache, bytes) = if size == px(ICON_SIZE as f32) {
+        (&ICONS[station], STATION_ICONS[station])
+    } else {
+        (&SHEETS[station], STATIONS[station])
+    };
+    let sheet = cache.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())));
     let frame = img(sheet.clone())
         .absolute()
         .left(px(0.))
         .top(px(0.))
-        .w(relative(STATION_FRAMES as f32))
-        .h(relative(ACTIONS.len() as f32))
+        .w(relative(STATION_COLUMNS as f32))
+        .h(relative((2 * ACTIONS.len()) as f32))
         .object_fit(ObjectFit::Fill);
     let slot = div().relative().size(size).overflow_hidden();
     let clip = || Animation::new(STATION_DURATION).with_steps(STATION_FRAMES);
     let (action, id, clips) = match motion {
         Motion::Still => return slot.child(frame),
         Motion::Frozen(action) => {
-            return slot.child(
-                frame
-                    .top(relative(-(action as usize as f32)))
-                    .left(relative(-((STATION_FRAMES - 1) as f32))),
-            );
+            let (x, y) = station_cell(action, STATION_FRAMES - 1);
+            return slot.child(frame.top(relative(-(y as f32))).left(relative(-(x as f32))));
         }
         Motion::Preview(action, sequence) => (action, ("station_preview", sequence), vec![clip()]),
         Motion::Live(action, sequence) => {
@@ -178,10 +204,9 @@ pub(super) fn station_character(station: usize, size: Pixels, motion: Motion) ->
     };
     slot.child(
         frame.with_animations(id, clips, move |frame, index, progress| {
-            let row = if index == 0 { action } else { Action::Work };
-            frame
-                .top(relative(-(row as usize as f32)))
-                .left(relative(-(station_frame(progress) as f32)))
+            let action = if index == 0 { action } else { Action::Work };
+            let (x, y) = station_cell(action, station_frame(progress));
+            frame.top(relative(-(y as f32))).left(relative(-(x as f32)))
         }),
     )
 }
@@ -196,7 +221,7 @@ pub(super) fn progress_card(
     next: String,
 ) -> Div {
     let stage_width = 174.;
-    let character_size = if station == 2 { 168. } else { 144. };
+    let character_size = card_frame_size(station) as f32;
     let border = rgb(0xead9c8);
     div()
         .w_full()
@@ -414,7 +439,7 @@ pub(super) fn relay_strip(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(station_character(i, px(37.), motions[i])),
+                                .child(station_character(i, px(ICON_SIZE as f32), motions[i])),
                         )
                         .child(
                             div()
@@ -532,6 +557,30 @@ pub(super) fn relay_strip(
         }))
 }
 
+// Render production cards without waiting for a translation or a model.
+#[cfg(test)]
+pub(super) fn crew_smoke() -> Div {
+    div()
+        .size_full()
+        .bg(rgb(0xffffff))
+        .children((0..STATIONS.len()).map(|i| {
+            div()
+                .absolute()
+                .left(px((i % 4 * 240) as f32))
+                .top(px((i / 4 * 200) as f32))
+                .w(px(240.))
+                .child(progress_card(
+                    i,
+                    Motion::Live(Action::Work, i),
+                    String::new(),
+                    String::new(),
+                    None,
+                    format!("第 {} 站", i + 1),
+                    String::new(),
+                ))
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,29 +642,50 @@ mod tests {
 
     #[test]
     fn station_atlas_covers_each_character_and_frame() {
-        for bytes in STATIONS {
-            let sheet = image::load_from_memory(bytes).unwrap().into_rgba8();
-            assert_eq!(sheet.dimensions(), (36 * 96, 7 * 96));
-            let mut rows = std::collections::HashSet::new();
-            for (action, _) in ACTIONS {
-                let y = action as u32 * 96;
-                let mut frames = std::collections::HashSet::new();
-                for i in 0..36 {
-                    let frame = image::imageops::crop_imm(&sheet, i * 96, y, 96, 96).to_image();
-                    assert!(frame.pixels().any(|p| p[3] == 255));
-                    for n in 0..96 {
-                        for (x, y) in [(n, 0), (n, 95), (0, n), (95, n)] {
-                            assert_eq!(frame.get_pixel(x, y)[3], 0);
+        for station in 0..STATIONS.len() {
+            for (bytes, size) in [
+                (STATIONS[station], card_frame_size(station)),
+                (STATION_ICONS[station], ICON_SIZE),
+            ] {
+                let sheet = image::load_from_memory(bytes).unwrap().into_rgba8();
+
+                let edge = size - 1;
+                assert_eq!(sheet.dimensions(), (18 * size, 14 * size));
+                let mut rows = std::collections::HashSet::new();
+                for (action, _) in ACTIONS {
+                    let mut frames = std::collections::HashSet::new();
+                    for i in 0..STATION_FRAMES {
+                        let (x, y) = station_cell(action, i);
+                        assert_eq!(y * 18 + x, action as usize * 36 + i);
+                        let frame = image::imageops::crop_imm(
+                            &sheet,
+                            x as u32 * size,
+                            y as u32 * size,
+                            size,
+                            size,
+                        )
+                        .to_image();
+                        assert!(frame.pixels().any(|p| p[3] == 255));
+                        for n in 0..size {
+                            for (x, y) in [(n, 0), (n, edge), (0, n), (edge, n)] {
+                                assert_eq!(frame.get_pixel(x, y)[3], 0);
+                            }
                         }
+                        frames.insert(frame.into_raw());
                     }
-                    frames.insert(frame.into_raw());
-                }
-                assert!(frames.len() > 1);
-                assert!(rows.insert(
-                    image::imageops::crop_imm(&sheet, 0, y, 36 * 96, 96)
+                    assert!(frames.len() > 1);
+                    assert!(rows.insert(
+                        image::imageops::crop_imm(
+                            &sheet,
+                            0,
+                            action as u32 * 2 * size,
+                            sheet.width(),
+                            2 * size
+                        )
                         .to_image()
                         .into_raw()
-                ));
+                    ));
+                }
             }
         }
         for index in 0..STATION_FRAMES {

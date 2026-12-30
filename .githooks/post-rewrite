@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+cat >/dev/null
+[[ ${1:-} == rebase ]] || exit 0
+./.githooks/graphify

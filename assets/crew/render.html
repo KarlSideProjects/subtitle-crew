@@ -15,9 +15,9 @@
 </style>
 <h1>字幕小隊動畫圖集</h1>
 <p id="status" role="status">正在繪製角色動畫…</p>
-<canvas id="preview" width="672" height="96" aria-label="待機、開始、工作、等待、重試、完成與錯誤"></canvas>
-<p><button id="play" type="button" disabled>暫停預覽</button><a id="download" hidden>下載圖集</a></p>
-<div class="atlas"><canvas id="sheet" width="3456" height="672" aria-label="36 格、7 列動畫圖集"></canvas></div>
+<canvas id="preview" aria-label="待機、開始、工作、等待、重試、完成與錯誤"></canvas>
+<p><button id="play" type="button" disabled>暫停預覽</button><a id="download" hidden>下載圖集</a><a id="icon-download" hidden>下載站點圖集</a></p>
+<div class="atlas"><canvas id="sheet" aria-label="七個動作，每個動作兩列共 36 格"></canvas></div>
 <script src="poses.js"></script>
 <script type="module">
   const names = ['pelican', 'crab', 'cat', 'owl', 'hedgehog', 'squirrel', 'firefly'];
@@ -33,16 +33,25 @@
     nav.append(link);
   });
   document.querySelector('h1').after(nav);
-  const size = 96;
+  const size = name === 'cat' ? 168 : 144;
   const frames = 36;
   const fps = 15;
   const sheet = document.querySelector('#sheet');
+  const columns = frames / 2;
+  sheet.width = columns * size;
+  sheet.height = 2 * actions.length * size;
   const atlas = sheet.getContext('2d', { willReadFrequently: true });
   const preview = document.querySelector('#preview').getContext('2d');
+  preview.canvas.width = actions.length * size;
+  preview.canvas.height = size;
   const status = document.querySelector('#status');
   const play = document.querySelector('#play');
   const download = document.querySelector('#download');
   const serializer = new XMLSerializer();
+  function position(row, frame) {
+    return [(frame % columns) * size, (2 * row + Math.floor(frame / columns)) * size];
+  }
+
   async function renderRow(action, row) {
     const response = await fetch(name + '.svg');
     if (!response.ok) throw new Error(name + '.svg 無法讀取（HTTP ' + response.status + '）');
@@ -60,7 +69,7 @@
         const image = new Image();
         image.src = url;
         await image.decode();
-        atlas.drawImage(image, frame * size, row * size, size, size);
+        atlas.drawImage(image, ...position(row, frame), size, size);
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -69,17 +78,18 @@
 
   function checkSheet() {
     const { width, height } = sheet;
-    if (width !== frames * size || height !== actions.length * size) throw new Error('圖集尺寸錯誤');
+    if (width !== columns * size || height !== actions.length * size * 2) throw new Error('圖集尺寸錯誤');
     const { data } = atlas.getImageData(0, 0, width, height);
     for (let row = 0; row < actions.length; row++) {
       let moved = false;
       for (let frame = 0; frame < frames; frame++) {
+        const [left, top] = position(row, frame);
         let hasArt = false;
         let hasTransparency = false;
         for (let y = 0; y < size; y++) {
           for (let x = 0; x < size; x++) {
-            const idle = ((row * size + y) * width + x) * 4 + 3;
-            const alpha = data[idle + frame * size * 4];
+            const idle = ((2 * row * size + y) * width + x) * 4 + 3;
+            const alpha = data[((top + y) * width + left + x) * 4 + 3];
             if (alpha && (x === 0 || y === 0 || x === size - 1 || y === size - 1)) {
               throw new Error(actions[row] + " 第 " + frame + " 格碰到邊界");
             }
@@ -97,19 +107,37 @@
   function previewFrame(frame) {
     preview.clearRect(0, 0, preview.canvas.width, size);
     for (let row = 0; row < actions.length; row++) {
-      preview.drawImage(sheet, frame * size, row * size, size, size, row * size, 0, size, size);
+      preview.drawImage(sheet, ...position(row, frame), size, size, row * size, 0, size, size);
     }
+  }
+
+  async function exportSheet(canvas, link, filename) {
+    const png = await new Promise(resolve => canvas.toBlob(resolve));
+    if (!png) throw new Error('無法建立 PNG');
+    link.download = filename;
+    link.textContent = '下載 ' + filename;
+    link.href = URL.createObjectURL(png);
+    link.hidden = false;
   }
 
   try {
     await Promise.all(actions.map(renderRow));
     checkSheet();
-    const png = await new Promise(resolve => sheet.toBlob(resolve));
-    if (!png) throw new Error('無法建立 PNG');
-    download.download = name + '.png';
-    download.textContent = '下載 ' + download.download;
-    download.href = URL.createObjectURL(png);
-    download.hidden = false;
+    const icons = document.createElement('canvas');
+    const iconSize = 37;
+    icons.width = columns * iconSize;
+    icons.height = 2 * actions.length * iconSize;
+    const small = icons.getContext('2d');
+    small.imageSmoothingQuality = 'high';
+    // Keep one transparent pixel around each thumbnail to isolate neighbouring frames.
+    for (let y = 0; y < 2 * actions.length; y++) {
+      for (let x = 0; x < columns; x++) {
+        small.drawImage(sheet, x * size, y * size, size, size,
+          x * iconSize + 1, y * iconSize + 1, iconSize - 2, iconSize - 2);
+      }
+    }
+    await exportSheet(sheet, download, name + '.png');
+    await exportSheet(icons, document.querySelector('#icon-download'), name + '-small.png');
 
     let animation;
     let start = performance.now();
@@ -131,7 +159,7 @@
         cancelAnimationFrame(animation);
       }
     };
-    status.textContent = name + ' 圖集完成。每格 96 × 96 像素，預覽每秒 15 格。';
+    status.textContent = name + ' 圖集完成。每格 ' + size + ' × ' + size + ' 像素，預覽每秒 15 格。';
     document.title = 'ready';
   } catch (error) {
     status.textContent = '產生圖集失敗。' + error.message;
