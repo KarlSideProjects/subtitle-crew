@@ -118,6 +118,15 @@ if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
     [[ $(gui_event_count "$log" SMOKE_FILE_CANCELLED) == "$((elapsed + 1))" ]]
     [[ $(gui_event_count "$SMOKE_LOG/dialogs.log" '選擇影片、音訊或字幕檔') == "$((elapsed + 2))" ]]
     gui_loading_events "$log"
+    # The wheel must move the track list, not the page under the pointer.
+    xdotool mousemove --window "$window" 130 381 click 1
+    gui_sync
+    capture_frame tracks 1200x760 ""
+    xdotool mousemove --window "$window" 200 510 click 5 click 5 click 5
+    gui_sync
+    capture_frame tracks-scrolled 1200x760 ""
+    xdotool click 1
+    wait_event 'SMOKE_VIDEO_TRACK 7'
     exit 0
 fi
 if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then

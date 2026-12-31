@@ -370,47 +370,49 @@ impl Studio {
             ModelList::Ready(models) if models.is_empty() => {
                 pane.child("服務沒有列出可用模型。你也可以手動填寫模型名稱。")
             }
-            ModelList::Ready(models) => pane.child(format!("可用模型（{}）", models.len())).child(
-                div()
-                    .id(("model_list", editor.first.entity_id()))
-                    .max_h(px(192.))
-                    .overflow_y_scroll()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(0xdacabd))
-                    .children(models.iter().enumerate().map(|(index, model)| {
-                        let url = editor.first.clone();
-                        let endpoint = picker.endpoint.clone();
-                        let model = model.clone();
+            ModelList::Ready(models) => {
+                pane.child(format!("可用模型（{}）", models.len()))
+                    .child(gui_files::InnerScroll(
                         div()
-                            .id(("available_model", index))
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(rgb(0xf4e6d5))
-                            .hover(|row| row.bg(rgb(0xf4e6d5)))
-                            .focus_visible(|row| row.bg(rgb(0xf4e6d5)))
-                            .whitespace_normal()
-                            .child(model.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(input) = this
-                                    .inline_editor
-                                    .as_ref()
-                                    .filter(|editor| {
-                                        editor.model_query_matches(&url, &endpoint, cx)
-                                    })
-                                    .and_then(|editor| editor.second.as_ref())
-                                {
-                                    input.update(cx, |input, cx| {
-                                        input.set_value(&model, window, cx)
-                                    });
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            ),
+                            .id(("model_list", editor.first.entity_id()))
+                            .max_h(px(192.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(0xdacabd))
+                            .children(models.iter().enumerate().map(|(index, model)| {
+                                let url = editor.first.clone();
+                                let endpoint = picker.endpoint.clone();
+                                let model = model.clone();
+                                div()
+                                    .id(("available_model", index))
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(rgb(0xf4e6d5))
+                                    .hover(|row| row.bg(rgb(0xf4e6d5)))
+                                    .focus_visible(|row| row.bg(rgb(0xf4e6d5)))
+                                    .whitespace_normal()
+                                    .child(model.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(input) = this
+                                            .inline_editor
+                                            .as_ref()
+                                            .filter(|editor| {
+                                                editor.model_query_matches(&url, &endpoint, cx)
+                                            })
+                                            .and_then(|editor| editor.second.as_ref())
+                                        {
+                                            input.update(cx, |input, cx| {
+                                                input.set_value(&model, window, cx)
+                                            });
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    ))
+            }
         };
         pane.when(can_retry, |pane| {
             pane.child(div().flex().flex_wrap().gap_2().children([

@@ -5357,6 +5357,9 @@ fn main() {
                 };
                 let initial_video = initial.as_ref().and_then(recover_video_source);
                 let no_file = initial.is_none();
+                // Detection would replace the reason the file could not be opened.
+                #[cfg(not(test))]
+                let fresh = fresh && !(no_file && original_path.is_some());
                 let file_title = if no_file {
                     "尚未開啟字幕".to_string()
                 } else {

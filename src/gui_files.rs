@@ -193,6 +193,31 @@ impl AudioImport {
     }
 }
 
+/// A scrolling list inside a scrolling page. GPUI scrolls both at once, which
+/// moves the list away from the pointer, so an overflowing list keeps the wheel.
+#[derive(IntoElement)]
+pub(super) struct InnerScroll(pub(super) gpui::Stateful<Div>);
+
+impl gpui::RenderOnce for InnerScroll {
+    fn render(mut self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let key = self.0.interactivity().element_id.clone();
+        let handle = window
+            .use_keyed_state(key.expect("inner scroll id"), cx, |_, _| {
+                gpui::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        self.0
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .on_scroll(move |_, _, cx| {
+                if handle.max_offset().y > px(0.) {
+                    cx.stop_propagation();
+                }
+            })
+    }
+}
+
 fn audio_time(ms: u64) -> String {
     let seconds = ms / 1_000;
     if seconds < 3600 {
@@ -328,7 +353,6 @@ impl Studio {
             .id("audio_tracks")
             .w_full()
             .max_h(px(290.))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -409,7 +433,7 @@ impl Studio {
                                         panel
                                             .child("選擇要聽寫的音軌，完成後可校對逐字稿或直接翻譯。")
                                             .child(div().text_sm().child("首次下載 Cohere Transcribe 2 約 4.3 GB，支援 14 種語言。先測試 GPU，不可用時自動改用 CPU。影音留在本機。"))
-                                            .child(tracks)
+                                            .child(InnerScroll(tracks))
                                     })
                                     .when_some(audio.selected.clone(), |panel, (selected, started)| {
                                         panel.child(div().whitespace_normal().child(selected))
@@ -477,7 +501,6 @@ impl Studio {
                     .bg(rgb(0xfaf3e7))
                     .px_2()
                     .max_h(px(120.))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_2();
@@ -505,7 +528,7 @@ impl Studio {
                             })),
                     );
                 }
-                choices = choices.child(list);
+                choices = choices.child(InnerScroll(list));
             }
         }
         if let Some(track) = &self.project.asr_track {

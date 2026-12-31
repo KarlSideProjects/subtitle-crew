@@ -357,7 +357,7 @@ cat > "$SMOKE_TMP/second.srt" <<'SRT'
 00:00:01,000 --> 00:00:02,000
 Second track only
 SRT
-ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=320x240:rate=1:duration=3 -i "$SMOKE_TMP/first.srt" -i "$SMOKE_TMP/second.srt" -map 0 -map 1 -map 2 -metadata:s:s:0 language=jpn -metadata:s:s:1 language=eng -c:v mpeg4 -c:s srt "$SMOKE_TMP/input.mkv"
+ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=320x240:rate=1:duration=3 -i "$SMOKE_TMP/first.srt" -i "$SMOKE_TMP/second.srt" -map 0 -map 1 -map 2 -map 1 -map 1 -map 1 -map 1 -map 1 -metadata:s:s:0 language=jpn -metadata:s:s:1 language=eng -c:v mpeg4 -c:s srt "$SMOKE_TMP/input.mkv"
 sha256sum "$SMOKE_TMP/input.mkv" > "$SMOKE_TMP/hash"
 fi
 : > "$SMOKE_LOG/dialogs.log"
