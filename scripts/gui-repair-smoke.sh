@@ -182,7 +182,7 @@ SRT
     target/debug/examples/mock 0 2>"$CASE_DIR/port" & mock=$!
     for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done # wait: 輪詢
     export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$CASE_DIR/port")/v1/chat/completions"
-    PATH="$case_tmp/bin:$PATH" TMPDIR="$case_tmp" timeout 240s xvfb-run -a -s '-screen 0 1540x980x24' "$PWD/scripts/gui-repair-smoke.sh" --inside >"$CASE_DIR/session.log" 2>&1
+    PATH="$case_tmp/bin:$PATH" TMPDIR="$case_tmp" timeout 240s xvfb-run -a -s '-screen 0 1540x980x24 -noreset' "$PWD/scripts/gui-repair-smoke.sh" --inside >"$CASE_DIR/session.log" 2>&1
     cleanup_case
     trap - EXIT
 done

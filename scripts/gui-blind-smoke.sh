@@ -167,4 +167,4 @@ DIALOG
 chmod +x "$tmp/bin/zenity"
 export PATH="$tmp/bin:$PATH"
 export XAUTHORITY="$tmp/Xauthority"
-TMPDIR="$tmp" timeout 90s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside 2>&1 | tee "$BLIND_LOG/session.log"
+TMPDIR="$tmp" timeout 90s xvfb-run -a -s '-screen 0 1540x980x24 -noreset' bash "$0" --inside 2>&1 | tee "$BLIND_LOG/session.log"

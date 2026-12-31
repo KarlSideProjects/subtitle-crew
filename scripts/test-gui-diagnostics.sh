@@ -31,9 +31,7 @@ printf '%s\n' 'private clue: sample-not-for-upload' '等待事件失敗：SMOKE_
 touch "$log/model-buttons-failed-980x660.png" "$log/model-local-980x660-1.png" "$log/model-buttons-failed-sample.png"
 status=0
 if command -v xvfb-run >/dev/null && command -v xwininfo >/dev/null && command -v ffmpeg >/dev/null; then
-    # xvfb-run exits 5 when its own cleanup fails, so record the fixture's status directly.
-    xvfb-run -a -s '-screen 0 640x480x24' bash -c 'bash scripts/gui-fixture.sh "$1"; echo "$?" > fixture-status' _ "$log" || true
-    status=$(cat fixture-status)
+    xvfb-run -a -s '-screen 0 640x480x24 -noreset' bash scripts/gui-fixture.sh "$log" || status=$?
     [[ -s $log/failure.png ]]
 else
     env -u DISPLAY bash scripts/gui-fixture.sh "$log" || status=$?

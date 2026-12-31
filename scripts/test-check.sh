@@ -7,6 +7,12 @@ if grep -nE 'cargo test .*gui_tests::gui_smoke -- ' "$(dirname "$0")"/gui-*.sh; 
     echo '視窗測試必須直接啟動已建置的 SMOKE_APP' >&2
     exit 1
 fi
+# Xvfb resets when its last client leaves and signals xvfb-run again. During cleanup that
+# makes dash report a failed command's own status for rm: exit 5 and an orphaned Xvfb.
+if git -C "$(dirname "$0")/.." grep -nE 'xvfb-run -a' -- '*.sh' ':!scripts/test-check.sh' | grep -v -- '-noreset'; then
+    echo 'xvfb-run 必須加上 -noreset' >&2
+    exit 1
+fi
 "$(dirname "$0")/test-gui-waits.sh"
 "$(dirname "$0")/test-gui-assertions.sh"
 "$(dirname "$0")/test-gui-diagnostics.sh"

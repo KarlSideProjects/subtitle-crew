@@ -157,7 +157,7 @@ for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.
     fi
 done
 
-TMPDIR="$tmp" timeout --kill-after=5s 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' \
+TMPDIR="$tmp" timeout --kill-after=5s 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' \
     bash -s -- "$logdir" "$model_id" >"$logdir/session.log" 2>&1 <<'BASH' &
 set -euo pipefail
 logdir=$1 model_id=$2

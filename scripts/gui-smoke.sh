@@ -372,7 +372,7 @@ export SMOKE_APP
 if [[ ${1:-} == --crew-only ]]; then
     unset WAYLAND_DISPLAY
     SUBTRANS_CREW_SMOKE=1 SUBTRANS_JOURNEY_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT=http://127.0.0.1:1/v1/chat/completions \
-        timeout 45s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' python3 -B scripts/check_crew.py
+        timeout 45s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' python3 -B scripts/check_crew.py
     exit
 fi
 unset SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_PREVIEW_SMOKE
@@ -387,7 +387,7 @@ export SMOKE_MOCK_PID=$!
 for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done # wait: 輪詢
 [[ $(cat "$SMOKE_TMP/port") =~ ^[0-9]+$ ]]
 if [[ ${1:-} != --loading-only && ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only && ${1:-} != --preview-only ]]; then
-    TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
+    TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
         printf "GUI smoke failed; see %s/session.log and app.log\n" "$SMOKE_LOG" >&2
         exit 1
@@ -398,19 +398,19 @@ export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$SMOKE_TMP/port")/v1/cha
 unset SUBTRANS_SMOKE_FILE WAYLAND_DISPLAY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
 if [[ ${1:-} == --preview-only ]]; then
-    TMPDIR="$SMOKE_TMP" timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' \
+    TMPDIR="$SMOKE_TMP" timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' \
         ./scripts/gui-preview.sh > "$SMOKE_LOG/journey-session.log" 2>&1
     exit
 fi
 if [[ ${1:-} == --settings-only ]]; then
-    GUI_SETTINGS_ONLY=1 TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
+    GUI_SETTINGS_ONLY=1 TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
     exit
 fi
 if [[ ${1:-} == --loading-only || $# == 0 || ${1:-} == --mock-built ]]; then
     mkdir -p "$SMOKE_LOG/loading/video"
     mkfifo "$SMOKE_TMP/slow.srt" "$SMOKE_TMP/hold-video"
     GUI_LOADING_ONLY=1 SMOKE_LOG="$SMOKE_LOG/loading" TMPDIR="$SMOKE_TMP" \
-        timeout 60s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/journey-session.log" 2>&1
+        timeout 60s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/journey-session.log" 2>&1
     mkdir "$SMOKE_TMP/slow-video"
     cat > "$SMOKE_TMP/slow-video/ffmpeg" <<'VIDEO_TOOL'
 #!/usr/bin/env bash
@@ -440,7 +440,7 @@ VIDEO_TOOL
     REAL_FFMPEG="$(command -v ffmpeg)" REAL_FFPROBE="$(command -v ffprobe)" PATH="$SMOKE_TMP/slow-video:$PATH" \
     GUI_LOADING_VIDEO=1 SUBTRANS_SMOKE_VIDEO_RACE_FILE="$SMOKE_LOG/loading/video/case" \
     SMOKE_LOG="$SMOKE_LOG/loading/video" TMPDIR="$SMOKE_TMP" \
-        timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/video/journey-session.log" 2>&1
+        timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/loading/video/journey-session.log" 2>&1
     [[ ${1:-} != --loading-only ]] || exit 0
 fi
 # Exercise the actual picker and FFmpeg, substituting only the recognizer.
@@ -500,11 +500,11 @@ PROBE
 chmod +x "$SMOKE_TMP/probe/ffprobe"
 REAL_FFPROBE="$(command -v ffprobe)" PATH="$SMOKE_TMP/probe:$PATH" \
 SUBTRANS_RECOVERY_SMOKE=1 XDG_DATA_HOME="$SMOKE_TMP/asr-data" SMOKE_ASR_OUTPUT="$SMOKE_TMP/原文.srt" SMOKE_ASR_VIDEO="$SMOKE_TMP/雙音軌.mkv" XDG_CACHE_HOME="$SMOKE_TMP/cache" SMOKE_LOG="$SMOKE_LOG/asr" TMPDIR="$SMOKE_TMP" \
-    timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
+    timeout 100s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/asr/journey-session.log" 2>&1
 [[ ${1:-} != --asr-only ]] || exit 0
 mkdir -p "$SMOKE_LOG/legacy"
-SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1
+SUBTRANS_JOURNEY_LEGACY=1 SMOKE_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 240s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/legacy/journey-session.log" 2>&1
 rm -f "$SMOKE_TMP/journey-export.srt"
-SUBTRANS_LEGACY_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 300s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
+SUBTRANS_LEGACY_LOG="$SMOKE_LOG/legacy" TMPDIR="$SMOKE_TMP" timeout 300s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' ./scripts/gui-journey-smoke.sh > "$SMOKE_LOG/journey-session.log" 2>&1
 sha256sum -c "$SMOKE_TMP/hash"
 printf 'GUI smoke passed\n'

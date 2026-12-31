@@ -48,7 +48,7 @@ if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$usr
 if [[ ${TEST_INSTALLED_DEB:-0} == 1 ]]; then
     cmp "$usr/$entry" "/usr/$entry"
     cmp "$usr/lib/subtitle-crew/launch" /usr/bin/subtitle-crew
-    timeout 900s dbus-run-session -- xvfb-run -a bash -s -- "/usr/$entry" "$app" <<'INNER'
+    timeout 900s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' bash -s -- "/usr/$entry" "$app" <<'INNER'
 set -eu
 unset WAYLAND_DISPLAY
 export GDK_BACKEND=x11 XDG_SESSION_TYPE=x11
@@ -215,7 +215,7 @@ for icd in /usr/share/vulkan/icd.d/lvp*.json; do
 done
 unset WAYLAND_DISPLAY
 export GDK_BACKEND=x11 XDG_SESSION_TYPE=x11
-timeout 40s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' bash -s -- "$app" "$HOME/合成 字幕.srt" <<'INNER'
+timeout 40s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' bash -s -- "$app" "$HOME/合成 字幕.srt" <<'INNER'
 set -euo pipefail
 "$1/start.sh" "$2" &
 pid=$!

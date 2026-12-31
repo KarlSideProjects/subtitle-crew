@@ -138,4 +138,4 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
 }
 C
 cc -shared -fPIC -DMOCK_PORT="$HYBRID_PORT" -o "$HYBRID_TMP/redirect.so" "$HYBRID_TMP/redirect.c" -ldl
-TMPDIR="$HYBRID_TMP" timeout 120s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside 2>&1 | tee "$HYBRID_LOG/session.log"
+TMPDIR="$HYBRID_TMP" timeout 120s xvfb-run -a -s '-screen 0 1540x980x24 -noreset' bash "$0" --inside 2>&1 | tee "$HYBRID_LOG/session.log"

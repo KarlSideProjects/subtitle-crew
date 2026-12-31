@@ -85,7 +85,7 @@ ZENITY
         1 1 2 'This is the first synthetic line.' 2 3 4 'This is another synthetic line.' 3 5 6 'This is the final synthetic line.' > "$dir/sample.srt"
     printf '%s\n' "$dir/sample.srt" > "$VERIFY_TMP/pick"
     # shortcut: sessions end after two hours; raise it if one drive needs longer.
-    setsid timeout 2h dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$self" __serve > "$dir/session.log" 2>&1 < /dev/null &
+    setsid timeout 2h dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' "$self" __serve > "$dir/session.log" 2>&1 < /dev/null &
     echo $! > "$dir/group"
     for _ in {1..200}; do [[ -s $dir/state ]] && break; kill -0 "$!" 2>/dev/null || break; sleep .2; done # wait: 輪詢
     if ! { [[ -s $dir/state ]] && attach && wait_new 'SMOKE_JOURNEY home'; }; then
