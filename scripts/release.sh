@@ -50,6 +50,11 @@ else
 fi
 check_run() {
     [[ $1 =~ ^[0-9]+$ ]]
+    # 剛觸發的工作要過幾秒才查得到。
+    for _ in {1..10}; do
+        gh run view "$1" --json status >/dev/null 2>&1 && break
+        sleep 3
+    done
     gh run watch "$1" --exit-status --interval 30
     gh run view "$1" --json headSha,conclusion,jobs | jq -e --arg sha "$sha" --argjson n "$2" \
         '.headSha==$sha and .conclusion=="success" and (.jobs|length)>=$n and all(.jobs[]; .conclusion=="success")' >/dev/null

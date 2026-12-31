@@ -124,14 +124,49 @@ fn doubts(note: &str) -> Vec<Doubt> {
     found
 }
 
+/// 整批請求失敗時改逐句讀。回覆太長而逾時的那批，照原樣重送只會再逾時一次。
+/// 連續兩句都失敗才當成服務沒回應。
 pub fn read(
     batch: &Batch,
     terms: &[qa::Term],
+    mut call: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Checks, String> {
+    let whole = read_targets(&batch.targets, &batch.context, terms, &mut call);
+    if whole.is_ok() || batch.targets.len() == 1 {
+        return whole;
+    }
+    let mut checks = Checks::new();
+    let mut failed_before = false;
+    for cue in &batch.targets {
+        match read_targets(std::slice::from_ref(cue), &batch.context, terms, &mut call) {
+            Ok(found) => {
+                checks.extend(found);
+                failed_before = false;
+            }
+            Err(error) if failed_before => return Err(error),
+            Err(_) => {
+                checks.insert(
+                    cue.id,
+                    Check {
+                        text: text_key(cue),
+                        verdict: Verdict::Unread,
+                    },
+                );
+                failed_before = true;
+            }
+        }
+    }
+    Ok(checks)
+}
+
+fn read_targets(
+    targets: &[Cue],
+    context: &[Cue],
+    terms: &[qa::Term],
     call: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Checks, String> {
-    let rows = final_review::critic::evaluate_targets(&batch.targets, &batch.context, terms, call)?;
-    Ok(batch
-        .targets
+    let rows = final_review::critic::evaluate_targets(targets, context, terms, call)?;
+    Ok(targets
         .iter()
         .map(|cue| {
             let verdict = rows
@@ -231,6 +266,35 @@ mod tests {
         assert_eq!(found[&2].verdict, Verdict::Unread);
         assert_eq!(found[&3].verdict, Verdict::Clear);
         assert!(read(&batch, &[], |_| Err("斷線".into())).is_err());
+    }
+
+    #[test]
+    fn a_batch_that_times_out_is_read_one_by_one() {
+        let batch = next_batch(&cues(4), &Checks::new(), |_| true).unwrap();
+        let target = |prompt: &str| {
+            let (_, ids) = prompt.rsplit_once("目標：").unwrap();
+            serde_json::from_str::<Vec<usize>>(ids.lines().next().unwrap()).unwrap()
+        };
+        let fail_on = |stuck: &'static [usize]| {
+            move |prompt: &str| {
+                let ids = target(prompt);
+                if ids.len() > 1 || stuck.contains(&ids[0]) {
+                    return Err("逾時".into());
+                }
+                Ok(reply(&ids, serde_json::json!([])))
+            }
+        };
+        // 每句都有結果才會往下一批走，單獨仍失敗的句子不能算沒問題。
+        let found = read(&batch, &[], fail_on(&[1, 3])).unwrap();
+        assert_eq!(found.len(), 4);
+        for id in [1, 3] {
+            assert_eq!(found[&id].verdict, Verdict::Unread);
+        }
+        for id in [2, 4] {
+            assert_eq!(found[&id].verdict, Verdict::Clear);
+        }
+        // 連續失敗是服務斷線，不能把剩下的句子都記成讀過。
+        assert!(read(&batch, &[], fail_on(&[2, 3])).is_err());
     }
 
     #[test]
