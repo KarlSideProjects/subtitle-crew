@@ -31,7 +31,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **錯譯、重播、防護**　按主題與輪次讀[回歸案例](references/回歸案例.md)和 docs/experiments/README.md。新案例記入相關參考文件。
 - **英翻繁中語意驗證與重譯**　依驗收[確定性語意檢查](../../../docs/譯文品質驗收.md#確定性語意檢查)及[校訂驗收](references/校訂驗收.md)分測錨點、意圖和第十版受約束重譯。固定原譯、模型回覆、規則及預期命中，離線重播比對輸出位元組與退出碼。生成和模型投票不能決定規則是否通過。合格候選須由使用者確認。
 - **寫回、鎖定、版本、歷史、專案存讀**　先讀[字幕寫回](../cue-writeback/SKILL.md)並執行驗證。禁止只改雜湊通過檢查。
-- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證雙欄譯文預覽、批次通過與復原、查看爭議、儲存並 Pass 自動換句、全審後從終審、引導頁和工作台正式匯出 SRT、未全審另存草稿、強制通過二次確認、返回續審、Pass 自動換句、快捷鍵與撤回、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
+- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證一頁選擇題、同類合併、選擇即確認、自己改、取消確認、快捷鍵、返回續審、從終審、引導頁和工作台正式匯出 SRT、未確認句數註記、缺譯時另存草稿、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
 - **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
 - **七站角色、圖集或進度卡**　先跑 `./scripts/check.sh --crew`。[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)涵蓋首屏時間、動作、透明邊界和提交漏圖。
@@ -65,7 +65,8 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 閃退救援和空間檢查 | `src/recovery.rs#autosave` `src/asr.rs#check_asr_space` |
 | 多步復原和重做 | `src/gui_undo.rs#apply_history` `src/gui_edit.rs` |
 | 雙方案試譯 | `src/gui_trial.rs#open_trial` `src/gui_trial.rs#run_sample` |
-| ASS 與片段疊字 | `src/ass.rs#encode` `src/gui_ass.rs#ass_page` `src/gui_final_review.rs#passed_cues` `src/video.rs#Overlay` |
+| ASS 與片段疊字 | `src/ass.rs#encode` `src/gui_ass.rs#ass_page` `src/gui_final_review.rs#formal_cues` `src/video.rs#Overlay` |
+| 終審選擇題、合併與確認 | `src/gui_final_questions.rs#collect` `src/gui_final_questions.rs#answer_question` |
 | 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
 | 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
@@ -91,6 +92,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 哪些錯誤會補翻、何時停止 | `src/engine.rs` 的 `flow_route`、`recoverable_translation_error` 和 `start_job`。批內重試另看 `translate_with_split` |
 | 哪個事件決定畫面與操作 | `src/main.rs` 接收 `TranslationEvent`，`src/gui_flow.rs` 更新工站，`src/gui_studio.rs` 決定狀態，`src/gui_repair.rs` 顯示補翻清單、上下文與手改 |
 | 補齊後何時送審 | 引擎自動補齊就接續。從清單補齊時，核對 `src/main.rs` 的 `repair_retry`、`repair_continue` 和 `src/gui_edit.rs` 的 `save_editor`。按「繼續審校」才送審 |
+| 有爭議的句子列哪些譯法 | `src/engine.rs` 的 `GUIDE_OPTIONS` 產生，專案欄位 `translation_options` 保存，`src/gui_repair.rs` 的 `repair_choose` 採用、`repair_skip` 略過並直接接續審校 |
 | 如何重現與排查 | `examples/mock.rs` 控制回覆，`scripts/gui-repair-smoke.sh` 操作視窗，`scripts/gui-assertions.sh` 核對事件。看[回歸案例](references/回歸案例.md#未翻句與審校失敗同時出現) |
 
 索引用 `./scripts/update-code-index.sh --check` 檢查。缺索引或來源過期時執行 `./scripts/update-code-index.sh`。本機已啟用 `.githooks` 時提交後會自動更新。索引根目錄與本庫不同時保留既有專案，圖上缺漏的呼叫直接查來源。

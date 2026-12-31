@@ -108,10 +108,10 @@ if [[ ${1:-} == --inside ]]; then
     log="$CASE_DIR/app.log"
     requests="$CASE_DIR/requests.log"
     pending='[1]'
-    [[ $CASE_KIND != batch ]] || pending='[1, 2, 3]'
+    [[ $CASE_KIND != batch && $CASE_KIND != skip ]] || pending='[1, 2, 3]'
     wait_event "SMOKE_REPAIR_PENDING ids=$pending"
     gui_repair_waits_for_review "$log" "$requests"
-    if [[ $CASE_KIND != batch ]]; then
+    if [[ $CASE_KIND != batch && $CASE_KIND != skip ]]; then
         gui_repair_requests "$requests" failure
         gui_repair_events "$log" failure
     fi
@@ -123,17 +123,44 @@ if [[ ${1:-} == --inside ]]; then
     [[ $height != 660 ]] || row_y=355
     continue_y=548
     [[ $height != 660 ]] || continue_y=498
+    option_y=400
+    skip_y=560
+    [[ $height != 660 ]] || { option_y=425; skip_y=520; }
     gui_resize "$width" "$height"
     click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
     screenshot "$CASE_SIZE" pending
     cp "$requests" "$CASE_DIR/before-repair.log"
-    click "$((width - 242))" "$row_y"
-    wait_event 'SMOKE_REPAIR_CONTEXT 1'
-    screenshot "$CASE_SIZE" context
-    click "$((width - 242))" "$row_y"
-    wait_event 'SMOKE_REPAIR_CONTEXT 1' 2
+    if [[ $CASE_KIND == skip ]]; then
+        # 略過要一次套用三句綠色譯文，不重送初譯，直接送審一次。
+        click 190 "$skip_y"
+        wait_event 'SMOKE_REPAIR_SKIP ids=[1, 2, 3]'
+        wait_event SMOKE_TRANSLATION_FINISHED 2
+        wait_event 'SMOKE_JOURNEY_STAGE done'
+        [[ $(gui_event_count "$log" SMOKE_REPAIR_CONTINUE) == 1 ]]
+        [[ $(gui_event_count "$log" SMOKE_SMART_OUTCOME) == 1 ]]
+        gui_forbid_event "$log" SMOKE_REPAIR_RETRY
+        diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' review) "$requests"
+        screenshot "$CASE_SIZE" reviewed
+        exit
+    fi
+    if [[ $CASE_KIND == choose ]]; then
+        # 先選第二種，再改選第一種，兩次都不能自動送審。
+        click "$((width - 300))" "$((option_y + 54))"
+        wait_event 'SMOKE_REPAIR_CHOOSE 1 1'
+        screenshot "$CASE_SIZE" chosen
+        click "$((width - 300))" "$((option_y - 25))"
+        wait_event 'SMOKE_REPAIR_CHOOSE 1 0'
+        cmp "$CASE_DIR/before-repair.log" "$requests"
+    fi
+    if [[ $CASE_KIND != choose ]]; then
+        click "$((width - 242))" "$row_y"
+        wait_event 'SMOKE_REPAIR_CONTEXT 1'
+        screenshot "$CASE_SIZE" context
+        click "$((width - 242))" "$row_y"
+        wait_event 'SMOKE_REPAIR_CONTEXT 1' 2
+    fi
     started=1
-    if [[ $CASE_KIND != single ]]; then
+    if [[ $CASE_KIND != single && $CASE_KIND != choose ]]; then
         click "$((width - 96))" "$row_y"
         wait_event 'SMOKE_INLINE edit'
         screenshot "$CASE_SIZE" editing
@@ -207,7 +234,7 @@ if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offl
 SMOKE_APP=$(gui_build_app "$run_dir/build-gui.log")
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
-for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 deferred:1200x760 offline:1200x760 locked:1200x760 update:980x660; do
+for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 choose:1200x760 choose:980x660 skip:1200x760 skip:980x660 deferred:1200x760 offline:1200x760 locked:1200x760 update:980x660; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
     case_tmp=$(mktemp -d)
@@ -247,7 +274,8 @@ SRT
     fi
     export SUBTRANS_MOCK_REPAIR_LOG="$CASE_DIR/requests.log" SUBTRANS_MOCK_FAST_FILE="$case_tmp/input.srt"
     export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"
-    if [[ $CASE_KIND == batch ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
+    if [[ $CASE_KIND == choose || $CASE_KIND == skip ]]; then unset SUBTRANS_MOCK_NO_OPTIONS; else export SUBTRANS_MOCK_NO_OPTIONS=1; fi
+    if [[ $CASE_KIND == batch || $CASE_KIND == skip ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
     if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
     unset SUBTRANS_MOCK_STUBBORN_REVIEW SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_UPDATE_SMOKE
     [[ $CASE_KIND != update ]] || export SUBTRANS_UPDATE_SMOKE=idle

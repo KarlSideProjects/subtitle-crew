@@ -18,13 +18,108 @@ fn repair_button(
         .child(label.into())
 }
 
+/// 還沒翻、又有譯法可挑的句子。
+fn disputed_ids(project: &Project) -> Vec<usize> {
+    project
+        .cues
+        .iter()
+        .filter(|cue| {
+            !cue.locked
+                && cue.translation.trim().is_empty()
+                && project.repair_ids.contains(&cue.id)
+                && project
+                    .translation_options
+                    .get(&cue.id)
+                    .is_some_and(|options| !options.is_empty())
+        })
+        .map(|cue| cue.id)
+        .collect()
+}
+
+fn apply_option(project: &mut Project, id: usize, index: usize) -> bool {
+    if !project.repair_ids.contains(&id) {
+        return false;
+    }
+    let Some(text) = project
+        .translation_options
+        .get(&id)
+        .and_then(|options| options.get(index))
+        .cloned()
+    else {
+        return false;
+    };
+    let Some(version) = project
+        .cues
+        .iter()
+        .find(|cue| cue.id == id)
+        .map(|cue| cue.version)
+    else {
+        return false;
+    };
+    engine::apply_translation(project, id, version, text)
+}
+
 impl Studio {
+    fn commit_repair(&mut self, updated: Project, label: &'static str) {
+        let previous = std::mem::replace(&mut self.project, updated);
+        self.update_repair_ids();
+        self.revision += 1;
+        self.restore_review();
+        self.preview_cache.invalidate();
+        self.record_change(&previous, label);
+    }
+
+    fn repair_idle(&self) -> bool {
+        !self.starting && self.cancel.is_none() && self.inline_editor.is_none()
+    }
+
+    fn repair_choose(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
+        let mut updated = self.project.clone();
+        if self.repair_idle() && apply_option(&mut updated, id, index) {
+            updated.series.manual_cues.insert(id);
+            self.commit_repair(updated, "選用譯法");
+            self.status = if self.repair_ready() {
+                "字幕已補齊，可以繼續審校"
+            } else {
+                "已採用這個譯法"
+            }
+            .into();
+            #[cfg(test)]
+            if smoke_endpoint().is_some() {
+                eprintln!("SMOKE_REPAIR_CHOOSE {id} {index}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn repair_skip(&mut self, cx: &mut Context<Self>) {
+        let mut updated = self.project.clone();
+        let mut ids = disputed_ids(&updated);
+        ids.retain(|id| apply_option(&mut updated, *id, 0));
+        if self.repair_idle() && !ids.is_empty() {
+            self.commit_repair(updated, "略過，沿用綠色譯文");
+            #[cfg(test)]
+            if smoke_endpoint().is_some() {
+                eprintln!("SMOKE_REPAIR_SKIP ids={ids:?}");
+            }
+            if self.repair_ready() {
+                self.repair_continue(cx);
+            } else {
+                self.status = "已沿用綠色譯文，剩下的句子請重翻或自己填".into();
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn repair_visible(&self) -> bool {
         !self.no_file
             && self.journey == gui_journey::Journey::Working
             && (!self.project.repair_ids.is_empty()
                 || (self.cancel.is_some()
-                    && matches!(self.flow.translating, Some("補譯未翻句" | "再次補譯未翻句"))))
+                    && matches!(
+                        self.flow.translating,
+                        Some("補譯未翻句" | "再次補譯未翻句" | "準備譯法選項")
+                    )))
     }
 
     pub(super) fn repair_summary(&self, pending: usize, cx: &mut Context<Self>) -> Div {
@@ -46,6 +141,11 @@ impl Studio {
             .filter(|cue| !cue.locked && cue.translation.trim().is_empty())
             .count();
         let done = self.repair_ready() && !running;
+        let disputed = if running || editing {
+            0
+        } else {
+            disputed_ids(&self.project).len()
+        };
         let color = if done { 0x185744 } else { 0x96391f };
         let (status, title) = if stopping {
             ("正在取消", "正在停止補翻".into())
@@ -61,6 +161,8 @@ impl Studio {
             ("已取消，進度已保留", format!("還有 {remaining} 句需要補翻"))
         } else if self.flow.error.is_some() {
             ("系統錯誤", format!("還有 {remaining} 句需要補翻"))
+        } else if disputed > 0 {
+            ("需要你確認", format!("有 {remaining} 句想請你確認"))
         } else {
             ("需要補翻", format!("還有 {remaining} 句需要補翻"))
         };
@@ -115,6 +217,8 @@ impl Studio {
                         "鎖定的空白句會保留。"
                     } else if done {
                         "先看右欄補上的譯文，準備好就可以繼續審校。"
+                    } else if disputed > 0 {
+                        "這些句子有爭議。可以挑一種譯法、自己填，或略過。"
                     } else {
                         "可以請 AI 再翻一次，或自己輸入譯文。已翻好的句子會保留。"
                     }),
@@ -155,6 +259,34 @@ impl Studio {
             })
             .when(!running && !editing, |panel| {
                 panel
+                    .when(disputed > 0, |panel| {
+                        panel
+                            .child(
+                                repair_button(
+                                    "journey_skip",
+                                    if disputed == 1 {
+                                        "略過，用綠色譯文".into()
+                                    } else {
+                                        format!("略過，{disputed} 句都用綠色譯文")
+                                    },
+                                )
+                                .py_3()
+                                .text_center()
+                                .bg(rgb(0x185744))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(|this, _, _, cx| this.repair_skip(cx))),
+                            )
+                            .child(div().text_sm().text_color(rgb(0x6b584e)).child(
+                                if disputed < remaining {
+                                    format!(
+                                        "另有 {} 句沒有譯法可選，請重翻或自己填。",
+                                        remaining - disputed
+                                    )
+                                } else {
+                                    "略過後仍會審校，終審也能再改。".into()
+                                },
+                            ))
+                    })
                     .child(
                         repair_button(
                             "journey_resume",
@@ -166,8 +298,13 @@ impl Studio {
                         )
                         .py_3()
                         .text_center()
-                        .bg(rgb(color))
-                        .text_color(rgb(0xffffff))
+                        .map(|button| {
+                            if disputed > 0 {
+                                button.text_color(rgb(color))
+                            } else {
+                                button.bg(rgb(color)).text_color(rgb(0xffffff))
+                            }
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if done {
                                 this.repair_continue(cx);
@@ -176,7 +313,7 @@ impl Studio {
                             }
                         })),
                     )
-                    .when(!done, |panel| {
+                    .when(!done && disputed == 0, |panel| {
                         panel.child(
                             div()
                                 .text_sm()
@@ -202,6 +339,7 @@ impl Studio {
             .filter(|cue| !cue.locked && cue.translation.trim().is_empty())
             .count();
         let done = self.repair_ready() && !running;
+        let disputed = !running && !disputed_ids(&self.project).is_empty();
         let ids: std::collections::HashSet<_> = self.project.repair_ids.iter().copied().collect();
         const PAGE_SIZE: usize = 24;
         let rows: Vec<_> = self
@@ -246,6 +384,8 @@ impl Studio {
                                     "AI 正在補翻"
                                 } else if done {
                                     "補翻完成"
+                                } else if disputed {
+                                    "請你確認"
                                 } else {
                                     "補翻清單"
                                 },
@@ -256,6 +396,8 @@ impl Studio {
                                     .text_color(rgb(if done { 0x185744 } else { 0x96391f }))
                                     .child(if done {
                                         "已補齊".into()
+                                    } else if disputed {
+                                        format!("待確認 {remaining} 句")
                                     } else {
                                         format!("待補翻 {remaining} 句")
                                     }),
@@ -315,6 +457,15 @@ impl Studio {
             .filter(|editor| editor.repair_target.is_some_and(|(target, _)| target == id));
         let expanded = self.repair_context == Some(id);
         let actionable = !running && self.inline_editor.is_none() && !translated && !cue.locked;
+        let options = self
+            .project
+            .translation_options
+            .get(&id)
+            .filter(|_| !running && self.inline_editor.is_none() && !cue.locked)
+            .cloned()
+            .unwrap_or_default();
+        let has_options = !options.is_empty();
+        let adopted = options.iter().position(|text| *text == cue.translation);
         div()
             .border_t_1()
             .border_color(rgb(0xead9c8))
@@ -350,6 +501,8 @@ impl Studio {
                                     "本次補翻"
                                 } else if running {
                                     "等待補翻"
+                                } else if has_options {
+                                    "有爭議"
                                 } else {
                                     "待補翻"
                                 },
@@ -434,7 +587,53 @@ impl Studio {
                         ),
                 )
             })
-            .when(translated, |row| {
+            .when(has_options, |row| {
+                row.when(!translated, |row| {
+                    row.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x6b584e))
+                            .child("這句有爭議，AI 拿不定主意。請選一個譯法，或自己填。"),
+                    )
+                })
+                .children(options.into_iter().enumerate().map(|(option, text)| {
+                    let green = option == adopted.unwrap_or(0);
+                    let mark = if adopted == Some(option) {
+                        "✓ 已採用"
+                    } else if green && !translated {
+                        "預設沿用"
+                    } else {
+                        ""
+                    };
+                    div()
+                        .id(gpui::SharedString::from(format!(
+                            "repair_option_{id}_{option}"
+                        )))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(if green { 0x438970 } else { 0xe1cbb6 }))
+                        .bg(rgb(if green { 0xeaf7f2 } else { 0xfffdf9 }))
+                        .hover(|style| style.bg(rgb(if green { 0xd8efe6 } else { 0xfaf3e7 })))
+                        .when(green, |line| line.text_color(rgb(0x185744)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(subtitle_crew::v11::without_tags(&text)),
+                        )
+                        .child(div().flex_shrink_0().text_xs().child(mark))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.repair_choose(id, option, cx)),
+                        )
+                }))
+            })
+            .when(translated && adopted.is_none(), |row| {
                 row.child(
                     div()
                         .text_color(rgb(0x185744))
@@ -486,5 +685,45 @@ impl Studio {
         if self.inline_editor.is_none() && smoke_endpoint().is_some() {
             eprintln!("SMOKE_REPAIR_SAVE_EDIT {_id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use subtitle_crew::model::Cue;
+
+    #[test]
+    fn skip_uses_first_option_only_for_unresolved_cues() {
+        let mut project = Project {
+            cues: (1..=4)
+                .map(|id| Cue {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            repair_ids: vec![1, 2, 3, 4],
+            translation_options: (1..=3)
+                .map(|id| (id, vec!["第一種".into(), "第二種".into()]))
+                .collect(),
+            ..Default::default()
+        };
+        project.cues[2].locked = true;
+        assert!(apply_option(&mut project, 2, 1));
+        assert!(!apply_option(&mut project, 2, 9));
+        assert!(!apply_option(&mut project, 3, 0));
+        assert!(!apply_option(&mut project, 4, 0));
+        assert_eq!(disputed_ids(&project), [1]);
+        assert!(apply_option(&mut project, 1, 0));
+        let texts: Vec<_> = project
+            .cues
+            .iter()
+            .map(|cue| cue.translation.as_str())
+            .collect();
+        assert_eq!(texts, ["第一種", "第二種", "", ""]);
+        // 選錯可以改選。
+        assert!(apply_option(&mut project, 2, 0));
+        assert_eq!(project.cues[1].translation, "第一種");
+        assert!(disputed_ids(&project).is_empty());
     }
 }

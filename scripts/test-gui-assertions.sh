@@ -38,6 +38,11 @@ if gui_repair_waits_for_review "$log" "$tmp/requests" 2>/dev/null; then exit 1; 
 # A completed automatic repair must follow the exact request sequence.
 printf '%s\n' 'draft first,second,last reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=1' 'review' > "$log"
 gui_repair_requests "$log" success
+sed 's/^review$/options 1/' "$log" > "$tmp/failure"
+gui_repair_requests "$tmp/failure" failure
+if gui_repair_requests "$tmp/failure" success 2>/dev/null; then exit 1; fi
+sed -i '$d' "$tmp/failure"
+if gui_repair_requests "$tmp/failure" failure 2>/dev/null; then exit 1; fi
 for bad in missing early duplicate disorder failure; do
     cp "$log" "$tmp/bad"
     case $bad in

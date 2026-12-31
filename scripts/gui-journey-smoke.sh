@@ -431,25 +431,32 @@ if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
 else
     wait_event SMOKE_FINAL_REVIEW
     capture final-review
-    xdotool mousemove --window "$window" 125 146 click 1
-    wait_event 'SMOKE_FINAL_FILTER pending 1'
-    xdotool mousemove --window "$window" 160 735 click 1
+    xdotool mousemove --window "$window" 170 153 click 1
+    wait_event 'SMOKE_FINAL_FILTER all 1'
+    capture final-all
+    wait_event SMOKE_FINAL_SUGGESTION
+    xdotool mousemove --window "$window" 160 730 click 1
     wait_event 'SMOKE_FINAL_BACK guide'
     xdotool mousemove --window "$window" 200 580 click 1
-    wait_event 'SMOKE_FINAL_RESUME Pending 1'
-    xdotool mousemove --window "$window" 45 146 click 1
-    wait_event 'SMOKE_FINAL_FILTER all 1'
+    wait_event 'SMOKE_FINAL_RESUME All 1'
+    xdotool mousemove --window "$window" 65 153 click 1
+    wait_event 'SMOKE_FINAL_FILTER disputed 1'
     xdotool mousemove --window "$window" 995 26 click 1
     wait_event 'SMOKE_FINAL_PANEL terms true'
     xdotool mousemove --window "$window" 995 26 click 1
     wait_event 'SMOKE_FINAL_PANEL terms false'
-    xdotool mousemove --window "$window" 300 245 click 1
-    wait_event 'SMOKE_FINAL_CUE 1'
-    wait_event SMOKE_FINAL_SUGGESTION
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FINAL_PASS
-    xdotool mousemove --window "$window" 645 461 click 1
-    wait_event 'SMOKE_JOURNEY_DECIDE reject'
-    xdotool mousemove --window "$window" 345 735 click 1
+    # 點 AI 建議就換過去，再點原本那句要換得回來。
+    xdotool mousemove --window "$window" 800 350 click 1
+    wait_event 'SMOKE_JOURNEY_DECIDE accept'
+    wait_event 'SMOKE_FINAL_ANSWER 1 Ai'
+    capture final-answer
+    xdotool mousemove --window "$window" 200 350 click 1
+    wait_event 'SMOKE_FINAL_ANSWER 1 Before'
+    rm -f "$SMOKE_TMP/final.srt" # 前一段匯出的同名檔，程式不會覆蓋
+    xdotool mousemove --window "$window" 1085 730 click 1
+    wait_event SMOKE_PASSED_EXPORT
+    mv "$SMOKE_TMP/final.srt" "$SMOKE_TMP/journey-export.srt"
 fi
 for n in {1..150}; do [[ -f "$SMOKE_TMP/journey-export.srt" ]] && break; sleep .2; done # wait: 輪詢
 test -f "$SMOKE_TMP/journey-export.srt"

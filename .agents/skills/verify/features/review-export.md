@@ -1,36 +1,39 @@
 # 終審與匯出
 
-使用者逐句修改或接受譯文，全部通過後匯出 SRT。也能存下進度，之後再開。
+終審只列有疑點的句子。使用者點選要用的譯文，或直接匯出。也能存下進度，之後再開。
 
 ## Sub-features
 
-- `review-edit` 修改一句，存檔後自動通過。
-- `review-pass` 接受譯文並跳到下一句。
-- `export-srt` 全部通過後正式匯出。
+- `review-pick` 點 AI 建議換過去，點綠色就是確認。
+- `review-edit` 自己改一句，存檔後算已確認。
+- `review-key` 用鍵盤確認並跳題。
+- `export-srt` 正式匯出，可帶著未確認的句子。
 - `project-save` 儲存進度，並從檔案重開。
 
 ## How to get to it (user POV)
 
 - 翻譯完成後按「進入集中終審」。
-- 接受譯文可按「Pass・接受譯文」或鍵盤 `P`。
-- 終審頁下方有「儲存進度」，全部通過前還有「另存草稿」。
+- 點綠色譯文或按鍵盤 `P` 確認，點另一句就換過去。
+- 匯出按鈕固定在終審頁右下角，「儲存進度」在左下角。
 - 首頁或上方選單的「開啟進度」。
 
 ## Driving it with verify.sh
 
 Preconditions: 已照[全片翻譯](translate.md)開啟 `mock smart` 並走到完成。
 
-- **進入終審。** `$v click 200 580`、`$v wait SMOKE_FINAL_REVIEW`、`$v shot review`。清單有 3 句，都標「待審」。
-- **修改第一句。** `$v click 639 619`、`$v key ctrl+a`、`$v type 'Edited line'`、`$v shot typed`、`$v key ctrl+Return`、`$v wait 'SMOKE_INLINE_SAVED edit'`、`$v shot edited`。第一句自動通過，顯示「已審 1 / 3 句」。
-- **接受其餘兩句。** `$v key p`、`$v wait 'SMOKE_FINAL_PASS 2 true'`、`$v key p`、`$v wait 'SMOKE_FINAL_PASS 3 true'`、`$v shot passed`。顯示「3 句譯文已全部通過」。
-- **匯出。** `$v click 90 299`、`$v wait SMOKE_PASSED_EXPORT`、`cat $R/out/sample.zh-TW.srt`。第一句是 `Edited line`，三句時間與 `$R/sample.srt` 相同。
-- **儲存進度。** `$v click 235 736`、`$v wait 'SMOKE_SAVED save'`。`$R/out/儲存專案.json` 存在。
-- **重開進度。** `$v stop`、`$v launch`，再 `$v pick <上一次證據目錄>/out/儲存專案.json`、`$v click 980 32`、`$v wait SMOKE_FILE_LOADED`、`$v shot reopened`。修改過的內容和通過數都還在。
+- **進入終審。** `$v click 200 580`、`$v wait SMOKE_FINAL_REVIEW`、`$v shot review`。顯示「3 句想請你看看」，每題左邊是綠色的目前譯文，右邊是 AI 建議。
+- **改用 AI 建議。** `$v click 880 350`、`$v wait 'SMOKE_FINAL_ANSWER 1 Ai'`、`$v shot picked`。綠色移到右邊，第 1 句變成「已確認」。
+- **自己改第二句。** `$v click 1043 425`、`$v key ctrl+a`、`$v type 'Edited line'`、`$v key ctrl+Return`、`$v wait 'SMOKE_INLINE_SAVED edit'`、`$v shot edited`。多出「你改的」一格，右下角剩 1 句未確認。
+- **帶著未確認匯出。** `$v click 1086 730`、`$v wait SMOKE_PASSED_EXPORT`、`$v shot exported`、`cat $R/out/sample.zh-TW.srt`。訊息寫「其中 1 句未確認」，第 6 站不打勾。三句依序是 `模擬翻譯 0。`、`Edited line`、`模擬翻譯 2`，時間與 `$R/sample.srt` 相同。
+- **確認最後一句。** `$v key p` 跳到第 3 題，再 `$v key p`、`$v wait 'SMOKE_FINAL_ANSWER 3 Keep'`、`$v shot answered`。顯示「3 句都確認好了」，按鈕改成「正式匯出 SRT」。
+- **同名檔保護。** `$v click 1110 730`、`$v shot again`。顯示「已有同名檔案，請換個檔名再存」，原檔不變。
+- **儲存進度。** `$v click 250 731`、`$v wait 'SMOKE_SAVED save'`。`$R/out/儲存專案.json` 存在。
+- **重開進度。** `$v stop`、`$v launch`，再 `$v pick <上一次證據目錄>/out/儲存專案.json`、`$v click 980 32`、`$v wait SMOKE_FILE_LOADED`、`$v shot reopened`。顯示「疑點都確認好了」和「沒有未確認的句子」。
 
 ## Gotchas
 
-- 一次只按一下 `P`。長按或 50 毫秒內連按會被程式刻意忽略，避免誤通過沒讀的字幕。
-- 「Pass」和「修改譯文」相鄰。點 540,621 會變成接受譯文。
+- 一次只按一下 `P`。長按或 50 毫秒內連按會被程式刻意忽略。已確認的題目按 `P` 只換題。
+- 選過或改過的題目會多出「取消確認」，「自己改」和「看前後句」跟著左移。先截圖再點。
 - 「儲存專案」對話框沒有預設檔名，所以由腳本用標題命名。正式版由使用者自己輸入。
 - 「開啟資料夾」不會開啟真的檔案管理員，只記在 `dialogs.log`。
 - 測試版關閉了閃退救援，這裡不能證明自動備份。

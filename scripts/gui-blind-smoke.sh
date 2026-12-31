@@ -70,57 +70,47 @@ if [[ ${1:-} == --inside ]]; then
     tap 910 580
     gui_require_event "$log" SMOKE_MESSAGE_END
     gui_require_event "$log" 'SMOKE_FINAL_PANEL message false'
-    # 獨立評讀和盲審各標記一句，另一句只有閱讀及標點提醒。
-    tap 290 178
-    gui_require_event "$log" 'SMOKE_FINAL_FILTER disputed 2'
-    capture_message disputes 980x660
-    tap 316 270
+    # 獨立評讀和盲審各標記一句，另一句只有閱讀及標點提醒，不列入題目。
+    capture_message questions 980x660
+    tap 823 284
     gui_require_event "$log" 'SMOKE_INLINE edit'
     press Escape
     gui_forbid_event "$log" SMOKE_INLINE_SAVED
-    gui_forbid_event "$log" SMOKE_BULK
     gui_forbid_event "$log" SMOKE_FINAL_PASS
-    tap 54 178
-    tap 742 122
-    gui_require_event "$log" 'SMOKE_BULK safe 1'
-    gui_require_event "$log" 'SMOKE_FINAL_CUE 1'
-    capture_message pending 980x660
-    tap 635 122
-    gui_require_event "$log" 'SMOKE_BULK undo 1'
-    tap 890 122
-    capture_message confirm 980x660
-    tap 890 112
-    gui_forbid_event "$log" 'SMOKE_BULK force'
-    tap 890 122
-    tap 738 112
-    gui_require_event "$log" 'SMOKE_BULK force 2'
-    tap 635 122
-    gui_require_event "$log" 'SMOKE_BULK undo 2'
-    tap 54 178
-    gui_require_event "$log" 'SMOKE_FINAL_FILTER all 3'
+    # 點綠色那句就是確認，再按「取消確認」要回到未確認。
+    tap 200 400
+    gui_require_event "$log" 'SMOKE_FINAL_ANSWER 1 Keep'
+    capture_message answered 980x660
+    # 已選好的題目按 P 只換到下一題，不會順手確認它。
+    press p
+    gui_require_event "$log" 'SMOKE_FINAL_CUE 3'
+    gui_forbid_event "$log" 'SMOKE_FINAL_PASS 3'
+    press Left
+    tap 905 284
+    gui_require_event "$log" 'SMOKE_FINAL_REOPEN 1'
     before_keys=$(wc -l <"$log")
     press ctrl+p
-    gui_forbid_event "$log" SMOKE_FINAL_PASS
-    tap 422 518
-    gui_require_event "$log" 'SMOKE_FINAL_CUE 2'
-    press Left Right
+    press Right Left
     xdotool keydown p
     # Hold long enough for X11 key repeat to start.
     sleep 1.2 # wait: 長按本身就是測試內容
     xdotool keyup p
     gui_sync
     gui_forbid_event "$log" 'SMOKE_FINAL_PASS 3'
-    press p p
+    press p
     tail -n "+$((before_keys + 1))" "$log" | grep -E '^SMOKE_FINAL_(CUE|PASS) ' >"$BLIND_LOG/steps"
     diff -u - "$BLIND_LOG/steps" <<'STEPS'
-SMOKE_FINAL_PASS 1 true
-SMOKE_FINAL_CUE 2
+SMOKE_FINAL_CUE 3
 SMOKE_FINAL_CUE 1
-SMOKE_FINAL_CUE 2
-SMOKE_FINAL_PASS 2 true
+SMOKE_FINAL_PASS 1 true
 SMOKE_FINAL_CUE 3
 SMOKE_FINAL_PASS 3 true
 STEPS
+    gui_forbid_event "$log" 'SMOKE_FINAL_PASS 2'
+    capture_message confirmed 980x660
+    tap 170 185
+    gui_require_event "$log" 'SMOKE_FINAL_FILTER all 3'
+    capture_message all 980x660
     tap 960 16
     wait_event SMOKE_CLOSE_KEPT
     gui_require_event "$BLIND_LOG/close.log" cancel
@@ -135,7 +125,7 @@ STEPS
     python3 - "$BLIND_LOG/progress.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as saved:
-    assert set(json.load(saved)["final_review_progress"]["passes"]) == {"1", "2", "3"}
+    assert set(json.load(saved)["final_review_progress"]["passes"]) == {"1", "3"}
 PY
     exit
 fi

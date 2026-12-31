@@ -158,7 +158,12 @@ impl Studio {
         let (first, second, multiline) = match kind {
             "edit" => match self.project.cues.get(self.selected) {
                 Some(cue) if self.can_edit_translation(self.selected) => {
-                    (cue.translation.clone(), None, true)
+                    let options = self.project.translation_options.get(&cue.id);
+                    let text = match options.and_then(|options| options.first()) {
+                        Some(option) if repair_target.is_some() => option.clone(),
+                        _ => cue.translation.clone(),
+                    };
+                    (text, None, true)
                 }
                 _ => {
                     self.status = "這句已保留或不存在".into();
@@ -658,7 +663,7 @@ impl Studio {
         let label = if editor.kind == "glossary_details" {
             "完成".into()
         } else if editor.kind == "edit" && self.final_review.is_some() {
-            "儲存並 Pass".into()
+            "儲存並確認".into()
         } else if editor.kind == "confirm_names" {
             "採用並繼續翻譯".into()
         } else if editor.kind == "confirm_glossary" {
@@ -787,7 +792,7 @@ impl Studio {
                             .when(editor.kind == "batch" && preview.is_none(), |d| {
                                 d.child("尋找文字")
                             })
-                            .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { "譯文（儲存後自動通過，接著核對下一個爭議句）" } else { "譯文" }))
+                            .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { self.question_edit_label() } else { "譯文".into() }))
                             .when_some((editor.kind == "edit").then(|| {
                                 self.project.cues.get(self.selected)
                                     .and_then(|cue| initial_draft(&self.project, cue))

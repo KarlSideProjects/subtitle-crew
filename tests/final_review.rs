@@ -292,7 +292,6 @@ fn batch_pass_deduplicates_and_undoes_only_new_passes() {
         code: "fps_unverified".into(),
         reason: "來源僅提供字幕".into(),
     });
-    let before = serde_json::to_vec(&project).unwrap();
     let ids: Vec<usize> = (1..1024).rev().chain([2, 1]).collect();
 
     let added = project
@@ -305,7 +304,7 @@ fn batch_pass_deduplicates_and_undoes_only_new_passes() {
         .unwrap()
         .is_empty());
     assert_eq!(serde_json::to_vec(&project).unwrap(), saved);
-    let mut restored: Project = serde_json::from_slice(&saved).unwrap();
+    let restored: Project = serde_json::from_slice(&saved).unwrap();
     assert!(rendered[..1023]
         .iter()
         .all(|cue| restored.translation_passed(cue)));
@@ -313,18 +312,6 @@ fn batch_pass_deduplicates_and_undoes_only_new_passes() {
     let replay = final_review::assess(&restored.cues, &restored, None).unwrap();
     assert_eq!(replay.digest, report.digest);
     assert_eq!(replay.findings, report.findings);
-
-    assert!(restored
-        .undo_translation_passes(&rendered, &"a".repeat(64), &added)
-        .is_err());
-    assert!(restored
-        .undo_translation_passes(&rendered, &report.digest, &[added[0], 1024])
-        .is_err());
-    assert_eq!(serde_json::to_vec(&restored).unwrap(), saved);
-    restored
-        .undo_translation_passes(&rendered, &report.digest, &added)
-        .unwrap();
-    assert_eq!(serde_json::to_vec(&restored).unwrap(), before);
 }
 
 #[test]
@@ -364,7 +351,7 @@ fn batch_pass_rejects_invalid_selection_and_export_atomically() {
 }
 
 #[test]
-fn batch_pass_and_undo_reject_stale_cue_versions() {
+fn batch_pass_rejects_stale_cue_versions() {
     let base = [cue(1, 0, 1000), cue(2, 1200, 2000), cue(3, 2200, 3200)];
     let mut project = Project {
         cues: base.to_vec(),
@@ -373,7 +360,7 @@ fn batch_pass_and_undo_reject_stale_cue_versions() {
     let assess = |p: &Project| final_review::assess(&base, p, None).unwrap();
     let report = assess(&project);
     let rendered = final_review::render(&project).unwrap();
-    let added = project
+    project
         .pass_translations(&rendered, &report.digest, &[1, 2])
         .unwrap();
     project
@@ -396,12 +383,6 @@ fn batch_pass_and_undo_reject_stale_cue_versions() {
 
     assert!(project
         .pass_translations(&rendered, &current_report.digest, &[3])
-        .is_err());
-    assert!(project
-        .undo_translation_passes(&rendered, &report.digest, &added)
-        .is_err());
-    assert!(project
-        .undo_translation_passes(&current, &report.digest, &added)
         .is_err());
     assert_eq!(serde_json::to_vec(&project).unwrap(), before);
     assert_eq!(

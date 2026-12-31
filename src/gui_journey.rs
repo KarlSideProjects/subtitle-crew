@@ -272,7 +272,7 @@ impl Studio {
         }
         #[cfg(not(test))]
         let _ = stage_name;
-        let all_passed = self.journey == Journey::Done && self.all_translations_passed();
+        let all_passed = self.journey == Journey::Done && self.final_ready();
         let page = match self.journey {
             Journey::Home => self.journey_home(loading, cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
@@ -732,7 +732,7 @@ impl Studio {
                     .child(if saved {
                         "字幕已存檔！"
                     } else if all_passed {
-                        "所有譯文已審"
+                        "疑點都確認好了"
                     } else if resume.is_some() {
                         "繼續核對譯文"
                     } else if self.project.original_baseline.is_some() {
@@ -744,19 +744,19 @@ impl Studio {
                     }),
             )
             .child(div().text_sm().text_color(rgb(0x6b584e)).child(if saved {
-                "已儲存字幕，可開啟資料夾查看。"
+                format!("已儲存字幕{}，可開啟資料夾查看。", self.unconfirmed_note())
             } else if all_passed {
-                "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。"
+                "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。".into()
             } else if resume.is_some() {
-                "已保留上次的篩選和句子。可以繼續終審，也可以先儲存進度。"
+                "選過的句子都有保留。沒確認的照綠色譯文，也可以直接匯出。".into()
             } else if self.project.original_baseline.is_some() && unreviewed {
-                "模型有幾句審不出來，已保留譯文並列入「查看爭議」。其餘可一鍵通過，全部通過即可正式匯出。"
+                "有幾句模型審不出來，已保留譯文並請你看看。其他沒有疑點的句子不用按。".into()
             } else if self.project.original_baseline.is_some() {
-                "按「查看爭議」逐句修改，也可一鍵通過無爭議的譯文。全部通過即可正式匯出。"
+                "只列出有疑點的句子請你選，其他不用按。看完或不想看都能匯出。".into()
             } else if stale {
-                "部分建議已過期，原譯保留；可重新審校。"
+                "部分建議已過期，原譯保留；可重新審校。".into()
             } else {
-                "字幕已準備好，可以另存新檔。"
+                "字幕已準備好，可以另存新檔。".into()
             }))
             .child(
                 div()
@@ -771,11 +771,11 @@ impl Studio {
                             .text_sm()
                             .text_color(rgb(0x6b584e))
                             .child(if all_passed {
-                                format!("譯文已審 {} 句　待審 0 句", self.project.cues.len())
+                                format!("共 {} 句　沒有未確認的句子", self.project.cues.len())
                             } else if let Some(r) = resume {
                                 format!(
-                                    "譯文已審 {} 句　待審 {} 句",
-                                    self.project.cues.len().saturating_sub(r.pending),
+                                    "共 {} 句　未確認 {} 句",
+                                    self.project.cues.len(),
                                     r.pending
                                 )
                             } else {

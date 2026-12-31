@@ -128,28 +128,38 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review.png"
     gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review-small.png"
-    xdotool mousemove --window "$window" 290 146 click 1
-    wait_event 'SMOKE_FINAL_FILTER disputed 1'
-    xdotool mousemove --window "$window" 316 238 click 1
+    # 一進終審就看到要選的句子，不必先切清單。
+    xdotool mousemove --window "$window" 740 252 click 1
     wait_event 'SMOKE_INLINE edit' 2
     xdotool key ctrl+a
     xdotool type --clearmodifiers 'Edited translation revised'
     xdotool key ctrl+Return
     wait_event 'SMOKE_INLINE_SAVED edit' 2
-    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_BULK
     wait_event 'SMOKE_FINAL_PASS 1 true'
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/pass-complete.png"
-    xdotool mousemove --window "$window" 99 292 click 1
+    # 取消確認後仍能直接匯出，不能默默補成使用者確認過。
+    xdotool mousemove --window "$window" 905 252 click 1
+    wait_event 'SMOKE_FINAL_REOPEN 1'
+    xdotool mousemove --window "$window" 866 630 click 1
     wait_event SMOKE_PASSED_EXPORT
     grep -q 'Edited translation revised' "$SMOKE_TMP/final.srt"
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/final.srt"
-    xdotool mousemove --window "$window" 200 146 click 1
-    wait_event 'SMOKE_FINAL_FILTER passed 1'
-    xdotool mousemove --window "$window" 55 636 click 1
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/export-unconfirmed.png"
+    xdotool windowfocus "$window" key p
+    wait_event 'SMOKE_FINAL_ANSWER 1 Keep'
+    # 自己改過的句子也能換回原本譯文，復原後回到手改的字。
+    xdotool mousemove --window "$window" 200 390 click 1
+    wait_event 'SMOKE_FINAL_ANSWER 1 Before'
+    xdotool key ctrl+z
+    gui_sync
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/answer-undone.png"
+    xdotool mousemove --window "$window" 170 153 click 1
+    wait_event 'SMOKE_FINAL_FILTER all 1'
+    xdotool mousemove --window "$window" 55 632 click 1
     wait_event 'SMOKE_FINAL_BACK workbench'
     xdotool mousemove --window "$window" 588 50 click 1
-    wait_event 'SMOKE_FINAL_RESUME Passed 1'
-    xdotool mousemove --window "$window" 245 636 click 1
+    wait_event 'SMOKE_FINAL_RESUME All 1'
+    xdotool mousemove --window "$window" 250 632 click 1
     wait_event 'SMOKE_SAVED save'
     python3 - "$SMOKE_TMP/review.json" <<'PY'
 import json, sys
@@ -157,16 +167,10 @@ with open(sys.argv[1]) as file:
     progress = json.load(file)["final_review_progress"]
 assert list(progress["passes"]) == ["1"] and not progress["decisions"]
 PY
-    xdotool mousemove --window "$window" 422 518 click 1
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-all.png"
+    xdotool mousemove --window "$window" 422 510 click 1
     wait_event 'SMOKE_FINAL_PASS 1 false'
-    xdotool mousemove --window "$window" 125 146 click 1
-    wait_event 'SMOKE_FINAL_FILTER pending 1'
-    xdotool mousemove --window "$window" 345 636 click 1
-    wait_event 'SMOKE_SAVED export_draft'
-    test -f "$SMOKE_TMP/export.srt"
-    grep -q 'Edited translation revised' "$SMOKE_TMP/export.srt"
-    grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/export.srt"
-    xdotool mousemove --window "$window" 55 636 click 1
+    xdotool mousemove --window "$window" 55 632 click 1
     wait_event 'SMOKE_FINAL_BACK workbench' 2
     gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"

@@ -278,6 +278,7 @@ impl Flow {
                     | "正在初譯"
                     | "補譯未翻句"
                     | "再次補譯未翻句"
+                    | "準備譯法選項"
                     | "重試本批未翻句"
                     | "補救初譯"
                     | "校訂草稿"
@@ -426,7 +427,7 @@ pub(super) fn final_step_text(
             (
                 "終審與匯出",
                 "評讀、看片與匯出",
-                "集中終審，批次或逐句確認譯文，全數通過即可正式匯出",
+                "集中終審，選好有疑點的句子就能正式匯出",
             )
         }
     } else {
@@ -480,14 +481,14 @@ const ROUTE_DETAILS: [[&str; 4]; 7] = [
     ],
     [
         "原文、譯文、待定詞、審校建議和檢查結果。",
-        "按「查看爭議」直接改句，或批次通過無爭議的譯文。按 Pass 或 P 逐句接受，「儲存並 Pass」會跳到下一個爭議句。再次確認才能強制通過。",
+        "一頁列出有疑點的句子，同類的合成一題。綠色是現在會匯出的譯文，點「目前譯文」或「AI 建議」就選好，也可以自己改。沒有疑點的句子不用按。",
         "盲審先對照原文與前後句，再看評語。看片時抽查密集對話和轉折。",
-        "所有譯文通過後即可正式匯出 SRT 或 ASS。評讀、看片與規則提醒不會阻擋匯出。",
+        "隨時可以正式匯出 SRT 或 ASS，沒確認的照綠色譯文，並註明句數。還沒有譯文的句子要先補上。沒有疑點不代表一定正確。",
     ],
     [
         "目前這一版繁中字幕，以及新案的終審決定。",
         "「正式匯出 SRT」保留原時間。按「字幕樣式與 ASS」可選顏色、位置和雙語，時間四捨五入到 0.01 秒。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
-        "匯出時會核對每句是否仍為通過的版本。若要保留稽核紀錄，可另做評讀與看片，舊進度沿用原本的另存方式。",
+        "匯出時會核對時間軸和缺譯，並記下還有幾句未確認。若要保留稽核紀錄，可另做評讀與看片，舊進度沿用原本的另存方式。",
         "寫入成功後會顯示已正式匯出。想保留編輯紀錄，請另存進度。",
     ],
 ];
@@ -1017,7 +1018,7 @@ impl Studio {
 
     fn final_review_status(&self, all_passed: bool) -> &'static str {
         if all_passed {
-            "譯文已審"
+            "疑點已確認"
         } else if self
             .final_resume
             .as_ref()
@@ -1042,7 +1043,7 @@ impl Studio {
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
-        let all_passed = step == 6 && new_case && (final_passed || self.all_translations_passed());
+        let all_passed = step == 6 && new_case && (final_passed || self.final_ready());
         let checked_copy = self.final_review.is_some()
             || self
                 .final_resume
@@ -1147,7 +1148,7 @@ impl Studio {
                     },
                 ),
                 4 => new_case && (saved || checked_copy),
-                5 => new_case && (saved || all_passed),
+                5 => new_case && (all_passed || (saved && self.unconfirmed_count() == 0)),
                 6 => saved,
                 _ => false,
             };
@@ -1199,6 +1200,8 @@ impl Studio {
                 } else {
                     "待終審"
                 }
+            } else if new_case && saved && i == 5 {
+                "有未確認"
             } else if i == live {
                 "目前"
             } else {
@@ -1308,7 +1311,7 @@ impl Studio {
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
         let new_case = self.project.original_baseline.is_some();
-        let all_passed = step == 6 && new_case && self.all_translations_passed();
+        let all_passed = step == 6 && new_case && self.final_ready();
         let stopping = self
             .cancel
             .as_ref()
@@ -1346,7 +1349,7 @@ impl Studio {
             ];
         } else if selected == 2 && route.smart {
             d[2] = "這輪已有成功譯句時，內容或格式不合的缺句會自動補譯，最多兩次。第二次會告訴模型退回原因。每次都要通過編號、語言和指定用詞檢查。";
-            d[3] = "已完成的句子會保留；仍有未翻句就先停在初譯，繼續時只補缺，翻完才開始智慧審校。";
+            d[3] = "已完成的句子會保留；補譯仍不過就列出幾種譯法，由你挑選、自己填，或略過並沿用綠色譯文；補齊後才開始智慧審校。";
         } else if selected == 3 && route.smart {
             d[3] = "字幕、模型與設定不變時，存檔重開也能保留成功結果並續審未完成部分；變動的內容需要重驗。建議由你決定。";
         } else if selected == 3 && route.review_off {
@@ -1504,7 +1507,7 @@ impl Studio {
                 self.project.cues.len().saturating_sub(pending),
                 pending,
                 if all_passed {
-                    "譯文待審 0 句".to_string()
+                    "沒有未確認的句子".to_string()
                 } else {
                     format!("工作台待確認 {issues} 句")
                 },
@@ -1645,7 +1648,7 @@ impl Studio {
             } else if live == 6 {
                 "下一步　另存字幕".into()
             } else if live == 5 && !all_passed {
-                "全數通過後可匯出".into()
+                "選好就能匯出".into()
             } else {
                 next_station.map_or_else(String::new, |i| format!("下一站　{}", titles[i]))
             };
@@ -1882,8 +1885,7 @@ impl Studio {
         let scan = p.glossary.scanned.max(f.scan).min(n);
         let needs_scan = names && !p.glossary.complete && pending > 0;
         let saved = f.exported == Some(self.revision);
-        let all_passed =
-            p.original_baseline.is_some() && pending == 0 && self.all_translations_passed();
+        let all_passed = p.original_baseline.is_some() && pending == 0 && self.final_ready();
         let final_step = final_step_text(p.original_baseline.is_some(), saved, all_passed);
         let active = self.cancel.is_some() || self.starting;
         let repair_ready = !active
@@ -2264,12 +2266,12 @@ mod tests {
         assert_eq!(final_step_text(true, false, false).0, "終審與匯出");
         assert!(final_step_text(true, false, false)
             .2
-            .contains("批次或逐句確認譯文"));
-        assert!(ROUTE_DETAILS[5][1].contains("批次通過無爭議的譯文"));
-        assert!(ROUTE_DETAILS[5][1].contains("Pass 或 P"));
-        assert!(ROUTE_DETAILS[5][1].contains("跳到下一個爭議"));
-        assert!(ROUTE_DETAILS[5][1].contains("再次確認才能強制通過"));
-        assert!(ROUTE_DETAILS[5][3].contains("即可正式匯出"));
+            .contains("選好有疑點的句子"));
+        assert!(ROUTE_DETAILS[5][1].contains("沒有疑點的句子不用按"));
+        assert!(ROUTE_DETAILS[5][1].contains("綠色是現在會匯出的譯文"));
+        assert!(ROUTE_DETAILS[5][3].contains("註明句數"));
+        assert!(ROUTE_DETAILS[5][3].contains("沒有疑點不代表一定正確"));
+        assert!(ROUTE_DETAILS[5][3].contains("隨時可以正式匯出"));
         assert_eq!(
             final_step_text(true, false, true),
             ("匯出副本", "SRT 或 ASS", "正式匯出 SRT 或 ASS")

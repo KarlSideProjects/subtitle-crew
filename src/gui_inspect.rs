@@ -673,6 +673,7 @@ fn event_detail(message: &str) -> &'static str {
     } else if message.starts_with("正在初譯")
         || message.starts_with("補譯未翻句")
         || message.starts_with("再次補譯未翻句")
+        || message.starts_with("準備譯法選項")
         || message.starts_with("重試本批未翻句")
         || message.starts_with("補救初譯")
     {

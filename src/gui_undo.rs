@@ -530,9 +530,9 @@ fn history_item(change: &Change, redo: bool) -> Div {
                     "{}{}　{}",
                     if state.cue.locked { "鎖定 " } else { "" },
                     if state.passed.is_some() {
-                        "已審"
+                        "已確認"
                     } else {
-                        "待審"
+                        "未確認"
                     },
                     text
                 )

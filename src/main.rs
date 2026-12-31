@@ -1286,6 +1286,7 @@ impl Studio {
             return;
         }
         self.project.repair_ids.clear();
+        self.project.translation_options.clear();
         self.repair_context = None;
         self.flow.review_restart_needed = true;
         self.project.review_session.needs_resume = true;
@@ -2085,6 +2086,14 @@ impl Studio {
                             engine::TranslationEvent::FailureDiagnostic(diagnostic) => {
                                 this.project.failure_diagnostics.push(diagnostic);
                                 this.revision += 1;
+                            }
+                            engine::TranslationEvent::Options(id, options) => {
+                                if this.project.cues.iter().any(|cue| {
+                                    cue.id == id && !cue.locked && cue.translation.trim().is_empty()
+                                }) {
+                                    this.project.translation_options.insert(id, options);
+                                    this.revision += 1;
+                                }
                             }
                             engine::TranslationEvent::Failed(ids, error) => {
                                 if job.cancel.load(Ordering::Relaxed) {
@@ -4358,7 +4367,7 @@ impl Studio {
                         [
                             ("import", "1 開字幕檔  →"),
                             ("start_main", "2 翻成繁中  →"),
-                            ("export", if self.all_translations_passed() { "3 查看終審" } else if self.project.original_baseline.is_some() {
+                            ("export", if self.final_ready() { "3 查看終審" } else if self.project.original_baseline.is_some() {
                                 "3 集中終審"
                             } else {
                                 "3 存成字幕"
@@ -4392,8 +4401,8 @@ impl Studio {
                     .when(self.project.asr_track.is_some(), |header| {
                         header.child(self.original_srt_button("workbench_original_srt", cx))
                     })
-                    .when(self.all_translations_passed(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
-                    .when(!repairing && pending == 0 && issues > 0 && !needs_v11 && !self.all_translations_passed(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
+                    .when(self.final_ready(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
+                    .when(!repairing && pending == 0 && issues > 0 && !needs_v11 && !self.final_ready(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
                     .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("返回引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(
                         div()
@@ -6001,6 +6010,7 @@ mod gui_tests {
                 })
                 .collect(),
             repair_ids: vec![1, 2, 3, 5],
+            translation_options: [(1, vec!["譯法一".into()])].into(),
             ..Default::default()
         };
         project.cues[4].locked = true;
@@ -6015,6 +6025,7 @@ mod gui_tests {
         engine::save(&saved, &project).unwrap();
         let reopened = engine::load(&saved).unwrap();
         assert_eq!(reopened.repair_ids, [1, 2, 3, 5]);
+        assert_eq!(reopened.translation_options, project.translation_options);
         assert_eq!(repair_targets(&reopened, None, None), [1, 3]);
         assert_eq!(repair_targets(&reopened, None, Some(1)), [3]);
         assert_eq!(repair_targets(&reopened, Some(1), None), [1]);

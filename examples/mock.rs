@@ -115,6 +115,9 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                 "draft {ids} reason={}",
                 u8::from(prompt.contains("Previous rejection reason"))
             )?;
+        } else if let Some(rows) = option_rows(prompt) {
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].to_string()).collect();
+            writeln!(log, "options {}", ids.join(","))?;
         } else if prompt.starts_with("先依英文核對誰對誰做什麼")
             && prompt.contains("每項含 id 與 risk")
         {
@@ -136,7 +139,22 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         );
     }
     let preview_hold = env::var_os("SUBTRANS_MOCK_PREVIEW_HOLD").map(std::path::PathBuf::from);
-    let result = if let Some(response) = risk_response(prompt, journey_smart) {
+    let result = if let Some(rows) = option_rows(prompt) {
+        let options = if env::var_os("SUBTRANS_MOCK_NO_OPTIONS").is_some() {
+            json!([])
+        } else {
+            json!([
+                "孩子們在門邊靜靜等著。",
+                "孩子們安靜地守在門口，誰也沒有先開口說話。",
+                "門邊，孩子們默默等候。"
+            ])
+        };
+        json!(rows
+            .iter()
+            .map(|row| json!({"id":row["id"],"options":options}))
+            .collect::<Vec<_>>())
+        .to_string()
+    } else if let Some(response) = risk_response(prompt, journey_smart) {
         if let Some(path) = &preview_hold {
             while path.is_file() {
                 thread::sleep(Duration::from_millis(20));
@@ -352,6 +370,11 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         "200 OK",
         json!({"choices":[{"message":{"content":result}}]}),
     )
+}
+
+fn option_rows(prompt: &str) -> Option<Vec<Value>> {
+    let (_, rows) = prompt.rsplit_once("待選字幕：")?;
+    serde_json::from_str(rows).ok()
 }
 
 fn respond(mut stream: TcpStream, status: &str, body: Value) -> std::io::Result<()> {

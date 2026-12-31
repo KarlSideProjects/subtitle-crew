@@ -27,7 +27,7 @@ gui_repair_requests() {
     local log=$1 mode=$2 expected
     gui_log_check "$log" || return 1
     expected=$(printf '%s\n' 'draft first,second,last reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=0' 'draft first reason=1')
-    [[ $mode == success ]] && expected+=$'\nreview'
+    if [[ $mode == success ]]; then expected+=$'\nreview'; else expected+=$'\noptions 1'; fi
     [[ $(cat "$log") == "$expected" ]] || { printf '補翻請求順序、次數或終點不符：%s\n' "$log" >&2; return 1; }
 }
 gui_repair_waits_for_review() {

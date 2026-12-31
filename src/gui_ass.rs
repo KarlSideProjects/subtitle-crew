@@ -141,7 +141,8 @@ impl Studio {
             repeat: false,
             busy: false,
             message: String::new(),
-            formal: gui_final_review::passed_cues(&self.project).is_ok(),
+            formal: (self.final_review.is_some() || self.final_ready())
+                && gui_final_review::formal_cues(&self.project).is_ok(),
         });
         cx.notify();
     }
@@ -309,6 +310,11 @@ impl Studio {
         cx.spawn(async move |this, cx| {
             let path = picker.await;
             let _ = this.update(cx, |this, cx| {
+                let note = if formal {
+                    this.unconfirmed_note()
+                } else {
+                    String::new()
+                };
                 let Some(p) = &mut this.ass_panel else { return };
                 p.busy = false;
                 let Some(mut path) = path else {
@@ -324,7 +330,7 @@ impl Studio {
                         return Err("專案已改變，請重新預覽".into());
                     }
                     let mut cues = if formal {
-                        gui_final_review::passed_cues(&this.project)?
+                        gui_final_review::formal_cues(&this.project)?
                     } else if track == Track::Original {
                         this.project.cues.clone()
                     } else {
@@ -348,9 +354,9 @@ impl Studio {
                         if formal {
                             this.flow.exported = Some(revision);
                             this.output_path = Some(path.clone());
-                            this.flow.log("已正式匯出 ASS");
+                            this.flow.log(format!("已正式匯出 ASS{note}"));
                         }
-                        this.status = format!("已匯出{title} ASS　{path}");
+                        this.status = format!("已匯出{title} ASS{note}　{path}");
                         this.status.clone()
                     }
                     Err(e) => format!("未匯出　{e}"),

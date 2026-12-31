@@ -93,7 +93,10 @@ pub(super) fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|e| e.to_string())?;
     temp.persist_noclobber(path)
-        .map_err(|e| e.error.to_string())?;
+        .map_err(|e| match e.error.kind() {
+            std::io::ErrorKind::AlreadyExists => "已有同名檔案，請換個檔名再存".into(),
+            _ => e.error.to_string(),
+        })?;
     Ok(())
 }
 
@@ -800,7 +803,9 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("test");
         write_output(&path, b"first").unwrap();
-        assert!(write_output(&path, b"new").is_err());
+        assert!(write_output(&path, b"new")
+            .unwrap_err()
+            .contains("同名檔案"));
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
     }

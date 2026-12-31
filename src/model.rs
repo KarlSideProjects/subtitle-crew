@@ -70,6 +70,9 @@ pub struct Project {
     pub smart_checkpoint: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repair_ids: Vec<usize>,
+    /// 補翻清單各句可挑選的譯法，第一個是略過時沿用的預設。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub translation_options: BTreeMap<usize, Vec<String>>,
     #[serde(default)]
     pub blind_audit_progress: Option<crate::blind_audit::Progress>,
     #[serde(default)]
@@ -127,7 +130,7 @@ impl Project {
         let error = || INVALID_TRANSLATION_PASS.to_owned();
         let index = rendered.id.checked_sub(1).ok_or_else(error)?;
         let source = self.cues.get(index).ok_or_else(error)?;
-        // 轉繁和統一譯名只用本句、設定與詞表，按 Pass 時不必重算整片。
+        // 轉繁和統一譯名只用本句、設定與詞表，確認時不必重算整片。
         let current = if !source.locked
             && (self.settings.advanced.review_v6 || self.settings.advanced.review_v9)
         {
@@ -181,33 +184,6 @@ impl Project {
             added.push(id);
         }
         Ok(added)
-    }
-
-    /// Remove the IDs returned by the last batch while its review version still matches.
-    pub fn undo_translation_passes(
-        &mut self,
-        rendered: &[Cue],
-        digest: &str,
-        ids: &[usize],
-    ) -> Result<(), String> {
-        let passes = self.validate_translation_passes(rendered, digest, ids)?;
-        if passes.is_empty() {
-            return Ok(());
-        }
-        let progress = self
-            .final_review_progress
-            .as_mut()
-            .filter(|progress| {
-                progress.digest == digest
-                    && passes
-                        .iter()
-                        .all(|(id, fingerprint)| progress.passes.get(id) == Some(fingerprint))
-            })
-            .ok_or("這批 Pass 已變更，無法撤回")?;
-        for (id, _) in passes {
-            progress.passes.remove(&id);
-        }
-        Ok(())
     }
 
     fn validate_translation_passes(

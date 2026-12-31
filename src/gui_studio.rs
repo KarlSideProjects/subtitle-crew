@@ -200,7 +200,7 @@ impl WorkflowState {
             Self::Complete => None,
             Self::Ready => Some("由使用者決定何時開始"),
             Self::Cancelled => Some("使用者主動停止"),
-            Self::Repairing => Some("模型補譯兩次仍失敗，需要換設定或手動輸入"),
+            Self::Repairing => Some("模型補譯兩次仍失敗，需要人挑選譯法、手動輸入或略過"),
             Self::Blocked => Some("服務中斷、額度用完或大量失敗，需要先排除"),
             Self::NeedsDecision => Some("譯文取捨由使用者決定"),
         }
