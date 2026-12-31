@@ -421,6 +421,7 @@ review_v7"
                                 });
                                 if current.as_deref() != Some(prompt.as_str()) {
                                     if !this.job_error {
+                                        // stop: 舊版手動審校途中改過內容，舊結果不可套用
                                         this.status = "審校內容已變更，結果已略過".into();
                                     }
                                     this.job_error = true;
@@ -482,6 +483,7 @@ review_v7"
                                                 suggestions: vec![],
                                             },
                                         );
+                                        // stop: 舊版手動審校失敗，需確認服務
                                         this.job_error = true;
                                         this.status = format!("字幕 {:?} 審校失敗：{}", ids, error);
                                         this.flow.error_station = Some(3);

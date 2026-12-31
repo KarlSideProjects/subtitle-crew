@@ -53,7 +53,7 @@ pub(super) struct Flow {
     pub exported: Option<u64>,
     pub dialog: Option<(usize, &'static str)>,
     pub error: Option<String>,
-    message_open: bool,
+    pub(super) message_open: bool,
     pub(super) error_station: Option<usize>,
     pub(super) last_station: Option<usize>,
 }
@@ -834,6 +834,80 @@ struct RelayView {
     can_preview: bool,
 }
 
+/// 列出仍沒審成的字幕和最後一次失敗的原因。
+pub(super) fn unreviewed_reasons(project: &Project) -> Vec<String> {
+    let routes = project
+        .smart_checkpoint
+        .as_ref()
+        .and_then(|saved| saved["outcome"]["routes"].as_object());
+    let handed_over = |id: usize| {
+        project
+            .review_session
+            .units
+            .iter()
+            .any(|unit| unit.needs_retry() && unit.pending.contains(&id))
+    };
+    project
+        .cues
+        .iter()
+        .filter(|cue| !cue.locked && !cue.translation.trim().is_empty())
+        .filter(|cue| match routes {
+            Some(routes) => !routes.contains_key(&cue.id.to_string()),
+            None => handed_over(cue.id),
+        })
+        .filter_map(|cue| {
+            project
+                .failure_diagnostics
+                .iter()
+                .rev()
+                .find(|d| d.cue_id == Some(cue.id))
+                .map(|d| format!("字幕 #{}　{}", cue.id, d.cause()))
+        })
+        .collect()
+}
+
+#[test]
+fn unreviewed_reasons_name_only_cues_that_still_lack_a_review() {
+    use subtitle_crew::diagnostics::FailureDiagnostic;
+    let mut project = Project {
+        cues: (1..=3)
+            .map(|id| subtitle_crew::model::Cue {
+                id,
+                translation: "譯文".into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for (id, stage, error) in [
+        (1, "smart_screening", "Request failed"),
+        (2, "smart_screening", "Request failed"),
+        (2, "smart_editing", "Invalid translation response"),
+    ] {
+        project
+            .failure_diagnostics
+            .push(FailureDiagnostic::new(Some(id), stage, 1, error, false));
+    }
+    assert!(unreviewed_reasons(&project).is_empty());
+    let expected = ["字幕 #2　智慧審校修訂：模型回覆格式不符合要求"];
+    project.smart_checkpoint =
+        Some(serde_json::json!({"outcome":{"routes":{"1":"low","3":"low"}}}));
+    assert_eq!(unreviewed_reasons(&project), expected);
+    project.smart_checkpoint = None;
+    project
+        .review_session
+        .record(subtitle_crew::qa::session::UnitResult {
+            ids: vec![2],
+            prompt: String::new(),
+            model: String::new(),
+            audit: vec![],
+            pending: vec![2],
+            succeeded: false,
+            suggestions: vec![],
+        });
+    assert_eq!(unreviewed_reasons(&project), expected);
+}
+
 impl Studio {
     pub(super) fn review_system_error(&self) -> bool {
         let flow = &self.flow;
@@ -912,6 +986,8 @@ impl Studio {
                 review_incomplete.then_some("上次審校尚未完成，進度已保留。可以接續審校。")
             }
         });
+        let reasons = unreviewed_reasons(&self.project);
+        let more = reasons.len().saturating_sub(5);
         div()
             .id("flow_message_detail")
             .flex_shrink_0()
@@ -923,6 +999,10 @@ impl Studio {
             .text_sm()
             .when_some(error, |detail, error| {
                 detail.child(div().child(error.to_owned()))
+            })
+            .children(reasons.into_iter().take(5))
+            .when(more > 0, |detail| {
+                detail.child(format!("另有 {more} 句，請看「批次紀錄」"))
             })
             .when(
                 review_failed && self.flow.error.is_none() && saved_error.is_some(),

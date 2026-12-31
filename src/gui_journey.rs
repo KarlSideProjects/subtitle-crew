@@ -691,6 +691,12 @@ impl Studio {
             &self.suggestion_prompts,
             &self.review_model,
         );
+        let unreviewed = self
+            .project
+            .review_session
+            .units
+            .iter()
+            .any(|unit| unit.needs_retry() && !unit.pending.is_empty());
         let saved = is_saved(
             self.flow.exported,
             self.revision,
@@ -743,6 +749,8 @@ impl Studio {
                 "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。"
             } else if resume.is_some() {
                 "已保留上次的篩選和句子。可以繼續終審，也可以先儲存進度。"
+            } else if self.project.original_baseline.is_some() && unreviewed {
+                "模型有幾句審不出來，已保留譯文並列入「查看爭議」。其餘可一鍵通過，全部通過即可正式匯出。"
             } else if self.project.original_baseline.is_some() {
                 "按「查看爭議」逐句修改，也可一鍵通過無爭議的譯文。全部通過即可正式匯出。"
             } else if stale {

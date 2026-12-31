@@ -65,6 +65,9 @@ pub struct Outcome {
     pub routes: HashMap<usize, String>,
     #[serde(default)]
     pub prechecks: BTreeMap<usize, Vec<qa::Finding>>,
+    /// 模型反覆審不出、改由集中終審確認的字幕。空值不寫入，舊續審紀錄的雜湊才不會改變。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<usize>,
 }
 
 fn serialize_routes<S: serde::Serializer>(

@@ -192,6 +192,19 @@ impl WorkflowState {
             Self::Ready => "尚未開始",
         }
     }
+    /// 停下來等人的狀態，要寫明程式為什麼不能自己接續。新增狀態漏寫時測試無法編譯。
+    #[cfg(test)]
+    fn why_wait_for_person(self) -> Option<&'static str> {
+        match self {
+            Self::Cancelling | Self::Scanning | Self::Translating | Self::Reviewing => None,
+            Self::Complete => None,
+            Self::Ready => Some("由使用者決定何時開始"),
+            Self::Cancelled => Some("使用者主動停止"),
+            Self::Repairing => Some("模型補譯兩次仍失敗，需要換設定或手動輸入"),
+            Self::Blocked => Some("服務中斷、額度用完或大量失敗，需要先排除"),
+            Self::NeedsDecision => Some("譯文取捨由使用者決定"),
+        }
+    }
     pub(super) fn station(self, pending: usize) -> usize {
         if pending > 0
             && matches!(
@@ -599,5 +612,25 @@ mod tests {
             state(false, false, false, false, false, 0, false, 0, false),
             Ready
         );
+        // 執行中一律不等人；停下來的狀態都要有理由，按鈕不能只寫「繼續」。
+        for active in [false, true] {
+            for (stopped, pending, failed, issues) in [
+                (true, 0, false, 0),
+                (false, 0, true, 0),
+                (false, 7, false, 0),
+                (false, 2500, false, 0),
+                (false, 0, false, 188),
+                (false, 0, false, 0),
+            ] {
+                let now = state(
+                    active, false, stopped, true, false, pending, failed, issues, true,
+                );
+                assert_eq!(
+                    now.why_wait_for_person().is_none(),
+                    active || now == Complete,
+                    "{now:?}"
+                );
+            }
+        }
     }
 }

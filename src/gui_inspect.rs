@@ -129,6 +129,8 @@ pub(super) fn audit_label(stage: &str, code: &str) -> &'static str {
 fn unit_status(unit: &qa::session::UnitResult) -> &'static str {
     if unit.needs_retry() && unit.audit.is_empty() {
         "舊紀錄未完成"
+    } else if unit.needs_retry() && !unit.pending.is_empty() {
+        "模型審不出，需人工確認"
     } else if unit.needs_retry() {
         "系統錯誤，需重新審校"
     } else if !unit.pending.is_empty() {
@@ -752,6 +754,8 @@ mod tests {
             stage: "guard".into(),
             code: "rejected".into(),
         });
+        assert_eq!(unit_status(&unit), "模型審不出，需人工確認");
+        unit.pending.clear();
         assert_eq!(unit_status(&unit), "系統錯誤，需重新審校");
         assert_eq!(audit_label("blind", "both"), "盲評認為兩版皆可");
         assert_eq!(

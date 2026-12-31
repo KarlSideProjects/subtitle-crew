@@ -23,6 +23,30 @@ if [[ ${1:-} == --inside ]]; then
     wait_event 'SMOKE_JOURNEY home'
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event 'SMOKE_JOURNEY ready'
+    if [[ $CASE_KIND == locked ]]; then
+        # 從工作台開始翻譯，審校途中鎖定一句，程式要自己補審，不能停下來等人。
+        for point in '1148 33' '243 554' '494 51'; do
+            xdotool mousemove --window "$window" $point click 1
+            gui_sync
+        done
+        for n in {1..200}; do
+            grep -qs '^review$' "$CASE_DIR/requests.log" && break
+            sleep .1 # wait: 輪詢
+        done
+        gui_sync
+        xdotool mousemove --window "$window" 1060 660 click --repeat 10 5
+        gui_sync
+        xdotool mousemove --window "$window" 1060 655 click 1
+        gui_sync
+        rm "$SUBTRANS_MOCK_PREVIEW_HOLD"
+        wait_event SMOKE_REVIEW_STALE
+        wait_event 'SMOKE_SMART_OUTCOME 2 2 0'
+        wait_event SMOKE_TRANSLATION_FINISHED 2
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_JOB_ERROR
+        gui_probe_capture locked
+        ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/locked.png"
+        exit
+    fi
     xdotool mousemove --window "$window" 200 590 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     gui_forbid_event "$CASE_DIR/app.log" SMOKE_FILM_LOOKUP
@@ -33,6 +57,31 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
         gui_repair_requests "$CASE_DIR/requests.log" success
         gui_repair_events "$CASE_DIR/app.log" success
+        exit
+    fi
+    if [[ $CASE_KIND == deferred ]]; then
+        wait_event 'SMOKE_REVIEW_DEFERRED ids=[1]'
+        wait_event 'SMOKE_SMART_OUTCOME 3 3 0'
+        wait_event 'SMOKE_JOURNEY_STAGE done'
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_JOB_ERROR
+        [[ $(gui_event_count "$CASE_DIR/app.log" SMOKE_TRANSLATION_STARTED) == 1 ]]
+        gui_require_event "$CASE_DIR/app.log" 'SMOKE_REVIEW_REASON 字幕 #1　智慧審校分流：模型回覆格式不符合要求'
+        xdotool mousemove --window "$window" 895 110 click 1
+        wait_event 'SMOKE_FLOW_MESSAGE open'
+        screenshot 1200x760 deferred
+        gui_resize 980 660
+        screenshot 980x660 deferred-small
+        exit
+    fi
+    if [[ $CASE_KIND == offline ]]; then
+        wait_event 'SMOKE_SMART_OUTCOME 2 3 1'
+        gui_sync
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_REVIEW_DEFERRED
+        gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY_STAGE done'
+        gui_require_event "$CASE_DIR/app.log" 'SMOKE_REVIEW_REASON 字幕 #1　智慧審校分流：模型回覆格式不符合要求'
+        screenshot 1200x760 offline
+        gui_resize 980 660
+        screenshot 980x660 offline-small
         exit
     fi
     log="$CASE_DIR/app.log"
@@ -137,7 +186,7 @@ if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offl
 SMOKE_APP=$(gui_build_app "$run_dir/build-gui.log")
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
-for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760; do
+for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 deferred:1200x760 offline:1200x760 locked:1200x760; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
     case_tmp=$(mktemp -d)
@@ -179,6 +228,15 @@ SRT
     export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"
     if [[ $CASE_KIND == batch ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
     if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
+    unset SUBTRANS_MOCK_STUBBORN_REVIEW SUBTRANS_MOCK_PREVIEW_HOLD
+    if [[ $CASE_KIND == locked ]]; then
+        export SUBTRANS_MOCK_PREVIEW_HOLD="$case_tmp/hold"
+        touch "$SUBTRANS_MOCK_PREVIEW_HOLD" "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
+    fi
+    if [[ $CASE_KIND == deferred || $CASE_KIND == offline ]]; then
+        export SUBTRANS_MOCK_STUBBORN_REVIEW=$CASE_KIND
+        touch "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
+    fi
     target/debug/examples/mock 0 2>"$CASE_DIR/port" & mock=$!
     for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done # wait: 輪詢
     export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$CASE_DIR/port")/v1/chat/completions"

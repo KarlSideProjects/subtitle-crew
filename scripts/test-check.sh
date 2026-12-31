@@ -14,6 +14,27 @@ if git -C "$(dirname "$0")/.." grep -nE 'xvfb-run -a' -- '*.sh' ':!scripts/test-
     exit 1
 fi
 "$(dirname "$0")/test-gui-waits.sh"
+# Every stop that waits for a person must say why the program cannot continue by itself.
+check_stops() {
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+missing = []
+for path in sys.argv[1:]:
+    lines = open(path, encoding="utf-8").read().splitlines()
+    for number, line in enumerate(lines):
+        if re.search(r"this\.(flow\.error = Some\(|job_error = true)", line):
+            if not any(re.search(r"// stop: \S", near) for near in lines[max(0, number - 8):number]):
+                missing.append(f"停下來等使用者時要寫 // stop: 原因　{path}:{number + 1}")
+sys.exit("\n".join(missing) or 0)
+PY
+}
+check_stops "$(dirname "$0")"/../src/*.rs
+if check_stops <(echo 'this.flow.error = Some("停".into());') 2>/dev/null; then
+    echo '停頓檢查未攔下反例' >&2
+    exit 1
+fi
 "$(dirname "$0")/test-gui-assertions.sh"
 "$(dirname "$0")/test-gui-diagnostics.sh"
 tmp=$(mktemp -d)

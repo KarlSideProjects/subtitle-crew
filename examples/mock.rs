@@ -127,6 +127,14 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         .ok()
         .is_some_and(|path| std::path::Path::new(&path).exists())
         && prompt.contains("\"review_ids\":[1]");
+    let stubborn = env::var("SUBTRANS_MOCK_STUBBORN_REVIEW").ok();
+    if stubborn.as_deref() == Some("offline") && prompt.starts_with("只回 OK。") {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            json!({"error":{"message":"offline"}}),
+        );
+    }
     let preview_hold = env::var_os("SUBTRANS_MOCK_PREVIEW_HOLD").map(std::path::PathBuf::from);
     let result = if let Some(response) = risk_response(prompt, journey_smart) {
         if let Some(path) = &preview_hold {
@@ -134,7 +142,13 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        response
+        if stubborn.is_some() {
+            let mut rows: Vec<Value> = serde_json::from_str(&response).unwrap_or_default();
+            rows.retain(|row| row["id"] != 1);
+            json!(rows).to_string()
+        } else {
+            response
+        }
     } else if let Some((_, rows)) = prompt
         .rsplit_once("字幕：")
         .filter(|_| prompt.starts_with("批次核對字幕"))

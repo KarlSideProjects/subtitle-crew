@@ -107,6 +107,38 @@ fn record_smart_suggestion(session: &mut qa::session::Session, result: qa::sessi
     session.units.push(result);
 }
 
+/// 把模型審不出的句子標成待人工確認，並清掉這次已審成的舊失敗紀錄。
+fn record_deferred_reviews(
+    project: &mut Project,
+    outcome: &subtitle_crew::smart::Outcome,
+    review_model: &str,
+) {
+    project.review_session.units.retain(|unit| {
+        unit.succeeded || !unit.ids.iter().all(|id| outcome.routes.contains_key(id))
+    });
+    let model = if review_model.is_empty() {
+        project.settings.model.clone()
+    } else {
+        review_model.to_owned()
+    };
+    for id in &outcome.deferred {
+        let prompt = review_prompt(project, *id, review_model).unwrap_or_default();
+        project.review_session.record(qa::session::UnitResult {
+            ids: vec![*id],
+            prompt: qa::session::signature(&prompt),
+            model: model.clone(),
+            audit: vec![qa::ai::ReviewAudit {
+                ids: vec![*id],
+                stage: "review".into(),
+                code: "invalid_response".into(),
+            }],
+            pending: vec![*id],
+            succeeded: false,
+            suggestions: vec![],
+        });
+    }
+}
+
 fn migrate_v10_project(project: &mut Project) {
     let settings = &mut project.settings.advanced;
     if settings.review_v10 && !settings.review_v11 && settings.v11.quality == 0 {
@@ -1621,6 +1653,7 @@ impl Studio {
                                 eprintln!("SMOKE_GLOSSARY_ERROR {e}");
                             }
                             this.flow.log("字庫尚未完成");
+                            // stop: 名詞整理沒完成，缺詞表會讓全片譯名不一致
                             this.flow.error_station = Some(1);
                             this.flow.error = Some(e.clone());
                             this.status = e;
@@ -1672,6 +1705,7 @@ impl Studio {
             let mut skipped_v11 = std::collections::HashSet::new();
             let mut reviewed_semantic_units = excluded_units.clone();
             let mut counts_need_reconcile = false;
+            let mut review_stale = false;
             let mut failed_repair_ids = Vec::new();
             let repairing = repair_targets.is_some();
             #[cfg(test)]
@@ -1844,9 +1878,11 @@ impl Studio {
                                     );
                                 }
                                 if outcome.counts.failed > 0 {
+                                    // stop: 模型服務中斷或大量失敗，程式無法自行修復服務
                                     this.job_error = true;
+                                    this.flow.message_open = true;
                                     this.flow.error_station = Some(3);
-                                    this.flow.error = Some("部分字幕審校失敗，請重新審校".into());
+                                    this.flow.error = Some("模型服務沒有正常回應，或太多句審不出來。請檢查服務後接續審校".into());
                                 }
                                 if !job.cancel.load(Ordering::Relaxed)
                                     && serde_json::to_vec(&cues).ok()
@@ -1858,6 +1894,17 @@ impl Studio {
                                     this.project.smart_checkpoint = if outcome.counts.failed > 0 && outcome.counts.completed > 0 && job.mode.lock().is_ok_and(|current| *current == mode) {
                                         subtitle_crew::smart_checkpoint::Checkpoint::new(&cues, &checkpoint_config, mode, outcome.clone()).and_then(|saved| serde_json::to_value(saved).ok())
                                     } else { None };
+                                    record_deferred_reviews(&mut this.project, &outcome, &this.review_model);
+                                    if !outcome.deferred.is_empty() {
+                                        this.flow.log(format!(
+                                            "模型審不出 {} 句，已保留譯文並標記，留到終審確認 · 字幕 {:?}",
+                                            outcome.deferred.len(), outcome.deferred
+                                        ));
+                                        #[cfg(test)]
+                                        if smoke_endpoint().is_some() {
+                                            eprintln!("SMOKE_REVIEW_DEFERRED ids={:?}", outcome.deferred);
+                                        }
+                                    }
                                     this.revision += 1;
                                     if outcome.counts.failed == 0
                                         && outcome.counts.completed == outcome.counts.total
@@ -1936,10 +1983,18 @@ impl Studio {
                                         }
                                     }
                                 } else {
-                                    this.status = "字幕已變更，智慧審校結果未套用".into();
-                                    this.job_error = true;
-                                    this.flow.error_station = Some(3);
-                                    this.flow.error = Some(this.status.clone());
+                                    review_stale = true;
+                                    this.flow.log("審校途中改過字幕或設定，自動補審受影響的句子");
+                                    #[cfg(test)]
+                                    if smoke_endpoint().is_some() {
+                                        eprintln!("SMOKE_REVIEW_STALE");
+                                    }
+                                }
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    for reason in gui_flow::unreviewed_reasons(&this.project) {
+                                        eprintln!("SMOKE_REVIEW_REASON {reason}");
+                                    }
                                 }
                             }
                             engine::TranslationEvent::Applied(id) => {
@@ -2050,6 +2105,7 @@ impl Studio {
                                     failed_repair_ids.extend(ids);
                                     return;
                                 }
+                                // stop: 補譯次數已用完，或服務、憑證、額度有問題
                                 this.flow.log(format!("翻譯未完成 · 字幕 {ids:?}"));
                                 this.job_error = true;
                                 this.flow.error_station = Some(if this.flow.reviewing || review_only { 3 } else { 2 });
@@ -2104,6 +2160,7 @@ impl Studio {
                                         && !result.v11.error.is_empty()
                                     {
                                         this.flow.error_station = Some(if this.flow.reviewing || review_only { 3 } else { 2 });
+                                        // stop: 舊版故事審校中斷，結果不完整
                                         this.flow.error = Some(result.v11.error.clone());
                                         this.job_error = true;
                                     }
@@ -2182,6 +2239,10 @@ impl Studio {
                                     this.flow.review_restart_needed = false;
                                     this.project.review_session.needs_resume = false;
                                 }
+                                if review_stale && !stopped {
+                                    this.flow.review_restart_needed = true;
+                                    this.project.review_session.needs_resume = true;
+                                }
                                 this.flow.translating = None;
                                 this.flow.reviewing = false;
                                 this.job_mode = None;
@@ -2220,7 +2281,7 @@ impl Studio {
                                     }
                                     .into();
                                 }
-                                let restart_review = !review_only
+                                let restart_review = (!review_only || review_stale)
                                     && this.project.repair_ids.is_empty()
                                     && !stopped
                                     && !this.job_error
@@ -2353,6 +2414,7 @@ impl Studio {
                                     .into();
                                     this.revision += 1;
                                 } else {
+                                    // stop: 舊版審校途中改過內容，舊結果不可套用
                                     this.status = "審校結果已過期，未套用".into();
                                     this.job_error = true;
                                     this.flow.error_station = Some(3);
@@ -2408,6 +2470,7 @@ impl Studio {
                                     });
                                     this.revision += 1;
                                 }
+                                // stop: 舊版審校失敗，需確認服務或改用智慧審校
                                 this.job_error = true;
                                 this.flow.log("這組審校失敗");
                                 this.flow.failed += 1;
@@ -5716,6 +5779,49 @@ mod gui_tests {
         migrate_v10_project(&mut story);
         assert_eq!(story.settings.advanced.v11.quality, 1);
         assert!(!story.review_session.needs_resume);
+    }
+
+    #[test]
+    fn deferred_review_stays_flagged_until_a_later_review_succeeds() {
+        let mut project = new_gui_project();
+        project.cues = (1..=2)
+            .map(|id| Cue {
+                id,
+                start_ms: id as u64 * 4000,
+                end_ms: id as u64 * 4000 + 3000,
+                original: "Hello.".into(),
+                translation: "你好。".into(),
+                ..Default::default()
+            })
+            .collect();
+        let mut outcome = subtitle_crew::smart::Outcome {
+            deferred: vec![2],
+            ..Default::default()
+        };
+        outcome.routes.insert(1, "low".into());
+        record_deferred_reviews(&mut project, &outcome, "");
+        let flagged = |project: &Project| {
+            subtitle_crew::final_review::assess_preview(&project.cues, project, None)
+                .unwrap()
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "review_failed")
+                .map(|finding| finding.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flagged(&project), vec![2]);
+        assert!(gui_review::issue_ids(
+            &project,
+            &qa::Report::default(),
+            &[],
+            &Default::default(),
+            ""
+        )
+        .contains(&2));
+        outcome.routes.insert(2, "low".into());
+        outcome.deferred.clear();
+        record_deferred_reviews(&mut project, &outcome, "");
+        assert!(flagged(&project).is_empty());
     }
 
     #[test]

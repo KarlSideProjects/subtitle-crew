@@ -1642,6 +1642,26 @@ pub fn start_smart_resume(
                 previous.counts.editing_done += new.counts.editing_done;
                 previous.counts.voting_total += new.counts.voting_total;
                 previous.counts.voting_done += new.counts.voting_done;
+                previous.counts.total = total - duplicates.len();
+                previous.counts.completed = previous.routes.len();
+                previous.counts.failed = previous
+                    .counts
+                    .total
+                    .saturating_sub(previous.counts.completed);
+                recount_smart_risks(&mut previous);
+                retry_failed_reviews(
+                    &mut previous,
+                    &targets,
+                    duplicates.len(),
+                    &snapshot,
+                    &config,
+                    &worker_cancel,
+                    &mut meter,
+                    &sender,
+                    &|outcome| {
+                        emit_smart_checkpoint(&sender, &checkpoint_cues, &checkpoint, outcome)
+                    },
+                );
                 crate::smart_cache::expand(&mut previous, &snapshot, &config, &duplicates);
                 previous.counts.total = total;
                 previous.counts.completed = previous.routes.len();
@@ -1651,8 +1671,18 @@ pub fn start_smart_resume(
                 previous.counts.low_done = previous.counts.low;
                 previous.counts.medium_done = previous.counts.medium;
                 previous.counts.high_done = previous.counts.high;
-                let _sent = sender.send(TranslationEvent::SmartProgress(previous.counts.clone()));
-                let _sent = sender.send(TranslationEvent::SmartOutcome(snapshot, previous));
+                defer_failed_reviews(
+                    &mut previous,
+                    &snapshot,
+                    &config,
+                    &worker_cancel,
+                    &mut meter,
+                );
+                if !worker_cancel.load(Ordering::Relaxed) {
+                    let _sent =
+                        sender.send(TranslationEvent::SmartProgress(previous.counts.clone()));
+                    let _sent = sender.send(TranslationEvent::SmartOutcome(snapshot, previous));
+                }
             }
             Err(error) if !worker_cancel.load(Ordering::Relaxed) => {
                 diagnose(&sender, &[], "smart_review", 1, &error, false);
@@ -2493,107 +2523,22 @@ review_v7"
                 emit_smart_checkpoint(&sender, &checkpoint_cues, &checkpoint, &combined);
             }
             let result = result.map(|mut outcome| {
-                let mut failed: Vec<_> = targets
-                    .iter()
-                    .copied()
-                    .filter(|id| !outcome.routes.contains_key(id))
-                    .collect();
-                failed.sort_unstable();
-                for id in failed {
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    for final_attempt in [false, true] {
-                        if worker_cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let before = outcome.counts.clone();
-                        let mut last_retry = crate::smart::Progress::default();
-                        let retry_call = if final_attempt {
-                            crate::smart::review_failed_one_final_meter
-                        } else {
-                            crate::smart::review_failed_one_meter
-                        };
-                        let retried = retry_call(
-                            &snapshot,
-                            id,
-                            &config,
-                            &worker_cancel,
-                            |batch: &crate::smart::Progress| {
-                                last_retry = batch.clone();
-                                let mut current = before.clone();
-                                current.total += duplicates.len();
-                                current.editing_active = batch.editing_active;
-                                current.voting_active = batch.voting_active;
-                                current.editing_total += batch.editing_total;
-                                current.editing_done += batch.editing_done;
-                                current.voting_total += batch.voting_total;
-                                current.voting_done += batch.voting_done;
-                                let _sent =
-                                    sender.send(TranslationEvent::SmartProgress(current.clone()));
-                                for (stage, done, total, active) in [
-                                    (
-                                        SmartStage::Editing,
-                                        current.editing_done,
-                                        current.editing_total,
-                                        current.editing_active,
-                                    ),
-                                    (
-                                        SmartStage::Voting,
-                                        current.voting_done,
-                                        current.voting_total,
-                                        current.voting_active,
-                                    ),
-                                ] {
-                                    if total > 0 {
-                                        let _sent = sender.send(TranslationEvent::SmartStage {
-                                            stage,
-                                            done,
-                                            total,
-                                            active,
-                                        });
-                                    }
-                                }
-                            },
-                            &mut meter,
-                        );
-                        outcome.counts.editing_total += last_retry.editing_total;
-                        outcome.counts.editing_done += last_retry.editing_done;
-                        outcome.counts.voting_total += last_retry.voting_total;
-                        outcome.counts.voting_done += last_retry.voting_done;
-                        let Ok(mut retried) = retried else {
-                            continue;
-                        };
-                        for diagnostic in retried.diagnostics.drain(..) {
-                            let _ = sender.send(TranslationEvent::FailureDiagnostic(diagnostic));
-                        }
-                        if retried.counts.completed != 1
-                            || retried.counts.failed != 0
-                            || !retried.routes.contains_key(&id)
-                        {
-                            continue;
-                        }
-                        outcome.counts.failed = outcome.counts.failed.saturating_sub(1);
-                        outcome.counts.completed += 1;
-                        outcome.counts.low_done += retried.counts.low_done;
-                        outcome.counts.medium_done += retried.counts.medium_done;
-                        outcome.counts.high_done += retried.counts.high_done;
-                        outcome.counts.proposed += retried.counts.proposed;
-                        outcome.routes.extend(retried.routes);
-                        outcome.prechecks.extend(retried.prechecks);
-                        outcome.proposals.extend(retried.proposals);
-                        if !worker_cancel.load(Ordering::Relaxed) {
-                            emit_smart_checkpoint(&sender, &checkpoint_cues, &checkpoint, &outcome);
-                        }
-                        recount_smart_risks(&mut outcome);
-                        let mut current = outcome.counts.clone();
-                        current.total += duplicates.len();
-                        let _sent = sender.send(TranslationEvent::SmartProgress(current));
-                        break;
-                    }
-                }
+                retry_failed_reviews(
+                    &mut outcome,
+                    &targets,
+                    duplicates.len(),
+                    &snapshot,
+                    &config,
+                    &worker_cancel,
+                    &mut meter,
+                    &sender,
+                    &|outcome| {
+                        emit_smart_checkpoint(&sender, &checkpoint_cues, &checkpoint, outcome)
+                    },
+                );
                 recount_smart_risks(&mut outcome);
                 crate::smart_cache::expand(&mut outcome, &snapshot, &config, &duplicates);
+                defer_failed_reviews(&mut outcome, &snapshot, &config, &worker_cancel, &mut meter);
                 let _sent = sender.send(TranslationEvent::SmartProgress(outcome.counts.clone()));
                 outcome
             });
@@ -2653,6 +2598,158 @@ review_v7"
         cancel,
         events,
     }
+}
+
+/// 整批審校後，逐句用單一目標的問法補審失敗句，最多兩次。
+#[allow(clippy::too_many_arguments)]
+fn retry_failed_reviews(
+    outcome: &mut crate::smart::Outcome,
+    targets: &std::collections::HashSet<usize>,
+    duplicates: usize,
+    snapshot: &[Cue],
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    meter: &mut Meter,
+    sender: &mpsc::Sender<TranslationEvent>,
+    checkpoint: &dyn Fn(&crate::smart::Outcome),
+) {
+    let mut failed: Vec<_> = targets
+        .iter()
+        .copied()
+        .filter(|id| !outcome.routes.contains_key(id))
+        .collect();
+    failed.sort_unstable();
+    for id in failed {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for final_attempt in [false, true] {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let before = outcome.counts.clone();
+            let mut last_retry = crate::smart::Progress::default();
+            let retry_call = if final_attempt {
+                crate::smart::review_failed_one_final_meter
+            } else {
+                crate::smart::review_failed_one_meter
+            };
+            let retried = retry_call(
+                snapshot,
+                id,
+                config,
+                cancel,
+                |batch: &crate::smart::Progress| {
+                    last_retry = batch.clone();
+                    let mut current = before.clone();
+                    current.total += duplicates;
+                    current.editing_active = batch.editing_active;
+                    current.voting_active = batch.voting_active;
+                    current.editing_total += batch.editing_total;
+                    current.editing_done += batch.editing_done;
+                    current.voting_total += batch.voting_total;
+                    current.voting_done += batch.voting_done;
+                    let _sent = sender.send(TranslationEvent::SmartProgress(current.clone()));
+                    for (stage, done, total, active) in [
+                        (
+                            SmartStage::Editing,
+                            current.editing_done,
+                            current.editing_total,
+                            current.editing_active,
+                        ),
+                        (
+                            SmartStage::Voting,
+                            current.voting_done,
+                            current.voting_total,
+                            current.voting_active,
+                        ),
+                    ] {
+                        if total > 0 {
+                            let _sent = sender.send(TranslationEvent::SmartStage {
+                                stage,
+                                done,
+                                total,
+                                active,
+                            });
+                        }
+                    }
+                },
+                meter,
+            );
+            outcome.counts.editing_total += last_retry.editing_total;
+            outcome.counts.editing_done += last_retry.editing_done;
+            outcome.counts.voting_total += last_retry.voting_total;
+            outcome.counts.voting_done += last_retry.voting_done;
+            let Ok(mut retried) = retried else {
+                continue;
+            };
+            for diagnostic in retried.diagnostics.drain(..) {
+                let _ = sender.send(TranslationEvent::FailureDiagnostic(diagnostic));
+            }
+            if retried.counts.completed != 1
+                || retried.counts.failed != 0
+                || !retried.routes.contains_key(&id)
+            {
+                continue;
+            }
+            outcome.counts.failed = outcome.counts.failed.saturating_sub(1);
+            outcome.counts.completed += 1;
+            outcome.counts.low_done += retried.counts.low_done;
+            outcome.counts.medium_done += retried.counts.medium_done;
+            outcome.counts.high_done += retried.counts.high_done;
+            outcome.counts.proposed += retried.counts.proposed;
+            outcome.routes.extend(retried.routes);
+            outcome.prechecks.extend(retried.prechecks);
+            outcome.proposals.extend(retried.proposals);
+            if !cancel.load(Ordering::Relaxed) {
+                checkpoint(outcome);
+            }
+            recount_smart_risks(outcome);
+            let mut current = outcome.counts.clone();
+            current.total += duplicates;
+            let _sent = sender.send(TranslationEvent::SmartProgress(current));
+            break;
+        }
+    }
+}
+
+/// 補審後仍失敗的少數句子交給集中終審，不攔下整片。
+/// 服務沒回應、額度用完或失敗超過 5% 時不移交，因為那不是個別句子的問題。
+fn defer_failed_reviews(
+    outcome: &mut crate::smart::Outcome,
+    snapshot: &[Cue],
+    config: &TranslationConfig,
+    cancel: &AtomicBool,
+    meter: &mut Meter,
+) {
+    let failed: Vec<_> = snapshot
+        .iter()
+        .filter(|cue| {
+            !cue.locked
+                && !cue.translation.trim().is_empty()
+                && !outcome.routes.contains_key(&cue.id)
+        })
+        .map(|cue| cue.id)
+        .collect();
+    if failed.is_empty()
+        || failed.len() > (outcome.counts.total / 20).max(1)
+        || cancel.load(Ordering::Relaxed)
+        || request_with_default_off(
+            config,
+            meter,
+            &config.endpoint,
+            &config.model,
+            &config.key,
+            "只回 OK。",
+            true,
+        )
+        .is_err()
+    {
+        return;
+    }
+    outcome.counts.completed += outcome.counts.failed;
+    outcome.counts.failed = 0;
+    outcome.deferred = failed;
 }
 
 fn recount_smart_risks(outcome: &mut crate::smart::Outcome) {
@@ -4544,6 +4641,224 @@ echo "INFO: Translation status: completed ($count/$count lines translated)"
                 assert!(!events
                     .iter()
                     .any(|e| matches!(e, TranslationEvent::SmartProgress(_))));
+            }
+        }
+    }
+
+    /// 啟動合成模型服務。回傳 None 代表不回覆就斷線。
+    fn review_server(
+        reply: impl Fn(&str) -> Option<(&'static str, String)> + Send + 'static,
+    ) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                let body: serde_json::Value = loop {
+                    let n = stream.read(&mut buffer).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+                        if let Ok(body) = serde_json::from_slice(&bytes[end + 4..]) {
+                            break body;
+                        }
+                    }
+                };
+                let prompt = body["messages"][0]["content"].as_str().unwrap();
+                let Some((status, content)) = reply(prompt) else {
+                    continue;
+                };
+                let body =
+                    serde_json::json!({"choices":[{"message":{"content":content}}]}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        endpoint
+    }
+
+    fn review_rows(prompt: &str) -> Vec<serde_json::Value> {
+        serde_json::Deserializer::from_str(prompt.rsplit_once("字幕：").unwrap().1)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    /// 審三句合成字幕。續跑時第一句已審完。
+    fn run_smart_review(
+        endpoint: String,
+        resume: bool,
+    ) -> (crate::smart::Outcome, Vec<TranslationEvent>) {
+        let cues: Vec<_> = (1..=3)
+            .map(|id| Cue {
+                id,
+                start_ms: id as u64 * 4000,
+                end_ms: id as u64 * 4000 + 3000,
+                original: format!("Source {id}."),
+                translation: format!("譯文{id}。"),
+                ..Default::default()
+            })
+            .collect();
+        let project = Arc::new(Mutex::new(Project {
+            cues: cues.clone(),
+            ..Default::default()
+        }));
+        let mut config = tuning_config(endpoint, Default::default());
+        config.limits.review_v11 = true;
+        config.limits.smart_concurrency = 1;
+        let job = if resume {
+            let mut previous = crate::smart::Outcome::default();
+            previous.routes.insert(1, "low".into());
+            start_smart_resume(project.clone(), config, Mode::Standard, previous)
+        } else {
+            start_review(project.clone(), config, Mode::Standard)
+        };
+        let events: Vec<_> = job.events.iter().collect();
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                TranslationEvent::SmartOutcome(_, outcome) => Some(outcome.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&project.lock().unwrap().cues).unwrap(),
+            serde_json::to_value(&cues).unwrap()
+        );
+        assert_eq!(outcome.counts.total, 3);
+        assert_eq!(outcome.counts.completed + outcome.counts.failed, 3);
+        (outcome, events)
+    }
+
+    #[test]
+    fn stubborn_review_failure_is_handed_to_final_review_only_when_service_works() {
+        // (續跑, 服務探測成功, 模型審不出的字幕, 應留給終審的字幕)
+        for (resume, alive, broken, expected) in [
+            (false, true, vec![2], vec![2]),
+            (true, true, vec![2], vec![2]),
+            (false, false, vec![2], vec![]),
+            (true, false, vec![2], vec![]),
+            (false, true, vec![1, 2], vec![]),
+        ] {
+            let failing = broken.clone();
+            let endpoint = review_server(move |prompt| {
+                if !prompt.contains("字幕：") {
+                    let status = if alive {
+                        "200 OK"
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    return Some((status, "OK".into()));
+                }
+                let risks: Vec<_> = review_rows(prompt)
+                    .iter()
+                    .filter(|row| !failing.contains(&(row["id"].as_u64().unwrap() as usize)))
+                    .map(|row| serde_json::json!({"id":row["id"],"risk":"low"}))
+                    .collect();
+                Some(("200 OK", serde_json::json!(risks).to_string()))
+            });
+            let (outcome, _) = run_smart_review(endpoint, resume);
+            assert_eq!(outcome.deferred, expected, "{resume} {alive} {broken:?}");
+            assert_eq!(
+                outcome.counts.failed,
+                if expected.is_empty() { broken.len() } else { 0 }
+            );
+            assert!(broken.iter().all(|id| !outcome.routes.contains_key(id)));
+        }
+    }
+
+    #[test]
+    fn smart_failure_matrix() {
+        use crate::diagnostics::{Reason, Stage};
+        // (第 2 句的風險, 失敗的步驟)
+        for (risk, stage) in [
+            ("medium", Stage::SmartScreening),
+            ("medium", Stage::SmartEditing),
+            ("high", Stage::SmartEditing),
+            ("medium", Stage::SmartVoting),
+            ("high", Stage::SmartVoting),
+        ] {
+            for (failure, reason) in [
+                (Some(("200 OK", "無法判斷")), Reason::Format),
+                (Some(("500 Internal Server Error", "")), Reason::Service),
+                (None, Reason::Service),
+            ] {
+                for resume in [false, true] {
+                    let endpoint = review_server(move |prompt| {
+                        let ok = |value: serde_json::Value| Some(("200 OK", value.to_string()));
+                        let failed = failure.map(|(status, text)| (status, text.to_owned()));
+                        if prompt.starts_with(crate::smart::GUIDE_COMPARE) {
+                            assert_eq!(stage, Stage::SmartVoting);
+                            return failed;
+                        }
+                        if prompt.starts_with(crate::smart::GUIDE_SINGLE) {
+                            return if stage == Stage::SmartEditing {
+                                failed
+                            } else {
+                                ok(serde_json::json!({"id":2,"translation":"改過的譯文2。"}))
+                            };
+                        }
+                        if !prompt.contains("字幕：") {
+                            return Some(("200 OK", "OK".into()));
+                        }
+                        let rows = review_rows(prompt);
+                        let screening = prompt.contains(crate::smart::GUIDE_RISK)
+                            || prompt.contains(crate::smart::GUIDE_FINAL_RISK);
+                        let hit = rows.iter().any(|row| row["id"] == 2);
+                        // 整批請求只漏掉第 2 句，其餘照常；單句請求才整個失敗。
+                        let broken = stage
+                            == if screening {
+                                Stage::SmartScreening
+                            } else {
+                                Stage::SmartEditing
+                            };
+                        if broken && hit && rows.len() == 1 {
+                            return failed;
+                        }
+                        ok(rows
+                            .iter()
+                            .filter(|row| !broken || row["id"] != 2)
+                            .map(|row| {
+                                let id = &row["id"];
+                                if screening {
+                                    let risk = if *id == 2 { risk } else { "low" };
+                                    serde_json::json!({"id":id,"risk":risk})
+                                } else if *id == 2 {
+                                    serde_json::json!({"id":id,"translation":"改過的譯文2。"})
+                                } else {
+                                    serde_json::json!({"id":id,"translation":row["translation"]})
+                                }
+                            })
+                            .collect())
+                    });
+                    let label = format!("{risk} {stage:?} {failure:?} resume={resume}");
+                    let (outcome, events) = run_smart_review(endpoint, resume);
+                    assert_eq!(outcome.deferred, [2], "{label}");
+                    assert_eq!(outcome.counts.failed, 0, "{label}");
+                    assert!(!outcome.routes.contains_key(&2), "{label}");
+                    assert!(outcome.proposals.iter().all(|p| p.id != 2), "{label}");
+                    let diagnostics: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            TranslationEvent::FailureDiagnostic(d) if d.cue_id == Some(2) => {
+                                Some(d)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // 整批、單句、換問法都試過才放棄。
+                    assert!(diagnostics.len() >= 3, "{label}");
+                    assert!(diagnostics.iter().all(|d| d.stage == stage), "{label}");
+                    assert_eq!(diagnostics.last().unwrap().reason, reason, "{label}");
+                }
             }
         }
     }

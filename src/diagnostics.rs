@@ -120,12 +120,8 @@ impl FailureDiagnostic {
             next_action,
         }
     }
-    /// 用固定文字顯示當時的狀況，不包含模型回覆或使用者資料。
-    pub fn display_history(&self) -> String {
-        let cue = self
-            .cue_id
-            .map_or_else(|| "整體工作".to_owned(), |id| format!("字幕 #{id}"));
-        let stage = match self.stage {
+    fn stage_name(&self) -> &'static str {
+        match self.stage {
             Stage::Translation => "初譯與補譯",
             Stage::Story => "故事分析",
             Stage::Review => "審校",
@@ -134,8 +130,11 @@ impl FailureDiagnostic {
             Stage::SmartScreening => "智慧審校分流",
             Stage::SmartEditing => "智慧審校修訂",
             Stage::SmartVoting => "智慧審校比較",
-        };
-        let reason = match self.reason {
+        }
+    }
+
+    fn reason_name(&self) -> &'static str {
+        match self.reason {
             Reason::Cancelled => "工作已停止",
             Reason::Language => "譯文未通過語言或詞語檢查",
             Reason::Format => "模型回覆格式不符合要求",
@@ -143,7 +142,20 @@ impl FailureDiagnostic {
             Reason::Quota => "用量已達限制或無法確認",
             Reason::Service => "無法正常連接或使用服務",
             Reason::Unknown => "無法判定原因",
-        };
+        }
+    }
+
+    /// 說明失敗在哪一步、為什麼，不包含模型回覆或使用者資料。
+    pub fn cause(&self) -> String {
+        format!("{}：{}", self.stage_name(), self.reason_name())
+    }
+
+    /// 用固定文字顯示當時的狀況，不包含模型回覆或使用者資料。
+    pub fn display_history(&self) -> String {
+        let cue = self
+            .cue_id
+            .map_or_else(|| "整體工作".to_owned(), |id| format!("字幕 #{id}"));
+        let (stage, reason) = (self.stage_name(), self.reason_name());
         let action = match self.next_action {
             NextAction::Retry => "系統安排重試",
             NextAction::Resume => "可重新開始工作",
