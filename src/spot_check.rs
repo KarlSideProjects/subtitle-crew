@@ -33,6 +33,20 @@ impl Doubt {
             _ => "語意可能有誤",
         }
     }
+
+    /// 理由只談語氣或用詞風格。
+    // shortcut: 靠理由的用字判斷，只決定排在哪裡，若評讀改回傳語氣類別就改用那個類別。
+    fn is_tone(&self) -> bool {
+        let says = |words: &[&str]| words.iter().any(|word| self.note.contains(word));
+        ["meaning", "ambiguity", "term"].contains(&self.category.as_str())
+            && says(&["語氣", "口語", "語域", "語感"])
+            && !says(&["相反", "方向", "矛盾", "不通", "偏離", "漏", "遺失", "未譯"])
+    }
+}
+
+/// 每個理由都只談語氣才算，夾帶其他問題就照常列出。
+pub fn only_tone(doubts: &[Doubt]) -> bool {
+    !doubts.is_empty() && doubts.iter().all(Doubt::is_tone)
 }
 
 /// 只對當時讀過的文字有效，改過字就不算讀過。
@@ -266,6 +280,27 @@ mod tests {
         assert_eq!(found[&2].verdict, Verdict::Unread);
         assert_eq!(found[&3].verdict, Verdict::Clear);
         assert!(read(&batch, &[], |_| Err("斷線".into())).is_err());
+    }
+
+    #[test]
+    fn only_remarks_about_tone_are_set_aside() {
+        let doubt = |category: &str, note: &str| Doubt {
+            category: category.into(),
+            note: note.into(),
+        };
+        let tone = doubt("meaning", "語氣偏軟，可更口語");
+        assert!(only_tone(std::slice::from_ref(&tone)));
+        for other in [
+            doubt("meaning", "動作者弄錯"),
+            doubt("meaning", "條件相反，語氣也不同"),
+            doubt("meaning", "語氣詞譯得不通"),
+            doubt("omission", "漏了反問語氣"),
+            doubt("person", "語氣像對另一人說"),
+        ] {
+            assert!(!only_tone(std::slice::from_ref(&other)), "{}", other.note);
+            assert!(!only_tone(&[tone.clone(), other]));
+        }
+        assert!(!only_tone(&[]));
     }
 
     #[test]

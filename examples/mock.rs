@@ -374,7 +374,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     )
 }
 
-/// 獨立評讀：只把最後一句合成字幕標成可疑。
+/// 獨立評讀：最後一句標成可疑，第一句只挑語氣。
 fn critic_response(prompt: &str) -> Option<String> {
     let (head, rows) = prompt.rsplit_once("\n字幕資料：")?;
     let (_, targets) = head.rsplit_once("目標：")?;
@@ -383,10 +383,17 @@ fn critic_response(prompt: &str) -> Option<String> {
     let issues: Vec<_> = rows
         .iter()
         .filter(|row| ids.contains(&row["id"]))
-        .filter(|row| row["原文"].as_str().is_some_and(|text| text.contains("final synthetic")))
         .filter_map(|row| {
+            let original = row["原文"].as_str()?;
+            let (quote, note) = if original.contains("final synthetic") {
+                ("final", "模擬疑點，請對照原文")
+            } else if original.contains("first synthetic") {
+                ("first", "模擬疑點，語氣偏軟")
+            } else {
+                return None;
+            };
             let target: String = row["譯文"].as_str()?.chars().take(4).collect();
-            Some(json!({"id":row["id"],"category":"meaning","source_quote":"final","target_quote":target,"note":"模擬疑點，請對照原文"}))
+            Some(json!({"id":row["id"],"category":"meaning","source_quote":quote,"target_quote":target,"note":note}))
         })
         .collect();
     Some(json!({"covered":ids,"issues":issues}).to_string())

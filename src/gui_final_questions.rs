@@ -25,6 +25,8 @@ pub(super) struct Asked {
     ai: Vec<Suggestion>,
     pub(super) label: String,
     pub(super) detail: String,
+    /// 抽查理由只談語氣，收在清單最下面。
+    tone: bool,
 }
 
 /// 最近一次審校提出、使用者還沒決定的譯法。
@@ -49,17 +51,24 @@ fn undecided<'a>(project: &'a Project, cue: &Cue) -> Option<&'a Suggestion> {
 
 impl Asked {
     fn spot(cue: &Cue, doubts: &[Doubt]) -> Self {
+        let tone = spot_check::only_tone(doubts);
         Self {
             key: String::new(),
             before: cue.translation.clone(),
             custom: None,
             ai: Vec::new(),
-            label: doubts.first().map_or("可能有誤", Doubt::label).into(),
+            label: if tone {
+                "語氣或用詞"
+            } else {
+                doubts.first().map_or("可能有誤", Doubt::label)
+            }
+            .into(),
             detail: doubts
                 .iter()
                 .map(|doubt| format!("AI 的理由　{}", doubt.note))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            tone,
         }
     }
 
@@ -144,6 +153,7 @@ impl Asked {
             ai,
             label,
             detail: detail.join("\n"),
+            tone: false,
         }
     }
 
@@ -224,6 +234,7 @@ impl FinalReview {
     /// 重整抽查題目。選過或改過的留在原位，變成必看的就讓給「想請你看」。
     pub(super) fn collect_spots(&mut self, project: &Project) {
         self.spots.clear();
+        let mut tones = Vec::new();
         for row in &mut self.rows {
             row.spotted = false;
             let (cue, shown) = (&project.cues[row.index], &self.rendered[row.index]);
@@ -242,7 +253,16 @@ impl FinalReview {
                 asked.insert(cue.id, Asked::spot(cue, doubts));
             }
             row.spotted = true;
-            self.spots.push(vec![row.index]);
+            if asked[&cue.id].tone {
+                tones.push(vec![row.index]);
+            } else {
+                self.spots.push(vec![row.index]);
+            }
+        }
+        self.spot_main = self.spots.len();
+        self.spot_tones = tones.len();
+        if self.browser.tones_open {
+            self.spots.append(&mut tones);
         }
         self.count_spots(project);
     }
@@ -562,7 +582,8 @@ impl Studio {
             review
                 .deck()
                 .iter()
-                .filter(|q| q[0] > index)
+                .skip_while(|q| !q.contains(&index))
+                .skip(1)
                 .find(open)
                 .or_else(|| review.deck().iter().find(open))
                 .map(|q| q[0])
@@ -826,7 +847,12 @@ impl Studio {
     pub(super) fn question_page(&self, review: &FinalReview, cx: &mut Context<Self>) -> Div {
         let spot = review.browser.filter == CueFilter::Spot;
         let deck = review.deck();
-        let asked: usize = deck.iter().map(Vec::len).sum();
+        // 抽查的句數只算主要清單，不因展開語氣類而變動。
+        let asked: usize = if spot {
+            review.spot_main
+        } else {
+            deck.iter().map(Vec::len).sum()
+        };
         let open = if spot {
             review.spot_open_count()
         } else {
@@ -875,7 +901,7 @@ impl Studio {
         let help = if spot {
             "選看，不影響匯出。AI 也可能多疑，沒問題就不用動。".to_owned()
         } else if asked == 0 {
-            if review.spots.is_empty() {
+            if review.spot_main == 0 {
                 "可以直接匯出。想再看一遍，按上方的「全部字幕」。".to_owned()
             } else {
                 "可以直接匯出。想多看幾句，按上方的「優先抽查」。".to_owned()
@@ -908,15 +934,18 @@ impl Studio {
                             .child(title),
                     )
                     .child(review_caption(help))
-                    .when(open > 0, |header| {
-                        header.child(
-                            div()
-                                .ml_auto()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("P 確認綠色 · ←／→ 換題"),
-                        )
-                    })
+                    .when(
+                        deck.iter().any(|question| !review.answered(question)),
+                        |header| {
+                            header.child(
+                                div()
+                                    .ml_auto()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("P 確認綠色 · ←／→ 換題"),
+                            )
+                        },
+                    )
                     .when(names > 0, |header| {
                         header.child(
                             div()
@@ -938,9 +967,28 @@ impl Studio {
                     .flex_col()
                     .children(
                         deck.iter()
+                            .enumerate()
                             .skip(page * QUESTIONS_PER_PAGE)
                             .take(QUESTIONS_PER_PAGE)
-                            .map(|question| self.question_card(review, question, cx)),
+                            .map(|(at, question)| {
+                                let card = self.question_card(review, question, cx);
+                                // 和第一張卡片放在同一格，捲動位置才對得上題號。
+                                if spot && at == review.spot_main {
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(self.tone_bar(review, cx))
+                                        .child(card)
+                                        .into_any_element()
+                                } else {
+                                    card.into_any_element()
+                                }
+                            }),
+                    )
+                    .when(
+                        spot && !review.browser.tones_open
+                            && review.spot_tones > 0
+                            && page + 1 == pages,
+                        |list| list.child(self.tone_bar(review, cx)),
                     ),
             )
             .when(pages > 1, |card| {

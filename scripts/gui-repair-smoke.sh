@@ -93,6 +93,13 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_SPOT_STARTED 3' 2
         wait_event 'SMOKE_SPOT_DONE 1'
         screenshot 1200x760 spot-found
+        # 只挑語氣的預設收合，展開接在最後，換題照畫面順序走。
+        click 1140 493
+        wait_event 'SMOKE_SPOT_TONES true 2'
+        wait_event 'SMOKE_FINAL_CUE 1'
+        screenshot 1200x760 spot-tones
+        click 1140 433
+        wait_event 'SMOKE_SPOT_TONES false 1'
         gui_resize 980 660
         screenshot 980x660 spot-found-small
         click 65 153

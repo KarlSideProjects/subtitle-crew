@@ -80,7 +80,7 @@ impl FinalReview {
     }
 
     pub(super) fn spot_open_count(&self) -> usize {
-        self.spots
+        self.spots[..self.spot_main]
             .iter()
             .filter(|question| !self.answered(question))
             .count()
@@ -294,7 +294,7 @@ impl Studio {
                     review.spot_run = None;
                     #[cfg(test)]
                     if smoke_endpoint().is_some() {
-                        eprintln!("SMOKE_SPOT_DONE {}", review.spots.len());
+                        eprintln!("SMOKE_SPOT_DONE {}", review.spot_main);
                     }
                     cx.notify();
                 }
@@ -317,6 +317,65 @@ impl Studio {
             }
         }
         cx.notify();
+    }
+
+    /// 展開就跳到第一句語氣類，收合就回到主要清單。
+    fn toggle_tones(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = &mut self.final_review else {
+            return;
+        };
+        let open = !review.browser.tones_open;
+        review.browser.tones_open = open;
+        review.collect_spots(&self.project);
+        #[cfg(test)]
+        if smoke_endpoint().is_some() {
+            eprintln!("SMOKE_SPOT_TONES {open} {}", review.spots.len());
+        }
+        let next = if open {
+            review.spots.get(review.spot_main)
+        } else if review.question_of(self.selected).is_none() {
+            review.spots.last()
+        } else {
+            None
+        }
+        .map(|question| question[0]);
+        if let Some(index) = next {
+            self.select_final_cue(index, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn tone_bar(&self, review: &FinalReview, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PAPER))
+            .child(
+                review_caption(format!(
+                    "另有 {} 句只挑語氣或用詞，有空再看。",
+                    review.spot_tones
+                ))
+                .flex_1()
+                .min_w(px(240.)),
+            )
+            .child(
+                review_button(
+                    "spot_tones",
+                    if review.browser.tones_open {
+                        "收合"
+                    } else {
+                        "展開"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_tones(cx))),
+            )
     }
 
     pub(super) fn spot_bar(&self, review: &FinalReview, cx: &mut Context<Self>) -> Div {
@@ -353,6 +412,15 @@ impl Studio {
                 total - done
             )
         };
+        if review.spot_tones > 0
+            && !review.browser.tones_open
+            && review.spot_main > questions::QUESTIONS_PER_PAGE
+        {
+            text.push_str(&format!(
+                "另有 {} 句只挑語氣，收在最後一頁。",
+                review.spot_tones
+            ));
+        }
         if unread > 0 {
             text.push_str(&format!("另有 {unread} 句 AI 讀不出結果。"));
         }

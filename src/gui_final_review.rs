@@ -24,6 +24,7 @@ pub(super) struct ReviewResume {
     asked: BTreeMap<usize, questions::Asked>,
     spot_asked: BTreeMap<usize, questions::Asked>,
     spot_paused: Option<String>,
+    tones_open: bool,
 }
 
 pub(super) struct FinalReview {
@@ -49,6 +50,9 @@ pub(super) struct FinalReview {
     questions: Vec<Vec<usize>>,
     /// 優先抽查的題目，不算進未確認。
     spots: Vec<Vec<usize>>,
+    /// `spots` 前面這麼多題是主要清單，後面是展開的語氣類。
+    spot_main: usize,
+    spot_tones: usize,
     spot_run: Option<spots::SpotRun>,
     spot_counts: spots::SpotCounts,
 }
@@ -123,6 +127,7 @@ struct ReviewBrowser {
     spot_asked: BTreeMap<usize, questions::Asked>,
     /// 暫停的原因。有值就不自動開始。
     spot_paused: Option<String>,
+    tones_open: bool,
 }
 
 #[derive(PartialEq)]
@@ -220,6 +225,15 @@ fn nearest_cue(rows: &[&ReviewRow], index: usize) -> Option<usize> {
 }
 
 fn adjacent_cue(rows: &[&ReviewRow], index: usize, forward: bool) -> Option<usize> {
+    // 抽查把語氣類排在最後，清單不一定照片中順序。
+    if let Some(at) = rows.iter().position(|row| row.index == index) {
+        let next = if forward {
+            Some(at + 1)
+        } else {
+            at.checked_sub(1)
+        };
+        return next.and_then(|at| rows.get(at)).map(|row| row.index);
+    }
     if forward {
         let position = rows.partition_point(|row| row.index <= index);
         rows.get(position).map(|row| row.index)
@@ -834,6 +848,7 @@ impl Studio {
                 asked: BTreeMap::new(),
                 spot_asked: BTreeMap::new(),
                 spot_paused: None,
+                tones_open: false,
             });
         }
     }
@@ -858,6 +873,7 @@ impl Studio {
             asked: review.browser.asked,
             spot_asked: review.browser.spot_asked,
             spot_paused: review.browser.spot_paused,
+            tones_open: review.browser.tones_open,
         });
         self.journey = if guide {
             self.show_tuning = false;
@@ -940,6 +956,7 @@ impl Studio {
                         browser.asked = resume.asked;
                         browser.spot_asked = resume.spot_asked;
                         browser.spot_paused = resume.spot_paused;
+                        browser.tones_open = resume.tones_open;
                         #[cfg(test)]
                         if smoke_endpoint().is_some() {
                             eprintln!(
@@ -1009,6 +1026,8 @@ impl Studio {
                         shortcut_focus,
                         questions,
                         spots: Vec::new(),
+                        spot_main: 0,
+                        spot_tones: 0,
                         spot_run,
                         spot_counts: Default::default(),
                     });
@@ -1159,8 +1178,8 @@ impl Studio {
         };
         let position = next.and_then(|index| {
             visible
-                .binary_search_by_key(&index, |row| row.index)
-                .ok()
+                .iter()
+                .position(|row| row.index == index)
                 .map(|at| (index, at))
         });
         if let Some((index, at)) = position {
@@ -3266,7 +3285,7 @@ impl Studio {
             .ok();
         let asked: usize = review.questions.iter().map(Vec::len).sum();
         let browsing = !review.browser.filter.is_questions();
-        let spotted = review.spots.len();
+        let spotted = review.spot_main;
         let independent = if review.independent_stale {
             "獨立評讀已過期"
         } else if let Some(rows) = &self.project.independent_review {
@@ -3453,7 +3472,7 @@ impl Studio {
                             }),
                         ),
                     )
-                    .when(total > asked + spotted, |line| {
+                    .when(total > asked + spotted + review.spot_tones, |line| {
                         line.child(
                             div()
                                 .px_3()
@@ -3464,7 +3483,7 @@ impl Studio {
                                 .text_color(rgb(GREEN))
                                 .child(format!(
                                     "✓ {} 句沒有標出疑點，不用你按",
-                                    total - asked - spotted
+                                    total - asked - spotted - review.spot_tones
                                 )),
                         )
                     }),
@@ -3759,6 +3778,8 @@ mod tests {
             shortcut_focus: None,
             questions,
             spots: Vec::new(),
+            spot_main: 0,
+            spot_tones: 0,
             spot_run: None,
             spot_counts: Default::default(),
         }
@@ -4025,6 +4046,34 @@ mod tests {
         let review = spots(&project, &[], None);
         assert!(review.spots.is_empty());
         assert_eq!(review.questions, [[0], [1]]);
+    }
+
+    #[test]
+    fn tone_remarks_stay_folded_below_the_main_spots() {
+        use subtitle_crew::spot_check;
+        let mut project = numbered(3);
+        for cue in &mut project.cues {
+            (cue.start_ms, cue.end_ms) = (cue.id as u64 * 1000, cue.id as u64 * 1000 + 900);
+        }
+        let batch = spot_check::next_batch(&project.cues, &Default::default(), |_| true).unwrap();
+        project.spot_checks = spot_check::read(&batch, &[], |_| {
+            Ok(r#"{"covered":[1,2,3],"issues":[{"id":1,"category":"meaning","source_quote":"1","target_quote":"1","note":"語氣偏軟"},{"id":3,"category":"meaning","source_quote":"3","target_quote":"3","note":"動作者弄錯"}]}"#.into())
+        })
+        .unwrap();
+        let mut review = review_of(&project, &[], Vec::new(), &[], false, BTreeMap::new());
+        review.browser.filter = CueFilter::Spot;
+        review.collect_spots(&project);
+        assert_eq!(review.spots, [[2]]);
+        assert_eq!((review.spot_open_count(), review.spot_tones), (1, 1));
+        // 展開後接在主要清單後面，句數不變，換題照畫面順序走。
+        review.browser.tones_open = true;
+        review.collect_spots(&project);
+        assert_eq!(review.spots, [[2], [0]]);
+        assert_eq!((review.spot_open_count(), review.spot_tones), (1, 1));
+        let rows = review.visible_rows();
+        assert_eq!(adjacent_cue(&rows, 2, true), Some(0));
+        assert_eq!(adjacent_cue(&rows, 0, true), None);
+        assert_eq!(adjacent_cue(&rows, 0, false), Some(2));
     }
 
     #[test]
