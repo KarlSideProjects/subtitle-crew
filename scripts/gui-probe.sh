@@ -53,6 +53,15 @@ gui_failure_reasons() {
         cut -c1-300 | tail -n 10 || true
 }
 
+# A crash before the first event has loaded no file yet, so its startup messages are safe to share.
+gui_crash_reasons() {
+    local log
+    for log; do
+        grep -hE -A 1 "^thread '[^']*'( \([0-9]+\))? panicked at [^ ]+:[0-9]+:[0-9]+:$" "$log" 2>/dev/null || true
+        if ! grep -q SMOKE_ "$log" 2>/dev/null; then tail -n 12 "$log" 2>/dev/null || true; fi
+    done | cut -c1-300 | tail -n 20
+}
+
 gui_probe_capture() {
     local frame=$1
     [[ $frame =~ ^[a-z0-9-]+$ ]] || return 2
@@ -65,6 +74,12 @@ gui_probe_exit() {
     printf 'script=%s line=%d elapsed=%ds status=%d\n' "$gui_probe_script" \
         "${gui_probe_failed_line:-0}" "$((SECONDS - gui_probe_started))" "$status" >> "$gui_probe_dir/trace.txt"
     if (( status )); then
+        if [[ -n ${app:-} && $app != "$$" ]] && ! kill -0 "$app" 2>/dev/null; then
+            local app_status=0
+            wait "$app" 2>/dev/null || app_status=$?
+            printf 'app_exit=%d\n' "$app_status" >> "$gui_probe_dir/trace.txt"
+            gui_crash_reasons "$gui_probe_log" > "$gui_probe_dir/crash.txt"
+        fi
         grep -ohE '^SMOKE_[A-Z0-9_]+' "$gui_probe_log" 2>/dev/null | grep -vx SMOKE_SYNC | tail -n 35 > "$gui_probe_dir/observed.txt" || true
         if [[ -n ${window:-} && -n ${DISPLAY:-} ]]; then
             local geometry
