@@ -139,7 +139,9 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         );
     }
     let preview_hold = env::var_os("SUBTRANS_MOCK_PREVIEW_HOLD").map(std::path::PathBuf::from);
-    let result = if let Some(rows) = option_rows(prompt) {
+    let result = if let Some(reply) = critic_response(prompt) {
+        reply
+    } else if let Some(rows) = option_rows(prompt) {
         let options = if env::var_os("SUBTRANS_MOCK_NO_OPTIONS").is_some() {
             json!([])
         } else {
@@ -370,6 +372,24 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         "200 OK",
         json!({"choices":[{"message":{"content":result}}]}),
     )
+}
+
+/// 獨立評讀：只把最後一句合成字幕標成可疑。
+fn critic_response(prompt: &str) -> Option<String> {
+    let (head, rows) = prompt.rsplit_once("\n字幕資料：")?;
+    let (_, targets) = head.rsplit_once("目標：")?;
+    let ids: Vec<Value> = serde_json::from_str(targets.lines().next()?).ok()?;
+    let rows: Vec<Value> = serde_json::from_str(rows).ok()?;
+    let issues: Vec<_> = rows
+        .iter()
+        .filter(|row| ids.contains(&row["id"]))
+        .filter(|row| row["原文"].as_str().is_some_and(|text| text.contains("final synthetic")))
+        .filter_map(|row| {
+            let target: String = row["譯文"].as_str()?.chars().take(4).collect();
+            Some(json!({"id":row["id"],"category":"meaning","source_quote":"final","target_quote":target,"note":"模擬疑點，請對照原文"}))
+        })
+        .collect();
+    Some(json!({"covered":ids,"issues":issues}).to_string())
 }
 
 fn option_rows(prompt: &str) -> Option<Vec<Value>> {

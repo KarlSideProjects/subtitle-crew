@@ -153,7 +153,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool key ctrl+z
     gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/answer-undone.png"
-    xdotool mousemove --window "$window" 170 153 click 1
+    xdotool mousemove --window "$window" 258 153 click 1
     wait_event 'SMOKE_FINAL_FILTER all 1'
     xdotool mousemove --window "$window" 55 632 click 1
     wait_event 'SMOKE_FINAL_BACK workbench'

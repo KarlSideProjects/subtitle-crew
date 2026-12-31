@@ -78,6 +78,31 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
         gui_repair_requests "$CASE_DIR/requests.log" success
         gui_repair_events "$CASE_DIR/app.log" success
+        # 優先抽查在背景跑，可暫停再繼續。列出的句子選看，不進「想請你看」。
+        click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
+        kill -STOP "$MOCK_PID"
+        click 200 580
+        wait_event 'SMOKE_SPOT_STARTED 3'
+        click 175 153
+        wait_event 'SMOKE_FINAL_FILTER spot 0'
+        screenshot 1200x760 spot-running
+        click 1140 249
+        wait_event SMOKE_SPOT_PAUSED
+        kill -CONT "$MOCK_PID"
+        click 1126 249
+        wait_event 'SMOKE_SPOT_STARTED 3' 2
+        wait_event 'SMOKE_SPOT_DONE 1'
+        screenshot 1200x760 spot-found
+        gui_resize 980 660
+        screenshot 980x660 spot-found-small
+        click 65 153
+        wait_event 'SMOKE_FINAL_FILTER disputed 0'
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_FINAL_PASS
+        click 175 153
+        wait_event 'SMOKE_FINAL_FILTER spot 1'
+        xdotool key p
+        wait_event 'SMOKE_FINAL_ANSWER 3 Keep'
+        screenshot 980x660 spot-answered-small
         exit
     fi
     if [[ $CASE_KIND == deferred ]]; then
@@ -240,7 +265,7 @@ for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 can
     case_tmp=$(mktemp -d)
     mock=
     cleanup_case() {
-        [[ -z $mock ]] || { kill "$mock" 2>/dev/null || true; wait "$mock" 2>/dev/null || true; }
+        [[ -z $mock ]] || { kill "$mock" 2>/dev/null || true; kill -CONT "$mock" 2>/dev/null || true; wait "$mock" 2>/dev/null || true; }
         gui_remove_tmp "$case_tmp" || exit 1
     }
     trap cleanup_case EXIT
@@ -288,6 +313,7 @@ SRT
         touch "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
     fi
     target/debug/examples/mock 0 2>"$CASE_DIR/port" & mock=$!
+    export MOCK_PID=$mock
     for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done # wait: 輪詢
     export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$CASE_DIR/port")/v1/chat/completions"
     PATH="$case_tmp/bin:$PATH" TMPDIR="$case_tmp" timeout 240s xvfb-run -a -s '-screen 0 1540x980x24 -noreset' "$PWD/scripts/gui-repair-smoke.sh" --inside >"$CASE_DIR/session.log" 2>&1

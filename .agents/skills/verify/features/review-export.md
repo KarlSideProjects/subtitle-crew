@@ -7,6 +7,7 @@
 - `review-pick` 點 AI 建議換過去，點綠色就是確認。
 - `review-edit` 自己改一句，存檔後算已確認。
 - `review-key` 用鍵盤確認並跳題。
+- `review-spot` 看背景重讀後列出的可疑句子，選看。
 - `export-srt` 正式匯出，可帶著未確認的句子。
 - `project-save` 儲存進度，並從檔案重開。
 
@@ -26,6 +27,7 @@ Preconditions: 已照[全片翻譯](translate.md)開啟 `mock smart` 並走到�
 - **自己改第二句。** `$v click 1043 425`、`$v key ctrl+a`、`$v type 'Edited line'`、`$v key ctrl+Return`、`$v wait 'SMOKE_INLINE_SAVED edit'`、`$v shot edited`。多出「你改的」一格，右下角剩 1 句未確認。
 - **帶著未確認匯出。** `$v click 1086 730`、`$v wait SMOKE_PASSED_EXPORT`、`$v shot exported`、`cat $R/out/sample.zh-TW.srt`。訊息寫「其中 1 句未確認」，第 6 站不打勾。三句依序是 `模擬翻譯 0。`、`Edited line`、`模擬翻譯 2`，時間與 `$R/sample.srt` 相同。
 - **確認最後一句。** `$v key p` 跳到第 3 題，再 `$v key p`、`$v wait 'SMOKE_FINAL_ANSWER 3 Keep'`、`$v shot answered`。顯示「3 句都確認好了」，按鈕改成「正式匯出 SRT」。
+- **優先抽查。** 另開沒有疑點的一輪，步驟同全片翻譯，但不下 `mock smart`。進終審後 `$v wait SMOKE_SPOT_DONE`、`$v click 175 153`、`$v shot spots`。列出第 3 句「語意可能有誤」並標「選看」，「想請你看」仍是 0，可直接匯出。要看執行中與暫停，先 `$v mock pause` 再進終審，按 `$v click 1140 249` 暫停。
 - **同名檔保護。** `$v click 1110 730`、`$v shot again`。顯示「已有同名檔案，請換個檔名再存」，原檔不變。
 - **儲存進度。** `$v click 250 731`、`$v wait 'SMOKE_SAVED save'`。`$R/out/儲存專案.json` 存在。
 - **重開進度。** `$v stop`、`$v launch`，再 `$v pick <上一次證據目錄>/out/儲存專案.json`、`$v click 980 32`、`$v wait SMOKE_FILE_LOADED`、`$v shot reopened`。顯示「疑點都確認好了」和「沒有未確認的句子」。

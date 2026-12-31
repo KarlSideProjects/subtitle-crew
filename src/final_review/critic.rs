@@ -87,6 +87,24 @@ pub fn evaluate_cached_with_terms(
     evaluate_inner(cues, None, terms, &mut load, &mut save, &mut call, false)
 }
 
+/// 只評 `cues`，前後文由呼叫端提供。
+pub(crate) fn evaluate_targets(
+    cues: &[Cue],
+    context: &[Cue],
+    terms: &[qa::Term],
+    mut call: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<IndependentRow>, String> {
+    evaluate_inner(
+        cues,
+        Some(context),
+        terms,
+        &mut |_| Ok(None),
+        &mut |_, _| Ok(()),
+        &mut call,
+        false,
+    )
+}
+
 pub fn evaluate_offline(
     cues: &[Cue],
     terms: &[qa::Term],

@@ -64,6 +64,9 @@ pub struct Project {
     pub transcript: Option<Transcript>,
     #[serde(default)]
     pub independent_review: Option<Vec<crate::final_review::IndependentRow>>,
+    /// 優先抽查讀過的句子。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spot_checks: crate::spot_check::Checks,
     #[serde(default)]
     pub smart_audit_snapshot: Option<crate::blind_audit::Snapshot>,
     #[serde(default)]

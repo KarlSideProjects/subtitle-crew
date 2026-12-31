@@ -431,7 +431,7 @@ if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
 else
     wait_event SMOKE_FINAL_REVIEW
     capture final-review
-    xdotool mousemove --window "$window" 170 153 click 1
+    xdotool mousemove --window "$window" 258 153 click 1
     wait_event 'SMOKE_FINAL_FILTER all 1'
     capture final-all
     wait_event SMOKE_FINAL_SUGGESTION

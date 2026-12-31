@@ -2,6 +2,7 @@
 use super::*;
 use qa::ai::Suggestion;
 use std::collections::BTreeMap;
+use subtitle_crew::spot_check::{self, Doubt, Verdict};
 
 pub(super) const QUESTIONS_PER_PAGE: usize = 40;
 
@@ -22,8 +23,8 @@ pub(super) struct Asked {
     /// 使用者自己改的字。
     custom: Option<String>,
     ai: Vec<Suggestion>,
-    label: String,
-    detail: String,
+    pub(super) label: String,
+    pub(super) detail: String,
 }
 
 /// 最近一次審校提出、使用者還沒決定的譯法。
@@ -47,6 +48,21 @@ fn undecided<'a>(project: &'a Project, cue: &Cue) -> Option<&'a Suggestion> {
 }
 
 impl Asked {
+    fn spot(cue: &Cue, doubts: &[Doubt]) -> Self {
+        Self {
+            key: String::new(),
+            before: cue.translation.clone(),
+            custom: None,
+            ai: Vec::new(),
+            label: doubts.first().map_or("可能有誤", Doubt::label).into(),
+            detail: doubts
+                .iter()
+                .map(|doubt| format!("AI 的理由　{}", doubt.note))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
     fn new(
         project: &Project,
         suggestions: &[Suggestion],
@@ -196,8 +212,43 @@ fn shown(id: usize, text: &str) -> String {
 }
 
 impl FinalReview {
+    /// 現在這個分頁的題目。
+    pub(super) fn deck(&self) -> &Vec<Vec<usize>> {
+        if self.browser.filter == CueFilter::Spot {
+            &self.spots
+        } else {
+            &self.questions
+        }
+    }
+
+    /// 重整抽查題目。選過或改過的留在原位，變成必看的就讓給「想請你看」。
+    pub(super) fn collect_spots(&mut self, project: &Project) {
+        self.spots.clear();
+        for row in &mut self.rows {
+            row.spotted = false;
+            let (cue, shown) = (&project.cues[row.index], &self.rendered[row.index]);
+            let asked = &mut self.browser.spot_asked;
+            let known = row.disputes.is_empty()
+                && asked
+                    .get(&cue.id)
+                    .is_some_and(|item| row.passed || item.offers(cue.id, &cue.translation));
+            if !known {
+                asked.remove(&cue.id);
+                let Some(Verdict::Doubt(doubts)) = spot_check::verdict(&project.spot_checks, shown)
+                    .filter(|_| row.disputes.is_empty())
+                else {
+                    continue;
+                };
+                asked.insert(cue.id, Asked::spot(cue, doubts));
+            }
+            row.spotted = true;
+            self.spots.push(vec![row.index]);
+        }
+        self.count_spots(project);
+    }
+
     pub(super) fn question_of(&self, index: usize) -> Option<&Vec<usize>> {
-        self.questions.iter().find(|ids| ids.contains(&index))
+        self.deck().iter().find(|ids| ids.contains(&index))
     }
 
     fn row(&self, index: usize) -> &ReviewRow {
@@ -208,10 +259,15 @@ impl FinalReview {
     }
 
     fn asked(&self, index: usize) -> &Asked {
-        &self.browser.asked[&self.rendered[index].id]
+        let id = self.rendered[index].id;
+        if self.browser.filter == CueFilter::Spot {
+            &self.browser.spot_asked[&id]
+        } else {
+            &self.browser.asked[&id]
+        }
     }
 
-    fn answered(&self, question: &[usize]) -> bool {
+    pub(super) fn answered(&self, question: &[usize]) -> bool {
         question.iter().all(|&index| self.row(index).passed)
     }
 
@@ -466,12 +522,13 @@ impl Studio {
         for &other in &changed {
             let id = self.project.cues[other].id;
             self.project.series.manual_cues.insert(id);
-            if let Some(item) = self
-                .final_review
-                .as_mut()
-                .and_then(|review| review.browser.asked.get_mut(&id))
-            {
-                item.custom = Some(text.clone());
+            if let Some(review) = &mut self.final_review {
+                let browser = &mut review.browser;
+                for asked in [&mut browser.asked, &mut browser.spot_asked] {
+                    if let Some(item) = asked.get_mut(&id) {
+                        item.custom = Some(text.clone());
+                    }
+                }
             }
         }
         if changed.len() > 1 {
@@ -503,11 +560,11 @@ impl Studio {
         let next = self.final_review.as_ref().and_then(|review| {
             let open = |q: &&Vec<usize>| !review.answered(q);
             review
-                .questions
+                .deck()
                 .iter()
                 .filter(|q| q[0] > index)
                 .find(open)
-                .or_else(|| review.questions.iter().find(open))
+                .or_else(|| review.deck().iter().find(open))
                 .map(|q| q[0])
         });
         if let Some(next) = next {
@@ -767,20 +824,27 @@ impl Studio {
     }
 
     pub(super) fn question_page(&self, review: &FinalReview, cx: &mut Context<Self>) -> Div {
-        let asked: usize = review.questions.iter().map(Vec::len).sum();
-        let open = review.disputed_count();
-        let names = self.project.glossary.pending.len();
-        let at = review
-            .questions
+        let spot = review.browser.filter == CueFilter::Spot;
+        let deck = review.deck();
+        let asked: usize = deck.iter().map(Vec::len).sum();
+        let open = if spot {
+            review.spot_open_count()
+        } else {
+            review.disputed_count()
+        };
+        let names = if spot {
+            0
+        } else {
+            self.project.glossary.pending.len()
+        };
+        let at = deck
             .iter()
             .position(|question| question.contains(&self.selected))
             .unwrap_or(0);
         let page = at / QUESTIONS_PER_PAGE;
-        let pages = review.questions.len().div_ceil(QUESTIONS_PER_PAGE).max(1);
+        let pages = deck.len().div_ceil(QUESTIONS_PER_PAGE).max(1);
         let head = |page: usize| {
-            review
-                .questions
-                .get(page * QUESTIONS_PER_PAGE)
+            deck.get(page * QUESTIONS_PER_PAGE)
                 .map(|question| question[0])
         };
         let turn = |id, label, target: Option<usize>, cx: &mut Context<Self>| {
@@ -794,18 +858,31 @@ impl Studio {
                     button.opacity(0.45).cursor_default()
                 })
         };
-        let title = if asked == 0 {
+        let title = if spot {
+            match (asked, open) {
+                (0, _) if review.spots_read() => "沒有句子需要優先看".to_owned(),
+                (0, _) => "還沒有可疑的句子".to_owned(),
+                (_, 0) => format!("{asked} 句都看過了"),
+                _ => format!("{asked} 句可以優先看"),
+            }
+        } else if asked == 0 {
             "沒有句子需要你確認".to_owned()
         } else if open == 0 {
             format!("{asked} 句都確認好了")
         } else {
             format!("{asked} 句想請你看看")
         };
-        let help = if asked == 0 {
-            "可以直接匯出。想再看一遍，按上方的「全部字幕」。".to_owned()
+        let help = if spot {
+            "選看，不影響匯出。AI 也可能多疑，沒問題就不用動。".to_owned()
+        } else if asked == 0 {
+            if review.spots.is_empty() {
+                "可以直接匯出。想再看一遍，按上方的「全部字幕」。".to_owned()
+            } else {
+                "可以直接匯出。想多看幾句，按上方的「優先抽查」。".to_owned()
+            }
         } else {
-            let merged = if review.questions.len() < asked {
-                format!("同類的已合併成 {} 題。", review.questions.len())
+            let merged = if deck.len() < asked {
+                format!("同類的已合併成 {} 題。", deck.len())
             } else {
                 String::new()
             };
@@ -849,6 +926,7 @@ impl Studio {
                         )
                     }),
             )
+            .when(spot, |card| card.child(self.spot_bar(review, cx)))
             .child(
                 div()
                     .id("final_questions")
@@ -859,9 +937,7 @@ impl Studio {
                     .flex()
                     .flex_col()
                     .children(
-                        review
-                            .questions
-                            .iter()
+                        deck.iter()
                             .skip(page * QUESTIONS_PER_PAGE)
                             .take(QUESTIONS_PER_PAGE)
                             .map(|question| self.question_card(review, question, cx)),
@@ -898,7 +974,14 @@ impl Studio {
         } else if open > 0 {
             (format!("還有 {open} 句未確認"), "沒看的照綠色譯文匯出")
         } else {
-            ("都處理好了".to_owned(), "可以直接匯出")
+            (
+                "都處理好了".to_owned(),
+                if review.spot_open_count() > 0 {
+                    "可以直接匯出，也可看「優先抽查」"
+                } else {
+                    "可以直接匯出"
+                },
+            )
         };
         div()
             .flex()

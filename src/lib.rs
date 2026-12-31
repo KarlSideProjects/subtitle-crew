@@ -7,6 +7,7 @@ pub mod prompt_guide;
 pub mod provider;
 pub mod qa;
 pub mod smart_checkpoint;
+pub mod spot_check;
 pub mod srt;
 mod transcript;
 

@@ -6,6 +6,8 @@ use subtitle_crew::model::Cue;
 
 #[path = "gui_final_questions.rs"]
 mod questions;
+#[path = "gui_final_spots.rs"]
+mod spots;
 
 #[cfg(unix)]
 type VideoIdentity = (u64, u64, u64, i64, i64, i64, i64);
@@ -20,6 +22,8 @@ pub(super) struct ReviewResume {
     digest: String,
     filter: CueFilter,
     asked: BTreeMap<usize, questions::Asked>,
+    spot_asked: BTreeMap<usize, questions::Asked>,
+    spot_paused: Option<String>,
 }
 
 pub(super) struct FinalReview {
@@ -43,6 +47,10 @@ pub(super) struct FinalReview {
     shortcut_focus: Option<[gpui::Subscription; 2]>,
     /// 每題是 `rendered` 的位置，同類句子合成一題。
     questions: Vec<Vec<usize>>,
+    /// 優先抽查的題目，不算進未確認。
+    spots: Vec<Vec<usize>>,
+    spot_run: Option<spots::SpotRun>,
+    spot_counts: spots::SpotCounts,
 }
 
 /// 目前譯文的檢查結果，開啟終審和重開專案共用。
@@ -73,6 +81,8 @@ enum CueFilter {
     /// 一頁選擇題，只列有疑點的句子。
     #[default]
     Disputed,
+    /// 背景重讀找到的可疑句，選看。
+    Spot,
 }
 
 impl CueFilter {
@@ -82,7 +92,13 @@ impl CueFilter {
             Self::Pending => !row.passed,
             Self::Passed => row.passed,
             Self::Disputed => !row.disputes.is_empty(),
+            // 由抽查題目決定，不看疑點。
+            Self::Spot => false,
         }
+    }
+
+    fn is_questions(self) -> bool {
+        matches!(self, Self::Disputed | Self::Spot)
     }
 }
 
@@ -104,6 +120,9 @@ struct ReviewBrowser {
     shortcut_keys: [bool; 3],
     pass_released: Option<std::time::Instant>,
     asked: BTreeMap<usize, questions::Asked>,
+    spot_asked: BTreeMap<usize, questions::Asked>,
+    /// 暫停的原因。有值就不自動開始。
+    spot_paused: Option<String>,
 }
 
 #[derive(PartialEq)]
@@ -117,6 +136,8 @@ struct ReviewRow {
     passed: bool,
     has_translation: bool,
     disputes: Vec<DisputeReason>,
+    /// 列在「優先抽查」。
+    spotted: bool,
 }
 
 impl ReviewRow {
@@ -186,6 +207,7 @@ fn review_rows(
             passed: passed(cue),
             has_translation: final_review::cue_export_text(cue).is_ok(),
             disputes: disputes.remove(&cue.id).unwrap_or_default(),
+            spotted: false,
         })
         .collect()
 }
@@ -395,6 +417,8 @@ fn review_stamp(cue: &Cue) -> String {
 fn review_badge(row: &ReviewRow, passed: bool) -> Div {
     let (label, back, text) = if passed {
         ("✓ 已確認", GREEN_TINT, GREEN)
+    } else if row.spotted {
+        ("選看", 0xeee8df, MUTED)
     } else if row.disputes.is_empty() {
         ("沒有疑點", 0xeee8df, MUTED)
     } else {
@@ -417,9 +441,9 @@ fn export_translation(cue: &Cue) -> String {
 impl FinalReview {
     /// 選擇題只以每題第一句定位。
     fn visible_rows(&self) -> Vec<&ReviewRow> {
-        if self.browser.filter == CueFilter::Disputed {
+        if self.browser.filter.is_questions() {
             return self
-                .questions
+                .deck()
                 .iter()
                 .filter_map(|question| {
                     self.rows
@@ -436,7 +460,7 @@ impl FinalReview {
     }
 
     fn page_size(&self) -> usize {
-        if self.browser.filter == CueFilter::Disputed {
+        if self.browser.filter.is_questions() {
             questions::QUESTIONS_PER_PAGE
         } else {
             CUES_PER_PAGE
@@ -808,6 +832,8 @@ impl Studio {
                 digest: found.report.digest,
                 filter: CueFilter::default(),
                 asked: BTreeMap::new(),
+                spot_asked: BTreeMap::new(),
+                spot_paused: None,
             });
         }
     }
@@ -830,6 +856,8 @@ impl Studio {
             digest: review.report.digest,
             filter: review.browser.filter,
             asked: review.browser.asked,
+            spot_asked: review.browser.spot_asked,
+            spot_paused: review.browser.spot_paused,
         });
         self.journey = if guide {
             self.show_tuning = false;
@@ -910,6 +938,8 @@ impl Studio {
                     if let Some(resume) = resume {
                         browser.filter = resume.filter;
                         browser.asked = resume.asked;
+                        browser.spot_asked = resume.spot_asked;
+                        browser.spot_paused = resume.spot_paused;
                         #[cfg(test)]
                         if smoke_endpoint().is_some() {
                             eprintln!(
@@ -951,6 +981,10 @@ impl Studio {
                         .final_review
                         .as_mut()
                         .and_then(|review| review.shortcut_focus.take());
+                    let spot_run = self
+                        .final_review
+                        .as_mut()
+                        .and_then(|review| review.spot_run.take());
                     if self.final_review.is_none() && !resumed {
                         self.flow.technical_checked();
                     }
@@ -974,7 +1008,13 @@ impl Studio {
                         browser,
                         shortcut_focus,
                         questions,
+                        spots: Vec::new(),
+                        spot_run,
+                        spot_counts: Default::default(),
                     });
+                    if let Some(review) = &mut self.final_review {
+                        review.collect_spots(&self.project);
+                    }
                     let first_open = !keep_place;
                     self.place_final_selection(first_open);
                     if !independent_stale
@@ -1043,6 +1083,7 @@ impl Studio {
                     if smoke_endpoint().is_some() {
                         eprintln!("SMOKE_FINAL_REVIEW");
                     }
+                    self.auto_spot_check(cx);
                 }
                 Err(error) => {
                     self.final_review = None;
@@ -1107,7 +1148,7 @@ impl Studio {
         let Some(review) = &mut self.final_review else {
             return;
         };
-        let disputed = review.browser.filter == CueFilter::Disputed;
+        let disputed = review.browser.filter.is_questions();
         let visible = review.visible_rows();
         let next = if first_open && disputed {
             visible.first().map(|row| row.index)
@@ -1219,21 +1260,18 @@ impl Studio {
         if self.starting {
             return;
         }
-        let endpoint = self.project.settings.endpoint.clone();
-        let local = reqwest::Url::parse(&endpoint).ok().is_some_and(|u| {
-            matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-                && matches!(u.scheme(), "http" | "https")
-        });
+        let spots::Critic {
+            endpoint,
+            model,
+            limit,
+            tuning,
+            local,
+        } = self.critic();
         if !local {
             self.status = "請先設定本機模型服務；不會自動傳送到遠端".into();
             cx.notify();
             return;
         }
-        let model = if self.review_model.is_empty() {
-            self.project.settings.model.clone()
-        } else {
-            self.review_model.clone()
-        };
         let cues = match final_review::render(&self.project) {
             Ok(cues) => cues,
             Err(error) => {
@@ -1250,9 +1288,6 @@ impl Studio {
         cx.notify();
         let worker_cancel = cancel.clone();
         let cache = self.critic_cache.clone();
-        let mut tuning = self.project.settings.advanced.tuning.clone();
-        tuning.temperature = Some(0.0);
-        let limit = self.project.settings.advanced.max_output_tokens.max(2048);
         let prefix = final_review::fingerprint(
             format!("{endpoint}\n{model}\n{limit}\n{}", tuning.signature()).as_bytes(),
         );
@@ -1974,12 +2009,11 @@ impl Studio {
         let Some(review) = &mut self.final_review else {
             return;
         };
-        let entering_disputes =
-            filter == CueFilter::Disputed && review.browser.filter != CueFilter::Disputed;
+        let entering_questions = filter.is_questions() && review.browser.filter != filter;
         review.browser.filter = filter;
         review.browser.list_scroll.scroll_to_top_of_item(0);
         let rows = review.visible_rows();
-        let next = if entering_disputes {
+        let next = if entering_questions {
             rows.first().map(|row| row.index)
         } else {
             nearest_cue(&rows, self.selected)
@@ -1991,6 +2025,7 @@ impl Studio {
                 CueFilter::Pending => "pending",
                 CueFilter::Passed => "passed",
                 CueFilter::Disputed => "disputed",
+                CueFilter::Spot => "spot",
             };
             eprintln!("SMOKE_FINAL_FILTER {name} {}", rows.len());
         }
@@ -2073,7 +2108,7 @@ impl Studio {
                 {
                     return;
                 }
-                if review.browser.filter == CueFilter::Disputed {
+                if review.browser.filter.is_questions() {
                     self.confirm_selected_question(cx);
                 } else {
                     self.toggle_final_pass(self.selected, PassAction::Accept, cx);
@@ -2335,6 +2370,29 @@ impl Studio {
                     .child(review_caption("原文"))
                     .child(div().text_color(rgb(MUTED)).child(cue.original.clone())),
             );
+        if let Some(asked) = review.browser.spot_asked.get(&cue.id) {
+            detail = detail.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(ACTIVE))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!("優先抽查　{}", asked.label)),
+                    )
+                    .children(
+                        asked
+                            .detail
+                            .lines()
+                            .map(|line| review_caption(line.to_owned())),
+                    ),
+            );
+        }
         for (label, index) in [
             ("前一句", self.selected.checked_sub(1)),
             ("後一句", Some(self.selected + 1)),
@@ -2466,7 +2524,7 @@ impl Studio {
                         CueFilter::All => "沒有字幕",
                         CueFilter::Pending => "每句都確認過了",
                         CueFilter::Passed => "還沒有確認過的字幕",
-                        CueFilter::Disputed => "沒有需要確認的句子",
+                        CueFilter::Disputed | CueFilter::Spot => "沒有需要確認的句子",
                     })),
             );
         }
@@ -3207,7 +3265,8 @@ impl Studio {
             .binary_search_by_key(&self.selected, |row| row.index)
             .ok();
         let asked: usize = review.questions.iter().map(Vec::len).sum();
-        let browsing = review.browser.filter != CueFilter::Disputed;
+        let browsing = !review.browser.filter.is_questions();
+        let spotted = review.spots.len();
         let independent = if review.independent_stale {
             "獨立評讀已過期"
         } else if let Some(rows) = &self.project.independent_review {
@@ -3352,6 +3411,12 @@ impl Studio {
                                     true,
                                 ),
                                 (
+                                    "final_spots",
+                                    format!("優先抽查 {spotted}"),
+                                    CueFilter::Spot,
+                                    true,
+                                ),
+                                (
                                     "final_all",
                                     format!("全部字幕 {total}"),
                                     CueFilter::All,
@@ -3388,7 +3453,7 @@ impl Studio {
                             }),
                         ),
                     )
-                    .when(total > asked, |line| {
+                    .when(total > asked + spotted, |line| {
                         line.child(
                             div()
                                 .px_3()
@@ -3397,7 +3462,10 @@ impl Studio {
                                 .bg(rgb(GREEN_TINT))
                                 .text_sm()
                                 .text_color(rgb(GREEN))
-                                .child(format!("✓ {} 句沒有標出疑點，不用你按", total - asked)),
+                                .child(format!(
+                                    "✓ {} 句沒有標出疑點，不用你按",
+                                    total - asked - spotted
+                                )),
                         )
                     }),
             )
@@ -3690,6 +3758,9 @@ mod tests {
             },
             shortcut_focus: None,
             questions,
+            spots: Vec::new(),
+            spot_run: None,
+            spot_counts: Default::default(),
         }
     }
 
@@ -3914,6 +3985,49 @@ mod tests {
     }
 
     #[test]
+    fn spot_checks_stay_optional_and_leave_when_the_text_changes() {
+        use subtitle_crew::spot_check;
+        let mut project = numbered(4);
+        for cue in &mut project.cues {
+            (cue.start_ms, cue.end_ms) = (cue.id as u64 * 1000, cue.id as u64 * 1000 + 900);
+        }
+        let batch = spot_check::next_batch(&project.cues, &Default::default(), |_| true).unwrap();
+        project.spot_checks = spot_check::read(&batch, &[], |_| {
+            Ok(r#"{"covered":[1,2,3,4],"issues":[{"id":2,"category":"omission","source_quote":"2","target_quote":"2","note":"甲"},{"id":3,"category":"meaning","source_quote":"3","target_quote":"3","note":"乙"}]}"#.into())
+        })
+        .unwrap();
+        let spots = |project: &Project, passed: &[usize], old: Option<FinalReview>| {
+            let findings = vec![found(1, "review_failed", "")];
+            let mut review = review_of(project, &[], findings, passed, false, BTreeMap::new());
+            if let Some(old) = old {
+                review.browser.spot_asked = old.browser.spot_asked;
+            }
+            review.collect_spots(project);
+            review
+        };
+        let review = spots(&project, &[], None);
+        assert_eq!(review.spots, [[1], [2]]);
+        // 可疑句是選看，不能變成必看，也不能算進未確認。
+        assert_eq!(review.questions, [[0]]);
+        assert_eq!((review.disputed_count(), review.spot_open_count()), (1, 2));
+        // 看過的留在原位。
+        let review = spots(&project, &[2], Some(review));
+        assert_eq!(review.spots, [[1], [2]]);
+        assert_eq!(review.spot_open_count(), 1);
+        // 存檔重開仍在，改過的字不套用舊結果。
+        let mut project: Project =
+            serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        project.cues[2].translation = "改過".into();
+        assert_eq!(spots(&project, &[], None).spots, [[1]]);
+        assert_eq!(spots(&project, &[], Some(review)).spots, [[1]]);
+        // 後來變成必看，就只出現在「想請你看」。
+        project.v11.pending.push(2);
+        let review = spots(&project, &[], None);
+        assert!(review.spots.is_empty());
+        assert_eq!(review.questions, [[0], [1]]);
+    }
+
+    #[test]
     fn review_navigation_crosses_pages_and_respects_visible_rows() {
         let rows: Vec<_> = (0..CUES_PER_PAGE + 2)
             .map(|index| ReviewRow {
@@ -3921,6 +4035,7 @@ mod tests {
                 passed: index == CUES_PER_PAGE,
                 has_translation: true,
                 disputes: vec![DisputeReason::Candidate],
+                spotted: false,
             })
             .collect();
         let all: Vec<_> = rows.iter().collect();

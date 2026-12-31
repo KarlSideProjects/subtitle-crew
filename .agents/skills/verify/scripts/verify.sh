@@ -74,6 +74,7 @@ case " $* " in
   *' --save '*)
     for arg; do case $arg in --filename=*) file=${arg#--filename=} ;; --title=*) title=${arg#--title=} ;; esac; done
     echo "$VERIFY_RUN/out/$(basename -- "${file:-$title.json}")" ;;
+  *' --password '*) echo synthetic-key ;;
   *' --file-selection '*) cat "$VERIFY_TMP/pick" 2>/dev/null || exit 1 ;;
   *) exit 1 ;;
 esac

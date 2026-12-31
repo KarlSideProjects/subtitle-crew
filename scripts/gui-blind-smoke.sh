@@ -108,7 +108,7 @@ SMOKE_FINAL_PASS 3 true
 STEPS
     gui_forbid_event "$log" 'SMOKE_FINAL_PASS 2'
     capture_message confirmed 980x660
-    tap 170 185
+    tap 258 185
     gui_require_event "$log" 'SMOKE_FINAL_FILTER all 3'
     capture_message all 980x660
     tap 960 16

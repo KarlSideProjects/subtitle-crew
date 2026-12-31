@@ -48,7 +48,7 @@ $v size 980 660               # 改視窗尺寸
 
 ```bash
 $v pick <檔案>        # 下次「選檔」會選它，預設是三句的 sample.srt
-$v answer cancel      # 之後的對話框一律取消
+$v answer cancel      # 之後的對話框一律取消，包括輸入金鑰
 $v answer             # 恢復正常回答。存檔對話框會存進 <證據目錄>/out/
 $v answer 捨棄變更    # 回答詢問視窗的指定按鈕，用完要再執行 $v answer
 ```

@@ -31,7 +31,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **錯譯、重播、防護**　按主題與輪次讀[回歸案例](references/回歸案例.md)和 docs/experiments/README.md。新案例記入相關參考文件。
 - **英翻繁中語意驗證與重譯**　依驗收[確定性語意檢查](../../../docs/譯文品質驗收.md#確定性語意檢查)及[校訂驗收](references/校訂驗收.md)分測錨點、意圖和第十版受約束重譯。固定原譯、模型回覆、規則及預期命中，離線重播比對輸出位元組與退出碼。生成和模型投票不能決定規則是否通過。合格候選須由使用者確認。
 - **寫回、鎖定、版本、歷史、專案存讀**　先讀[字幕寫回](../cue-writeback/SKILL.md)並執行驗證。禁止只改雜湊通過檢查。
-- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證一頁選擇題、同類合併、選擇即確認、自己改、取消確認、快捷鍵、返回續審、從終審、引導頁和工作台正式匯出 SRT、未確認句數註記、缺譯時另存草稿、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
+- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證一頁選擇題、同類合併、選擇即確認、自己改、取消確認、快捷鍵、返回續審、從終審、引導頁和工作台正式匯出 SRT、未確認句數註記、缺譯時另存草稿、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。優先抽查是選看，不得增加必看題數或擋下匯出，線上模型未按開始不得送出，依[優先抽查](../../../docs/終審驗收.md#優先抽查)驗。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
 - **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
 - **七站角色、圖集或進度卡**　先跑 `./scripts/check.sh --crew`。[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)涵蓋首屏時間、動作、透明邊界和提交漏圖。
@@ -68,6 +68,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | ASS 與片段疊字 | `src/ass.rs#encode` `src/gui_ass.rs#ass_page` `src/gui_final_review.rs#formal_cues` `src/video.rs#Overlay` |
 | 終審選擇題、合併與確認 | `src/gui_final_questions.rs#collect` `src/gui_final_questions.rs#answer_question` |
 | 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
+| 終審選擇題與優先抽查 | `src/gui_final_questions.rs` `src/gui_final_spots.rs#start_spot_check` `src/spot_check.rs#next_batch` |
 | 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
 | 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `src/update_install.rs#Monitor` `scripts/windows/Install.ps1` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |

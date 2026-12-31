@@ -482,7 +482,7 @@ const ROUTE_DETAILS: [[&str; 4]; 7] = [
     [
         "原文、譯文、待定詞、審校建議和檢查結果。",
         "一頁列出有疑點的句子，同類的合成一題。綠色是現在會匯出的譯文，點「目前譯文」或「AI 建議」就選好，也可以自己改。沒有疑點的句子不用按。",
-        "盲審先對照原文與前後句，再看評語。看片時抽查密集對話和轉折。",
+        "AI 在背景重讀沒標疑點的句子，可疑的放進「優先抽查」，選看就好，不影響匯出。盲審先對照原文與前後句，再看評語。看片時抽查密集對話和轉折。",
         "隨時可以正式匯出 SRT 或 ASS，沒確認的照綠色譯文，並註明句數。還沒有譯文的句子要先補上。沒有疑點不代表一定正確。",
     ],
     [
@@ -1845,7 +1845,7 @@ impl Studio {
                         })
                         .when(!no_model, |v| v.child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("引擎指令節錄"))
                             .child(div().text_xs().child("【】代表代入資料，未帶入本片內容，非本批送出紀錄；模型回答可能不同。")))
-                        .when(selected == 5 && !skipped, |v| v.child(div().text_sm().child("評讀若選擇匯入，不會發送評讀請求；字卡補譯預設關閉。"))
+                        .when(selected == 5 && !skipped, |v| v.child(div().text_sm().child("「優先抽查」使用本機模型時，進終審就在背景送出沒標疑點的句子；使用線上模型時，要按「開始抽查」才送。評讀若選擇匯入，不會發送評讀請求；字卡補譯預設關閉。"))
                             .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("字卡補譯（預設關閉）"))
                             .child(div().text_sm().child(methods::SCREEN_CARD_PROMPT)))
                         .children(templates.into_iter().map(|(title, body)| div().flex().flex_col().gap_1()
