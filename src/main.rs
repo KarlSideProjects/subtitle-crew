@@ -2840,8 +2840,7 @@ impl Studio {
                         let _ = progress.send("讀取字幕檔");
                         let _ = basename.send(gui_film::basename(Path::new(&p)));
                         let _ = original_sender.send(p.clone());
-                        fs::read_to_string(&p)
-                            .map_err(|e| e.to_string())
+                        srt::read(Path::new(&p))
                             .and_then(|data| {
                                 let _ = progress.send("整理字幕");
                                 srt::parse(&data)
@@ -3077,17 +3076,15 @@ impl Studio {
                     write_new(&p, raw).map(|()| (None, "已儲存原文字幕".to_string()))
                 }),
                 "translation" => dialog(&["--file-selection", "--title=匯入譯文 SRT"]).map(|p| {
-                    fs::read_to_string(p)
-                        .map_err(|e| e.to_string())
-                        .and_then(|data| {
-                            let mut updated = project;
-                            srt::pair_translation(&mut updated.cues, &data)?;
-                            updated
-                                .series
-                                .manual_cues
-                                .extend(updated.cues.iter().map(|cue| cue.id));
-                            Ok((Some(updated), "已匯入譯文字幕".to_string()))
-                        })
+                    srt::read(Path::new(&p)).and_then(|data| {
+                        let mut updated = project;
+                        srt::pair_translation(&mut updated.cues, &data)?;
+                        updated
+                            .series
+                            .manual_cues
+                            .extend(updated.cues.iter().map(|cue| cue.id));
+                        Ok((Some(updated), "已匯入譯文字幕".to_string()))
+                    })
                 }),
                 "final_export" | "export_passed" => dialog(&[
                     "--file-selection",
@@ -5323,8 +5320,7 @@ fn main() {
                             .extension()
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
                         {
-                            fs::read_to_string(path)
-                                .map_err(|e| e.to_string())
+                            srt::read(path)
                                 .and_then(|text| srt::parse(&text))
                                 .map(|cues| Project {
                                     original_baseline: new_baseline(&cues),

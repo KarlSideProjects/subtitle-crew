@@ -1,51 +1,63 @@
 use crate::model::Cue;
 use regex::Regex;
 use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::OnceLock;
 
-fn timestamp(value: &str) -> Result<u64, String> {
+fn timestamp(value: &str) -> Option<u64> {
     let parts: Vec<&str> = value.trim().split([':', ',']).collect();
     if parts.len() != 4 {
-        return Err("Invalid timestamp".into());
+        return None;
     }
     let values: Vec<u64> = parts
         .iter()
-        .map(|part| part.parse::<u64>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| "Invalid timestamp")?;
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
     if values[1] >= 60 || values[2] >= 60 || values[3] >= 1000 {
-        return Err("Invalid timestamp".into());
+        return None;
     }
     values[0]
-        .checked_mul(3_600_000)
-        .and_then(|hours| hours.checked_add(values[1] * 60_000 + values[2] * 1000 + values[3]))
-        .ok_or_else(|| "Invalid timestamp".into())
+        .checked_mul(3_600_000)?
+        .checked_add(values[1] * 60_000 + values[2] * 1000 + values[3])
+}
+
+pub fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| match error.kind() {
+        ErrorKind::InvalidData => "字幕檔不是 UTF-8（可能是 Big5），請另存成 UTF-8 再開".into(),
+        ErrorKind::NotFound => "找不到這個字幕檔，可能已搬走或改名".into(),
+        ErrorKind::PermissionDenied => "沒有權限讀取這個字幕檔".into(),
+        _ => format!("無法讀取字幕檔：{error}"),
+    })
 }
 
 pub fn parse(input: &str) -> Result<Vec<Cue>, String> {
     let normalized = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut cues = Vec::new();
     let mut ids = HashSet::new();
-    for block in normalized
+    for (position, block) in normalized
         .split("\n\n")
         .filter(|block| !block.trim().is_empty())
+        .enumerate()
     {
+        let position = position + 1;
         let mut lines = block.lines();
         let id = lines
             .next()
-            .ok_or("Missing index")?
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid index")?;
-        let times = lines.next().ok_or("Missing time")?;
-        let (start, end) = times.split_once(" --> ").ok_or("Invalid time range")?;
-        let start_ms = timestamp(start)?;
-        let end_ms = timestamp(end)?;
+            .and_then(|line| line.trim().parse().ok())
+            .ok_or_else(|| format!("第 {position} 段開頭不是字幕編號，請確認這是 SRT 字幕檔"))?;
+        let (start_ms, end_ms) = lines
+            .next()
+            .and_then(|times| times.split_once(" --> "))
+            .and_then(|(start, end)| Some((timestamp(start)?, timestamp(end)?)))
+            .ok_or_else(|| {
+                format!("第 {position} 段的時間格式不對，應該像 00:00:01,000 --> 00:00:02,000")
+            })?;
         if end_ms < start_ms {
-            return Err("Invalid time range".into());
+            return Err(format!("第 {position} 段的結束時間早於開始時間"));
         }
         if !ids.insert(id) {
-            return Err("Duplicate index".into());
+            return Err(format!("第 {position} 段的字幕編號 {id} 重複了"));
         }
         cues.push(Cue {
             id,
@@ -130,20 +142,31 @@ pub fn export(cues: &[Cue], translated: bool) -> String {
 
 pub fn pair_translation(cues: &mut [Cue], input: &str) -> Result<(), String> {
     let translated = parse(input)?;
-    if translated.len() != cues.len()
-        || cues.iter().zip(&translated).any(|(source, target)| {
-            source.id != target.id
-                || source.start_ms != target.start_ms
-                || source.end_ms != target.end_ms
-        })
-    {
-        return Err("Subtitle tracks do not match".into());
+    if translated.len() != cues.len() {
+        return Err(format!(
+            "譯文有 {} 句，原文有 {} 句，請確認是同一部影片的字幕",
+            translated.len(),
+            cues.len()
+        ));
     }
-    if cues
+    if let Some((source, _)) = cues.iter().zip(&translated).find(|(source, target)| {
+        source.id != target.id
+            || source.start_ms != target.start_ms
+            || source.end_ms != target.end_ms
+    }) {
+        return Err(format!(
+            "譯文和原文對不上，從原文第 {} 句開始編號或時間不同",
+            source.id
+        ));
+    }
+    if let Some(cue) = cues.iter().find(|cue| cue.locked) {
+        return Err(format!("第 {} 句已鎖定，請先解除鎖定再匯入譯文", cue.id));
+    }
+    if let Some(cue) = cues
         .iter()
-        .any(|cue| cue.locked || crate::engine::next_version(cue.version).is_none())
+        .find(|cue| crate::engine::next_version(cue.version).is_none())
     {
-        return Err("Subtitle is locked or version limit reached".into());
+        return Err(format!("第 {} 句的修改次數已達上限，無法匯入譯文", cue.id));
     }
     for (source, target) in cues.iter_mut().zip(translated) {
         source.translation = target.original;
@@ -156,6 +179,66 @@ pub fn pair_translation(cues: &mut [Cue], input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broken_files_explain_which_part_is_wrong() {
+        let good = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n";
+        for (bad, reason) in [
+            ("not a subtitle", "第 2 段開頭不是字幕編號"),
+            ("2", "第 2 段的時間格式不對"),
+            ("2\n00:00:03 --> 00:00:04", "第 2 段的時間格式不對"),
+            ("2\n00:99:03,000 --> 00:99:04,000", "第 2 段的時間格式不對"),
+            (
+                "2\n99999999999999999:00:03,000 --> 00:00:04,000",
+                "第 2 段的時間格式不對",
+            ),
+            (
+                "2\n00:00:04,000 --> 00:00:03,000",
+                "第 2 段的結束時間早於開始時間",
+            ),
+            (
+                "1\n00:00:03,000 --> 00:00:04,000",
+                "第 2 段的字幕編號 1 重複了",
+            ),
+        ] {
+            let error = parse(&format!("{good}{bad}")).unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+        }
+    }
+    #[test]
+    fn unreadable_files_and_mismatched_translations_explain_why() {
+        let path =
+            std::env::temp_dir().join(format!("subtitle-crew-big5-{}.srt", std::process::id()));
+        assert!(read(&path).unwrap_err().contains("找不到"));
+        // "你好" in Big5.
+        std::fs::write(
+            &path,
+            b"1\n00:00:01,000 --> 00:00:02,000\n\xa7\x41\xa6\x6e\n",
+        )
+        .unwrap();
+        let error = read(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("Big5"));
+
+        let first = "1\n00:00:01,000 --> 00:00:02,000\n一\n\n";
+        let mut cues = parse(&format!("{first}2\n00:00:03,000 --> 00:00:04,000\n二")).unwrap();
+        let shifted = format!("{first}2\n00:00:03,500 --> 00:00:04,000\n二");
+        assert!(pair_translation(&mut cues, first)
+            .unwrap_err()
+            .starts_with("譯文有 1 句，原文有 2 句"));
+        assert!(pair_translation(&mut cues, &shifted)
+            .unwrap_err()
+            .contains("第 2 句開始"));
+        cues[1].locked = true;
+        let same = export(&cues, false);
+        assert!(pair_translation(&mut cues, &same)
+            .unwrap_err()
+            .starts_with("第 2 句已鎖定"));
+        cues[1].locked = false;
+        cues[0].version = u64::MAX;
+        assert!(pair_translation(&mut cues, &same)
+            .unwrap_err()
+            .starts_with("第 1 句的修改次數"));
+    }
     #[test]
     fn pairing_missing_cue_does_not_modify_existing_translations() {
         let mut cues = vec![
