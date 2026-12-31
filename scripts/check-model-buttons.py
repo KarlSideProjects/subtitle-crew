@@ -75,8 +75,14 @@ def notice_has_model(frame):
     ) >= 0.6 * max(len(current), len(shown))
 
 
-def clipboard():
-    return subprocess.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3).decode()
+def wait_clipboard(expected, label):
+    # The app copies asynchronously, and xclip exits nonzero while the clipboard is empty.
+    wait_for(
+        lambda: subprocess.run(["xclip", "-selection", "clipboard", "-o"],
+                               stdout=subprocess.PIPE, timeout=3).stdout.decode(),
+        lambda value: value == expected,
+        label,
+    )
 
 
 def exercise(window, output, real):
@@ -98,18 +104,17 @@ def exercise(window, output, real):
             "模型編輯器未顯示可用模型清單",
         )
         click(field_x, 180, "key", "ctrl+a", "ctrl+c")
-        endpoint = clipboard()
-        assert endpoint == expected_endpoint, "編輯器未載入本機服務網址"
+        wait_clipboard(expected_endpoint, "編輯器未載入本機服務網址")
         click(field_x, 268, "key", "ctrl+a", "ctrl+c")
-        assert clipboard() == expected_current, "編輯器的目前模型不符"
+        wait_clipboard(expected_current, "編輯器的目前模型不符")
         if choose:
             xdo("key", "BackSpace")
             # 空欄按複製會保留剪貼簿內容，先用服務網址替換舊模型名稱。
             click(field_x, 180, "key", "ctrl+a", "ctrl+c")
-            assert clipboard() == endpoint, "未能清除剪貼簿中的舊模型名稱"
+            wait_clipboard(expected_endpoint, "未能清除剪貼簿中的舊模型名稱")
             click(field_x, 352)
             click(field_x, 268, "key", "ctrl+a", "ctrl+c")
-            assert clipboard() == model, "清單選取未填入實際模型名稱"
+            wait_clipboard(model, "清單選取未填入實際模型名稱")
 
     def resize(width, height):
         xdo("windowsize", "--sync", window, width, height)

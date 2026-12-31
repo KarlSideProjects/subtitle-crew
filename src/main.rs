@@ -3746,6 +3746,10 @@ impl Studio {
                     assert_eq!(serde_json::to_value(&this.project).unwrap(), project);
                     eprintln!("SMOKE_FILE_PROJECT_PRESERVED");
                 }
+                #[cfg(test)]
+                if action == "close" && smoke_endpoint().is_some() {
+                    eprintln!("SMOKE_CLOSE_KEPT");
+                }
                 if action == "local" {
                     this.settings_local_notice = Some((this.revision, this.status.clone()));
                     #[cfg(test)]
@@ -5503,6 +5507,20 @@ fn main() {
                     studio.autosave(cx);
                     studio
                 });
+                // F12 reports back once every earlier input has been handled and drawn.
+                #[cfg(test)]
+                if smoke_endpoint().is_some() {
+                    cx.intercept_keystrokes(|event, window, cx| {
+                        if event.keystroke.key == "f12" {
+                            cx.stop_propagation();
+                            // Callbacks run before a frame is drawn, so the second one follows the draw.
+                            window.on_next_frame(|window, _| {
+                                window.on_next_frame(|_, _| eprintln!("SMOKE_SYNC"));
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 #[cfg(all(test, windows))]
                 if windows_gui_smoke() {
                     let home = studio.downgrade();

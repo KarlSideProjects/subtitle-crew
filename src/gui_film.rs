@@ -186,6 +186,10 @@ impl Studio {
                         Ok(film) => {
                             this.lookup.candidate = Some(film);
                             this.flow.log("比對完成，等待確認");
+                            #[cfg(test)]
+                            if smoke_endpoint().is_some() {
+                                eprintln!("SMOKE_FILM_READY");
+                            }
                         }
                         Err(LookupError::Cancelled) => {
                             this.status = "已取消片介輸入".into();

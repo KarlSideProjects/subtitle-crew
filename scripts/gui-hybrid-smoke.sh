@@ -14,6 +14,7 @@ if [[ ${1:-} == --inside ]]; then
     trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true; if [[ -f "$HYBRID_TMP/child.pid" ]]; then kill -- -$(cat "$HYBRID_TMP/child.pid") 2>/dev/null || true; fi' EXIT
     wait_event() {
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 60))"
+        gui_sync
     }
     for n in {1..300}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -26,13 +27,11 @@ if [[ ${1:-} == --inside ]]; then
     capture() {
         local name=$1
         gui_probe_capture "$name"
-        sleep 1
+        gui_sync
         ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$HYBRID_LOG/$name.png"
-        xdotool windowsize "$window" 980 660
-        sleep 1
+        gui_resize 980 660
         ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$HYBRID_LOG/$name-small.png"
-        xdotool windowsize "$window" 1200 760
-        sleep 1
+        gui_resize 1200 760
     }
     wait_event SMOKE_HYBRID_SETTINGS
     capture settings
@@ -43,7 +42,7 @@ if [[ ${1:-} == --inside ]]; then
     wait_event 'SMOKE_HYBRID_EVENT 0/1'
     capture route
     xdotool mousemove --window "$window" 825 50 click 1
-    sleep 2
+    gui_sync
     capture journey
     xdotool mousemove --window "$window" 573 488 click 1
     wait_event 'SMOKE_METHOD prompt'

@@ -20,17 +20,7 @@ stop_video_holds() {
 trap 'gui_probe_exit "$?"; stop_video_holds; kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; kill "$app" ${operation_recording:-} ${translation_recording:-} 2>/dev/null || true' EXIT
 wait_event() {
     gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 40))"
-}
-wait_home_after() {
-    local deadline=$((SECONDS + 40))
-    wait_event "$1"
-    until gui_home_redrawn "$SMOKE_LOG/journey.log" "$1"; do
-        if ! kill -0 "$app" 2>/dev/null || (( SECONDS >= deadline )); then
-            printf '首頁未在事件後重畫：%s\n' "$1" >&2
-            return 1
-        fi
-        sleep .2
-    done
+    gui_sync
 }
 for n in {1..150}; do
     window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -53,7 +43,7 @@ capture_frame() {
             done
             ;;
         *)
-            sleep 1
+            gui_sync
             ffmpeg -y -loglevel error -f x11grab -video_size "$size" -i "$DISPLAY+172,110" -frames:v 1 "$path"
             ;;
     esac
@@ -62,10 +52,9 @@ capture() {
     local name=$1
     gui_probe_capture "$name"
     capture_frame "$name" 1200x760 ""
-    xdotool windowsize "$window" 980 660
+    gui_resize 980 660
     capture_frame "$name" 980x660 -small
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
 }
 wait_event 'SMOKE_JOURNEY home'
 choose_file() { xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1; }
@@ -88,7 +77,6 @@ if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
     }
     expected=
     elapsed=0
-    sleep 1
     for stage in probe extract preview fps-rate fps; do
         echo "$stage" > "$SMOKE_LOG/case"
         expected+="$stage"$'\n'
@@ -133,11 +121,10 @@ if [[ ${GUI_LOADING_VIDEO:-} == 1 ]]; then
     exit 0
 fi
 if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
-    sleep 1
     choose_file
-    wait_home_after SMOKE_FILE_CANCELLED
+    wait_event SMOKE_FILE_CANCELLED
     choose_file
-    wait_home_after SMOKE_FILE_FAILED
+    wait_event SMOKE_FILE_FAILED
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
     choose_file
     wait_event 'SMOKE_FILE_LOADING 讀取字幕檔' 2
@@ -154,7 +141,6 @@ if [[ ${GUI_LOADING_ONLY:-} == 1 ]]; then
     exit 0
 fi
 if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
-    sleep 1
     xdotool windowfocus "$window" mousemove --window "$window" 200 538 click 1
     wait_event 'SMOKE_FILE_LOADING 尋找影片字幕軌'
     wait_event 'SMOKE_JOURNEY_STAGE reading'
@@ -166,11 +152,10 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event SMOKE_ASR_PICKER
     capture audio-tracks
     xdotool key Escape
-    wait_home_after SMOKE_ASR_CANCELLED
+    wait_event SMOKE_ASR_CANCELLED
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event SMOKE_ASR_PICKER 2
-    sleep .6
     xdotool mousemove --window "$window" 500 335 click 1
     wait_event 'SMOKE_ASR_SELECTED 2'
     wait_event SMOKE_ASR_LIVE_DOWNLOAD
@@ -284,21 +269,21 @@ capture settings-models
 if [[ -z ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     xdotool mousemove --window "$window" 909 490 click 1
     wait_event 'SMOKE_TUNING_OPEN true'
-    sleep .4
     for point in '908 141' '793 220' '760 296' '787 370' '831 447'; do
         read -r x y <<< "$point"
         xdotool mousemove --window "$window" "$x" "$y" click 1
-        sleep .2
+        gui_sync
     done
     wait_event 'SMOKE_TUNING_DRAFT' 5
     grep -Fq 'temperature: Some(0.3), thinking: Some(false), effort: None, top_p: Some(0.85), presence_penalty: Some(0.05), frequency_penalty: Some(0.1)' "$SMOKE_LOG/journey.log"
     capture model-controls
     xdotool mousemove --window "$window" 921 578 click 1
     wait_event 'SMOKE_TUNING_OPEN false'
-    sleep .5
 fi
 xdotool mousemove --window "$window" 300 390 click 1
-xdotool windowfocus "$window" mousemove --window "$window" 300 268 click 1 key ctrl+a ctrl+c
+gui_sync
+xdotool mousemove --window "$window" 300 268 click 1 key ctrl+a ctrl+c
+gui_sync
 [[ $(xclip -selection clipboard -o) == mock-alt ]]
 # Clear only the form fields; cancel leaves the original settings untouched.
 xdotool mousemove --window "$window" 300 180 click 1 key ctrl+a BackSpace
@@ -307,6 +292,7 @@ wait_event 'SMOKE_SETTINGS_HELP model_name true'
 xdotool mousemove --window "$window" 300 295 click 1 key ctrl+a BackSpace
 capture settings-input
 xdotool key Escape
+gui_sync
 home_count=$(grep -cF 'SMOKE_JOURNEY home' "$SMOKE_LOG/journey.log")
 xdotool mousemove --window "$window" 1120 32 click 1
 wait_event 'SMOKE_JOURNEY_SETTINGS close'
@@ -316,7 +302,6 @@ capture home-v11
 xdotool mousemove --window "$window" 200 538 click 1
 wait_event 'SMOKE_JOURNEY ready'
 wait_event 'SMOKE_JOURNEY_READY_VERSION 11'
-sleep 3
 capture ready
 wait "$operation_recording"
 operation_recording=
@@ -345,34 +330,33 @@ if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     wait_event 'SMOKE_INLINE confirm_names'
     xdotool windowfocus "$window" key ctrl+Return
 fi
-wait_event SMOKE_TRANSLATION_STARTED
-wait_event 'SMOKE_JOURNEY_STAGE translating' "$((translated_frames + 1))"
+# Hold the model as soon as the stage starts; syncing first could let it pass.
+gui_probe_wait SMOKE_TRANSLATION_STARTED 1 "$((SECONDS + 40))"
+gui_probe_wait 'SMOKE_JOURNEY_STAGE translating' "$((translated_frames + 1))" "$((SECONDS + 40))"
+kill -STOP "$SMOKE_MOCK_PID"
+gui_sync
 if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_INLINE confirm_names'; fi
 xdotool mousemove --window "$window" 1140 112 click 1
 wait_event 'SMOKE_FLOW_DETAILS closed'
 xdotool mousemove --window "$window" 1140 112 click 1
 wait_event 'SMOKE_FLOW_DETAILS open'
-kill -STOP "$SMOKE_MOCK_PID"
 capture working
 # Record both layouts while the model is held, so movement remains observable.
 ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 15 -i "$DISPLAY+172,110" -t 3 -c:v mpeg4 "$SMOKE_LOG/journey-working.mp4"
-xdotool windowsize "$window" 980 660
-sleep 1
+gui_resize 980 660
 ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -framerate 15 -i "$DISPLAY+172,110" -t 3 -c:v mpeg4 "$SMOKE_LOG/journey-working-small.mp4"
-xdotool windowsize "$window" 1200 760
-sleep 1
+gui_resize 1200 760
 wait "$translation_recording"
 translation_recording=
 kill -CONT "$SMOKE_MOCK_PID"
 for stage in reviewing editing verifying; do
-    wait_event "SMOKE_JOURNEY_STAGE $stage"
+    gui_probe_wait "SMOKE_JOURNEY_STAGE $stage" 1 "$((SECONDS + 40))"
     kill -STOP "$SMOKE_MOCK_PID"
     capture "$stage"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 15 -i "$DISPLAY+172,110" -t 1.5 -c:v mpeg4 "$SMOKE_LOG/journey-$stage.mp4"
-    xdotool windowsize "$window" 980 660
-    sleep .5
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -framerate 15 -i "$DISPLAY+172,110" -t 1.5 -c:v mpeg4 "$SMOKE_LOG/journey-$stage-small.mp4"
-    xdotool windowsize "$window" 1200 760
+    gui_resize 1200 760
     kill -CONT "$SMOKE_MOCK_PID"
 done
 wait_event 'SMOKE_TRANSLATION_FINISHED'
@@ -406,7 +390,6 @@ if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     wait_event 'SMOKE_STATION live'
     xdotool mousemove --window "$window" 564 110 click 1
     wait_event 'SMOKE_INSPECT Cues'
-    sleep .3
     xdotool mousemove --window "$window" 520 325 click 1
     wait_event 'SMOKE_INSPECT_CUE 1'
     capture cues
@@ -415,7 +398,6 @@ if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     capture batches
     xdotool mousemove --window "$window" 1078 276 click 1
     wait_event 'SMOKE_INSPECT_FILTER model'
-    sleep .3
     xdotool mousemove --window "$window" 480 110 click 1
     wait_event 'SMOKE_INSPECT Route'
 fi
@@ -435,7 +417,7 @@ python3 assets/cat/check_capture.py \
     "$SMOKE_LOG/journey-verifying.mp4" "$SMOKE_LOG/journey-verifying-small.mp4"
 xdotool mousemove --window "$window" 200 580 click 1
 if [[ ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
-    sleep 1
+    gui_sync
     xdotool mousemove --window "$window" 270 18 click 1
 else
     wait_event SMOKE_FINAL_REVIEW
@@ -444,10 +426,8 @@ else
     wait_event 'SMOKE_FINAL_FILTER pending 1'
     xdotool mousemove --window "$window" 160 735 click 1
     wait_event 'SMOKE_FINAL_BACK guide'
-    sleep 1
     xdotool mousemove --window "$window" 200 580 click 1
     wait_event 'SMOKE_FINAL_RESUME Pending 1'
-    sleep .5
     xdotool mousemove --window "$window" 45 146 click 1
     wait_event 'SMOKE_FINAL_FILTER all 1'
     xdotool mousemove --window "$window" 995 26 click 1

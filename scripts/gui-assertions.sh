@@ -22,15 +22,6 @@ gui_event_count() {
     [[ $status == 0 || $status == 1 ]] || { printf '讀取事件失敗：%s\n' "$1" >&2; return 1; }
     printf '%s\n' "$count"
 }
-# Events precede the redraw that makes the home button clickable again.
-gui_home_redrawn() {
-    gui_log_check "$1" || return 1
-    awk -v event="$2" '
-        index($0, event) == 1 { seen = 1; home = 0; next }
-        seen && $0 == "SMOKE_JOURNEY home" { home = 1 }
-        END { exit !home }
-    ' "$1"
-}
 # The synthetic repair has one failed first cue and two successful cues.
 gui_repair_requests() {
     local log=$1 mode=$2 expected

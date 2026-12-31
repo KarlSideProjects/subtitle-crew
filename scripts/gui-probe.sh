@@ -29,6 +29,24 @@ gui_probe_wait() {
     return "$status"
 }
 
+# Clicks and screenshots are only valid once earlier input has been drawn.
+gui_sync() {
+    local seen deadline=$((SECONDS + 30))
+    seen=$(gui_event_count "$gui_probe_log" SMOKE_SYNC) || return 1
+    xdotool "$@" windowfocus "$window" key F12
+    until (( $(gui_event_count "$gui_probe_log" SMOKE_SYNC) > seen )); do
+        if ! kill -0 "$app" 2>/dev/null || (( SECONDS >= deadline )); then
+            printf '畫面未在期限內完成更新\n' >&2
+            return 1
+        fi
+        sleep .02
+    done
+}
+
+gui_resize() {
+    gui_sync windowsize "$window" "$1" "$2"
+}
+
 gui_probe_capture() {
     local frame=$1
     [[ $frame =~ ^[a-z0-9-]+$ ]] || return 2
@@ -41,7 +59,7 @@ gui_probe_exit() {
     printf 'script=%s line=%d elapsed=%ds status=%d\n' "$gui_probe_script" \
         "${gui_probe_failed_line:-0}" "$((SECONDS - gui_probe_started))" "$status" >> "$gui_probe_dir/trace.txt"
     if (( status )); then
-        grep -ohE '^SMOKE_[A-Z0-9_]+' "$gui_probe_log" 2>/dev/null | tail -n 35 > "$gui_probe_dir/observed.txt" || true
+        grep -ohE '^SMOKE_[A-Z0-9_]+' "$gui_probe_log" 2>/dev/null | grep -vx SMOKE_SYNC | tail -n 35 > "$gui_probe_dir/observed.txt" || true
         if [[ -n ${window:-} && -n ${DISPLAY:-} ]]; then
             local geometry
             geometry=$(xwininfo -id "$window" 2>/dev/null | awk '

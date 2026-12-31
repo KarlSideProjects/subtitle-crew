@@ -11,6 +11,7 @@ if [[ ${1:-} == --inside ]]; then
     trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true' EXIT
     wait_event() {
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 120))"
+        gui_sync
     }
     for n in {1..150}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
@@ -20,13 +21,10 @@ if [[ ${1:-} == --inside ]]; then
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
     wait_event 'SMOKE_JOURNEY home'
-    sleep 2
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event 'SMOKE_JOURNEY ready'
-    sleep 2
     xdotool mousemove --window "$window" 200 590 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
-    sleep 2
     gui_forbid_event "$CASE_DIR/app.log" SMOKE_FILM_LOOKUP
     screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
     screenshot 1200x760 initial
@@ -55,8 +53,7 @@ if [[ ${1:-} == --inside ]]; then
     [[ $height != 660 ]] || row_y=355
     continue_y=548
     [[ $height != 660 ]] || continue_y=498
-    xdotool windowsize "$window" "$width" "$height"
-    sleep 1
+    gui_resize "$width" "$height"
     click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
     screenshot "$CASE_SIZE" pending
     cp "$requests" "$CASE_DIR/before-repair.log"
@@ -73,7 +70,6 @@ if [[ ${1:-} == --inside ]]; then
         if [[ $CASE_KIND == cancel ]]; then
             click "$((width - 171))" 590
             wait_event 'SMOKE_REPAIR_CANCEL_EDIT 1'
-            sleep .5
             cmp "$CASE_DIR/before-repair.log" "$requests"
             gui_forbid_event "$log" 'SMOKE_REPAIR_SAVE_EDIT'
             gui_forbid_event "$log" 'SMOKE_REPAIR_CONTINUE'
@@ -92,7 +88,6 @@ if [[ ${1:-} == --inside ]]; then
             xdotool key ctrl+Return
         fi
         wait_event 'SMOKE_REPAIR_SAVE_EDIT 1'
-        sleep .5
         cmp "$CASE_DIR/before-repair.log" "$requests"
         gui_repair_waits_for_review "$log" "$requests"
         screenshot "$CASE_SIZE" saved
@@ -110,7 +105,6 @@ if [[ ${1:-} == --inside ]]; then
         fi
         started=2
         wait_event SMOKE_TRANSLATION_FINISHED "$started"
-        sleep .5
         diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' "$expected") "$requests"
         gui_repair_waits_for_review "$log" "$requests" "$started"
     fi

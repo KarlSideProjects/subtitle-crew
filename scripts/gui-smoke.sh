@@ -26,6 +26,19 @@ if [[ ${1:-} == --inside ]]; then
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
     wait_event() {
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 30))"
+        gui_sync
+    }
+    # Hold the model as soon as work starts, so it cannot finish before the cancel click.
+    hold_translation() {
+        gui_probe_wait SMOKE_TRANSLATION_STARTED "$1" "$((SECONDS + 30))"
+        kill -STOP "$SMOKE_MOCK_PID"
+        gui_sync
+    }
+    cancel_translation() {
+        xdotool mousemove --window "$window" "$1" 50 click 1
+        gui_sync
+        kill -CONT "$SMOKE_MOCK_PID"
+        wait_event SMOKE_TRANSLATION_FINISHED "$2"
     }
     # X11 can expose the window before GPUI paints its first clickable frame.
     deadline=$((SECONDS + 30))
@@ -36,27 +49,22 @@ if [[ ${1:-} == --inside ]]; then
         (( SECONDS < deadline )) || { echo '首頁選影片按鈕未就緒' >&2; exit 1; }
         sleep .2
     done
-    xdotool windowfocus --sync "$window" mousemove --window "$window" 538 600 sleep .3 click 1
+    gui_sync
+    xdotool mousemove --window "$window" 538 600 click 1
     wait_event SMOKE_FILE_LOADED
     xdotool mousemove --window "$window" 1128 50 click 1
-    sleep 1
+    gui_sync
     xdotool mousemove --window "$window" 148 90 click 1
-    sleep 2
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/loaded.png"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/quality.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/quality-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     xdotool mousemove --window "$window" 460 50 click 1
-    wait_event SMOKE_TRANSLATION_STARTED
-    # The event precedes the frame that replaces the toolbar buttons.
-    sleep .5
+    hold_translation 1
     gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
-    xdotool mousemove --window "$window" 460 50 click 1
-    wait_event SMOKE_TRANSLATION_FINISHED
-    sleep .5
+    cancel_translation 460 1
     gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_LOOKUP
     xdotool mousemove --window "$window" 50 90 click 1
     wait_event SMOKE_FILE_LOADED 2
@@ -66,62 +74,51 @@ if [[ ${1:-} == --inside ]]; then
     touch "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input'
-    sleep .4
     xdotool windowfocus "$window" key ctrl+Return
+    hold_translation 2
     wait_event SMOKE_NO_FILM
-    wait_event SMOKE_TRANSLATION_STARTED 2
     gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-fallback.png"
-    xdotool mousemove --window "$window" 458 50 click 1
-    wait_event SMOKE_TRANSLATION_FINISHED 2
-    sleep .5
+    cancel_translation 458 2
     rm "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 2
-    sleep .75
     xdotool windowfocus "$window" key Escape
-    sleep .5
+    gui_sync
     gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_APPLIED
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 3
-    sleep .4
     xdotool windowfocus "$window" key ctrl+Return
-    sleep 1
+    wait_event SMOKE_FILM_READY
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-small.png"
     xdotool windowfocus "$window" key Return
-    xdotool windowsize "$window" 1200 760
+    hold_translation 3
+    gui_resize 1200 760
     wait_event SMOKE_FILM_APPLIED
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/translating.png"
-    xdotool mousemove --window "$window" 458 50 click 1
-    sleep 3
+    cancel_translation 458 3
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/stopped.png"
-    xdotool windowsize "$window" 980 660
-    sleep .5
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/stopped-small.png"
-    xdotool windowsize "$window" 1200 760
+    gui_resize 1200 760
     xdotool mousemove --window "$window" 478 50 click 1
-    sleep 4
+    wait_event SMOKE_TRANSLATION_STARTED 4
+    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/resumed.png"
+    wait_event SMOKE_TRANSLATION_FINISHED 4
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/translated.png"
-    xdotool mousemove --window "$window" 988 510 click 1
-    sleep .6
-    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/reviewing.png"
-    sleep 3
     xdotool mousemove --window "$window" 1078 540 click 5 click 5 click 5
-    sleep 1
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/scrolled.png"
     xdotool mousemove --window "$window" 1018 696 click 1
     wait_event 'SMOKE_INLINE edit'
-    sleep .4
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     xdotool windowfocus "$window" key ctrl+a ctrl+c
+    gui_sync
     [[ $(xclip -selection clipboard -o) == '模擬翻譯 0' ]]
     xdotool type --clearmodifiers 'Edited translation'
     xdotool key ctrl+Return
@@ -129,8 +126,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 588 50 click 1
     wait_event SMOKE_FINAL_REVIEW
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review-small.png"
     xdotool mousemove --window "$window" 290 146 click 1
     wait_event 'SMOKE_FINAL_FILTER disputed 1'
@@ -142,7 +138,6 @@ if [[ ${1:-} == --inside ]]; then
     wait_event 'SMOKE_INLINE_SAVED edit' 2
     gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_BULK
     wait_event 'SMOKE_FINAL_PASS 1 true'
-    sleep .4
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/pass-complete.png"
     xdotool mousemove --window "$window" 99 292 click 1
     wait_event SMOKE_PASSED_EXPORT
@@ -152,10 +147,8 @@ if [[ ${1:-} == --inside ]]; then
     wait_event 'SMOKE_FINAL_FILTER passed 1'
     xdotool mousemove --window "$window" 55 636 click 1
     wait_event 'SMOKE_FINAL_BACK workbench'
-    sleep .5
     xdotool mousemove --window "$window" 588 50 click 1
     wait_event 'SMOKE_FINAL_RESUME Passed 1'
-    sleep .5
     xdotool mousemove --window "$window" 245 636 click 1
     wait_event 'SMOKE_SAVED save'
     python3 - "$SMOKE_TMP/review.json" <<'PY'
@@ -175,29 +168,28 @@ PY
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/export.srt"
     xdotool mousemove --window "$window" 55 636 click 1
     wait_event 'SMOKE_FINAL_BACK workbench' 2
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"
     xdotool mousemove --window "$window" 925 285 click 1
-    sleep 1
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/history.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     xdotool mousemove --window "$window" 1150 293 click 1
+    gui_sync
     xdotool mousemove --window "$window" 70 485 click 1
     wait_event 'SMOKE_SMART_OUTCOME 1 1 0'
     wait_event SMOKE_TRANSLATION_FINISHED 5
     xdotool mousemove --window "$window" 870 362 click 1
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/smart-complete.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/smart-complete-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     # Switch to the retained story workflow through the advanced settings editor.
     xdotool mousemove --window "$window" 590 98 click 1
     wait_event 'SMOKE_INLINE advanced'
     xdotool windowfocus "$window" key ctrl+a ctrl+c
+    gui_sync
     xclip -selection clipboard -o > "$SMOKE_TMP/advanced.json"
     python3 - "$SMOKE_TMP/advanced.json" <<'PYJSON'
 import json, sys
@@ -212,8 +204,8 @@ PYJSON
     xclip -selection clipboard -i "$SMOKE_TMP/advanced.json"
     xdotool windowfocus "$window" key ctrl+v ctrl+Return
     wait_event 'SMOKE_INLINE_SAVED advanced'
-    sleep .5
     xdotool mousemove --window "$window" 200 245 click 1
+    gui_sync
     finished_count=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_TRANSLATION_FINISHED)
     xdotool mousemove --window "$window" 468 50 click 1
     # Keep the original 12 + 25 second budget for both milestones.
@@ -234,6 +226,7 @@ PYJSON
     }
     wait_for_v11 SMOKE_V11_STORY
     kill -STOP "$SMOKE_MOCK_PID"
+    gui_sync
     ensure_running() {
         local completed finished
         completed=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_V11_COMPLETE) || exit 1
@@ -248,37 +241,34 @@ PYJSON
     sleep .5
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-later.png"
-    xdotool windowsize "$window" 980 660
-    sleep .3
+    gui_resize 980 660
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-small.png"
     sleep .5
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-small-later.png"
-    xdotool windowsize "$window" 1200 760
+    gui_resize 1200 760
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -framerate 12 -i "$DISPLAY+172,110" -t 3 -c:v mpeg4 "$SMOKE_LOG/v11-running.mp4"
     ensure_running
     kill -CONT "$SMOKE_MOCK_PID"
     wait_for_v11 SMOKE_V11_COMPLETE
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11.png"
     xdotool mousemove --window "$window" 73 175 click 1
-    sleep 1
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-settings.png"
     xdotool mousemove --window "$window" 220 205 click 1
     deadline=$((SECONDS + 5))
     wait_for_v11 SMOKE_CHINESE_PUNCTUATION\ ON
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-settings-small.png"
     xdotool mousemove --window "$window" 170 205 click 1
     deadline=$((SECONDS + 5))
     wait_for_v11 SMOKE_CHINESE_PUNCTUATION\ OFF
     xdotool mousemove --window "$window" 770 354 click 1
-    sleep 1
-    grep -q "SMOKE_V11_DEPTH 4" "$SMOKE_LOG/app.log"
+    wait_event "SMOKE_V11_DEPTH 4"
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-semantic-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-semantic.png"
     exit
 fi

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source scripts/gui-probe.sh
 cd "$(dirname "$0")/.."
+source scripts/gui-assertions.sh
+source scripts/gui-probe.sh
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_BLIND_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT=http://127.0.0.1:1/v1/chat/completions
@@ -18,54 +19,50 @@ if [[ ${1:-} == --inside ]]; then
         sleep .2
     done
     [[ -n ${window:-} ]]
-    for n in {1..150}; do grep -q 'SMOKE_BLIND_PAGE 0' "$BLIND_LOG/app.log" && break; sleep .2; done
-    grep -q 'SMOKE_BLIND_PAGE 0' "$BLIND_LOG/app.log"
+    wait_event() {
+        gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 30))"
+        gui_sync
+    }
+    tap() { xdotool mousemove --window "$window" "$1" "$2" click 1; gui_sync; }
+    press() {
+        local key
+        for key in "$@"; do xdotool key "$key"; gui_sync; done
+    }
+    wait_event 'SMOKE_BLIND_PAGE 0'
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
-    sleep 2
+    gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/blind.png"
-    xdotool windowsize "$window" 980 660
-    sleep 2
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/blind-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
+    gui_resize 1200 760
     if [[ ${BLIND_CAPTURE_ONLY:-} ]]; then exit; fi
     # The following coordinates target the synthetic screen captured above.
-    xdotool mousemove --window "$window" 108 457 click 1
-    sleep 1
+    tap 108 457
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/reasons.png"
-    xdotool windowsize "$window" 980 660
-    sleep 1
+    gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/reasons-small.png"
-    xdotool windowsize "$window" 1200 760
-    sleep 1
-    xdotool mousemove --window "$window" 35 541 click 1
-    sleep 1
+    gui_resize 1200 760
+    tap 35 541
     grep -q 'SMOKE_BLIND_VERDICT error 人稱' "$BLIND_LOG/app.log"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/second.png"
-    xdotool mousemove --window "$window" 40 457 click 1
-    sleep .5
-    xdotool mousemove --window "$window" 40 457 click 1
-    sleep 1
+    tap 40 457
+    tap 40 457
     grep -q 'SMOKE_BLIND_PAGE 3' "$BLIND_LOG/app.log"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/complete.png"
-    xdotool mousemove --window "$window" 170 212 click 1
-    for n in {1..50}; do grep -q 'SMOKE_BLIND_APPROVAL' "$BLIND_LOG/app.log" && break; sleep .2; done
+    tap 170 212
+    wait_event SMOKE_BLIND_APPROVAL
     grep -q 'SMOKE_BLIND_ISSUES.*盲審人工標記有錯：人稱' "$BLIND_LOG/app.log"
     grep -q 'SMOKE_BLIND_APPROVAL blocked=true accepted=true' "$BLIND_LOG/app.log"
-    source scripts/gui-assertions.sh
     log="$BLIND_LOG/app.log"
     capture_message() {
-        sleep .5
+        gui_sync
         ffmpeg -y -loglevel error -f x11grab -video_size "$2" -i "$DISPLAY+172,110" -frames:v 1 "$BLIND_LOG/message-$1.png"
     }
-    tap() { xdotool mousemove --window "$window" "$1" "$2" click 1; sleep .4; }
-    xdotool windowfocus "$window"
     capture_message summary 1200x760
     tap 1124 680
     gui_require_event "$log" 'SMOKE_FINAL_PANEL message true'
     capture_message first 1200x760
-    xdotool windowsize "$window" 980 660
-    sleep .6
+    gui_resize 980 660
     xdotool mousemove --window "$window" 415 243 click --repeat 6 --delay 55 5
     capture_message middle 980x660
     xdotool click --repeat 35 --delay 55 5
@@ -79,8 +76,7 @@ if [[ ${1:-} == --inside ]]; then
     capture_message disputes 980x660
     tap 316 270
     gui_require_event "$log" 'SMOKE_INLINE edit'
-    xdotool key Escape
-    sleep .4
+    press Escape
     gui_forbid_event "$log" SMOKE_INLINE_SAVED
     gui_forbid_event "$log" SMOKE_BULK
     gui_forbid_event "$log" SMOKE_FINAL_PASS
@@ -103,19 +99,18 @@ if [[ ${1:-} == --inside ]]; then
     tap 54 178
     gui_require_event "$log" 'SMOKE_FINAL_FILTER all 3'
     before_keys=$(wc -l <"$log")
-    xdotool key ctrl+p
-    sleep .3
+    press ctrl+p
     gui_forbid_event "$log" SMOKE_FINAL_PASS
     tap 422 518
     gui_require_event "$log" 'SMOKE_FINAL_CUE 2'
-    xdotool key --delay 280 Left Right
+    press Left Right
     xdotool keydown p
+    # Hold long enough for X11 key repeat to start.
     sleep 1.2
     xdotool keyup p
-    sleep .3
+    gui_sync
     gui_forbid_event "$log" 'SMOKE_FINAL_PASS 3'
-    xdotool key --delay 280 p p
-    sleep .6
+    press p p
     tail -n "+$((before_keys + 1))" "$log" | grep -E '^SMOKE_FINAL_(CUE|PASS) ' >"$BLIND_LOG/steps"
     diff -u - "$BLIND_LOG/steps" <<'STEPS'
 SMOKE_FINAL_PASS 1 true
@@ -127,13 +122,15 @@ SMOKE_FINAL_CUE 3
 SMOKE_FINAL_PASS 3 true
 STEPS
     tap 960 16
+    wait_event SMOKE_CLOSE_KEPT
     gui_require_event "$BLIND_LOG/close.log" cancel
     touch "$BLIND_LOG/fail"
     tap 960 16
+    wait_event SMOKE_CLOSE_KEPT 2
     gui_require_event "$BLIND_LOG/close.log" failed-path
     capture_message save-error 980x660
     touch "$BLIND_LOG/save"
-    tap 960 16
+    xdotool mousemove --window "$window" 960 16 click 1
     wait "$app"
     python3 - "$BLIND_LOG/progress.json" <<'PY'
 import json, sys
