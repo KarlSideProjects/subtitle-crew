@@ -26,6 +26,9 @@ gui_probe_wait SMOKE_ASR_PICKER 1 "$SECONDS"
 gui_probe_capture audio-tracks
 gui_probe_wait SMOKE_ASR_SELECTED 1 "$SECONDS"
 SH
+printf '%s\n' 'private clue: sample-not-for-upload' '等待事件失敗：SMOKE_ASR_SELECTED（0/1）' \
+    'AssertionError: 980x660 第 1 次本機模型按鈕未顯示成功提示' > "$log/journey-session.log"
+touch "$log/model-buttons-failed-980x660.png" "$log/model-local-980x660-1.png" "$log/model-buttons-failed-sample.png"
 status=0
 if command -v xvfb-run >/dev/null && command -v xwininfo >/dev/null && command -v ffmpeg >/dev/null; then
     xvfb-run -a -s '-screen 0 640x480x24' bash scripts/gui-fixture.sh "$log" || status=$?
@@ -43,6 +46,10 @@ report="target/gui-diagnostics/$run/gui-smoke/asr"
 grep -qE '^event=SMOKE_ASR_SELECTED expected=1 observed=0 elapsed=[0-9]+s status=1$' "$report/trace.txt"
 grep -qE '^script=gui-fixture.sh line=[1-9][0-9]* elapsed=[0-9]+s status=1$' "$report/trace.txt"
 grep -qx 'SMOKE_ASR_PICKER' "$report/observed.txt"
+grep -qx '等待事件失敗：SMOKE_ASR_SELECTED（0/1）' "$report/reasons.txt"
+grep -qx 'AssertionError: 980x660 第 1 次本機模型按鈕未顯示成功提示' "$report/reasons.txt"
+[[ -e $report/model-buttons-failed-980x660.png ]]
+[[ ! -e $report/model-local-980x660-1.png && ! -e $report/model-buttons-failed-sample.png && ! -e $report/journey-session.log ]]
 [[ ! -e $report/request.log && ! -e $report/app.log ]]
 if [[ -f $log/failure.png ]]; then cmp "$log/failure.png" "$report/failure.png"; fi
 ln -s "$run" target/gui-runs/run.Alias

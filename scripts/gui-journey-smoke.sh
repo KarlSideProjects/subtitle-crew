@@ -26,7 +26,7 @@ for n in {1..150}; do
     window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
     [[ -n $window ]] && break
     kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/journey.log" >&2; exit 1; }
-    sleep .2
+    sleep .2 # wait: 輪詢
 done
 [[ -n ${window:-} ]]
 xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
@@ -39,7 +39,7 @@ capture_frame() {
                 if python3 assets/cat/check_capture.py --ready "$path"; then break; fi
                 kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/journey.log" >&2; exit 1; }
                 if (( SECONDS >= deadline )); then printf 'Timed out waiting for crew image: %s\n' "$path" >&2; exit 1; fi
-                sleep .2
+                sleep .2 # wait: 輪詢
             done
             ;;
         *)
@@ -442,7 +442,7 @@ else
     wait_event 'SMOKE_JOURNEY_DECIDE reject'
     xdotool mousemove --window "$window" 345 735 click 1
 fi
-for n in {1..150}; do [[ -f "$SMOKE_TMP/journey-export.srt" ]] && break; sleep .2; done
+for n in {1..150}; do [[ -f "$SMOKE_TMP/journey-export.srt" ]] && break; sleep .2; done # wait: 輪詢
 test -f "$SMOKE_TMP/journey-export.srt"
 gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_JOURNEY exported'
 grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/journey-export.srt"

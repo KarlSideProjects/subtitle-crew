@@ -8,7 +8,7 @@ if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_BLIND_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT=http://127.0.0.1:1/v1/chat/completions
     unset WAYLAND_DISPLAY
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$BLIND_LOG/app.log" 2>&1 &
+    "$SMOKE_APP" gui_tests::gui_smoke --ignored --exact --nocapture >"$BLIND_LOG/app.log" 2>&1 &
     app=$!
     gui_probe_start "$BLIND_LOG" "$BLIND_LOG/app.log" "${0##*/}"
     trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true' EXIT
@@ -16,7 +16,7 @@ if [[ ${1:-} == --inside ]]; then
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n ${window:-} ]] && break
         kill -0 "$app" 2>/dev/null || { cat "$BLIND_LOG/app.log" >&2; exit 1; }
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     [[ -n ${window:-} ]]
     wait_event() {
@@ -106,7 +106,7 @@ if [[ ${1:-} == --inside ]]; then
     press Left Right
     xdotool keydown p
     # Hold long enough for X11 key repeat to start.
-    sleep 1.2
+    sleep 1.2 # wait: 長按本身就是測試內容
     xdotool keyup p
     gui_sync
     gui_forbid_event "$log" 'SMOKE_FINAL_PASS 3'
@@ -147,7 +147,10 @@ source scripts/gui-run.sh
 BLIND_LOG=$(gui_run_dir gui-blind-smoke)
 export BLIND_LOG
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'gui_remove_tmp "$tmp" || exit 1' EXIT
+SMOKE_APP=$(gui_build_app "$BLIND_LOG/build.log")
+[[ -x $SMOKE_APP ]]
+export SMOKE_APP
 export XDG_RUNTIME_DIR="$tmp/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$tmp/bin"
 cat >"$tmp/bin/zenity" <<'DIALOG'
@@ -164,4 +167,4 @@ DIALOG
 chmod +x "$tmp/bin/zenity"
 export PATH="$tmp/bin:$PATH"
 export XAUTHORITY="$tmp/Xauthority"
-TMPDIR="$tmp" timeout 90s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside
+TMPDIR="$tmp" timeout 90s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside 2>&1 | tee "$BLIND_LOG/session.log"

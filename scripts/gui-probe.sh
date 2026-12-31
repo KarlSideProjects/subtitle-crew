@@ -21,7 +21,7 @@ gui_probe_wait() {
             status=1
             break
         fi
-        sleep .2
+        sleep .2 # wait: 輪詢事件
     done
     printf 'event=%s expected=%d observed=%d elapsed=%ds status=%d\n' \
         "$marker" "$count" "${found:-0}" "$((SECONDS - started))" "$status" >> "$gui_probe_dir/trace.txt"
@@ -39,12 +39,18 @@ gui_sync() {
             printf '畫面未在期限內完成更新\n' >&2
             return 1
         fi
-        sleep .02
+        sleep .02 # wait: 輪詢同步回報
     done
 }
 
 gui_resize() {
     gui_sync windowsize "$window" "$1" "$2"
+}
+
+# Only messages written by our own scripts may leave the machine; raw logs can hold subtitles.
+gui_failure_reasons() {
+    grep -hE '^(等待事件失敗：SMOKE_|缺少必要事件或讀取失敗：|出現禁止事件或讀取失敗：|補翻請求順序|畫面未在期限內完成更新|取消後程序尚未回收|未操作時誤判|首頁選影片按鈕未就緒|測試暫存目錄未能清除|AssertionError: |Timed out waiting for |Incomplete capture|Top bar|Crew |Wrong crew stage|Missing progress card|Progress card )' "$@" 2>/dev/null |
+        cut -c1-300 | tail -n 10 || true
 }
 
 gui_probe_capture() {

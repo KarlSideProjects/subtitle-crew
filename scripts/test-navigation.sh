@@ -22,8 +22,58 @@ for entry in entries:
 print("開發導覽路徑與符號通過")
 PY
 
+# Claude Code only loads .claude/skills; reads of longer documents get cut off.
+for skill in .agents/skills/*/; do
+    link=".claude/skills/$(basename "$skill")"
+    [[ $link/SKILL.md -ef $skill/SKILL.md ]] || { printf 'Claude Code 看不到技能，請建立連結 %s\n' "$link" >&2; exit 1; }
+done
+check_documents() {
+    python3 - "$@" <<'PY'
+import re
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+LIMIT = 48 * 1024
+
+
+def slug(heading):
+    return "".join(c for c in heading.strip().lower().replace(" ", "-") if c.isalnum() or c in "-_")
+
+
+def prose(path):
+    return re.sub(r"^```.*?^```", "", path.read_text(), flags=re.M | re.S)
+
+
+problems = []
+for name in sys.argv[1:]:
+    path = Path(name)
+    if path.name != "README.md" and path.stat().st_size > LIMIT:
+        problems.append(f"文件超過 {LIMIT // 1024} KB，請按主題拆開 {path}")
+    for link in re.findall(r"\]\(([^)\s]+)\)", prose(path)):
+        if re.match(r"[a-z]+:", link):
+            continue
+        target, _, anchor = unquote(link).partition("#")
+        target = path.parent / target if target else path
+        if not target.exists():
+            problems.append(f"連結的檔案不存在 {path} → {link}")
+        elif anchor and target.suffix == ".md":
+            anchors = {slug(h) for h in re.findall(r"^#+ (.+)$", prose(target), re.M)}
+            if slug(anchor) not in anchors:
+                problems.append(f"連結的標題不存在 {path} → {link}")
+sys.exit("\n".join(problems) or 0)
+PY
+}
+mapfile -d '' documents < <(find README.md AGENTS.md docs .agents -name '*.md' -print0)
+check_documents "${documents[@]}"
+
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
+printf '# 標題\n[壞連結](#不存在)\n' > "$temp/link.md"
+python3 -c 'print("字" * 20000)' > "$temp/long.md"
+for sample in link long; do
+    if check_documents "$temp/$sample.md" 2>/dev/null; then echo "文件檢查未攔下反例 $sample" >&2; exit 1; fi
+done
 mkdir -p "$temp/scripts" "$temp/bin"
 cp scripts/update-code-index.sh "$temp/scripts/"
 cat >"$temp/bin/codebase-memory-mcp" <<'STUB'

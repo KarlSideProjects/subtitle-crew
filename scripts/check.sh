@@ -5,7 +5,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 usage() {
-    printf '用法：%s [--no-gui | --asr | --settings | --loading | --crew | --preview | --ui | --windows]\n' "$0" >&2
+    printf '用法：%s [--no-gui | --asr | --settings | --loading | --crew | --preview | --ui | --slow | --windows]\n' "$0" >&2
     exit 2
 }
 (( $# <= 1 )) || usage
@@ -104,6 +104,14 @@ run_selected() {
         --ui)
             ./scripts/gui-smoke.sh --crew-only
             ./scripts/capture-ui.sh
+            ./scripts/gui-smoke.sh
+            ./scripts/gui-blind-smoke.sh
+            ./scripts/gui-hybrid-smoke.sh
+            ./scripts/gui-repair-smoke.sh --mock-built
+            ;;
+        --slow)
+            # Crew and preview suites measure animation timing, so slowed redraws do not apply.
+            export SUBTRANS_SMOKE_SLOW_MS=150
             ./scripts/gui-smoke.sh
             ./scripts/gui-blind-smoke.sh
             ./scripts/gui-hybrid-smoke.sh

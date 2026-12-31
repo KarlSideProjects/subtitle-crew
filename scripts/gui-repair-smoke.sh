@@ -6,7 +6,7 @@ source scripts/gui-probe.sh
 if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_JOURNEY_SMOKE=1 GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11 GIO_USE_VFS=local
     unset WAYLAND_DISPLAY
-    cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$CASE_DIR/app.log" 2>&1 & app=$!
+    "$SMOKE_APP" gui_tests::gui_smoke --ignored --exact --nocapture >"$CASE_DIR/app.log" 2>&1 & app=$!
     gui_probe_start "$CASE_DIR" "$CASE_DIR/app.log" "${0##*/}"
     trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true' EXIT
     wait_event() {
@@ -16,7 +16,7 @@ if [[ ${1:-} == --inside ]]; then
     for n in {1..150}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n $window ]] && break
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
@@ -134,7 +134,9 @@ for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.
 done
 [[ -r ${VK_DRIVER_FILES:-/nonexistent} ]]
 if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offline >"$run_dir/build-mock.log" 2>&1; fi
-cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run >"$run_dir/build-gui.log" 2>&1
+SMOKE_APP=$(gui_build_app "$run_dir/build-gui.log")
+[[ -x $SMOKE_APP ]]
+export SMOKE_APP
 for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
@@ -142,11 +144,7 @@ for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 can
     mock=
     cleanup_case() {
         [[ -z $mock ]] || { kill "$mock" 2>/dev/null || true; wait "$mock" 2>/dev/null || true; }
-        if ! awk -v dir="$case_tmp/" 'index($5, dir) == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo; then
-            rm -rf "$case_tmp"
-        else
-            printf '暫存目錄仍有掛載，保留：%s\n' "$case_tmp" >&2
-        fi
+        gui_remove_tmp "$case_tmp" || exit 1
     }
     trap cleanup_case EXIT
     mkdir -p "$case_tmp/bin" "$case_tmp/runtime"
@@ -182,7 +180,7 @@ SRT
     if [[ $CASE_KIND == batch ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
     if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
     target/debug/examples/mock 0 2>"$CASE_DIR/port" & mock=$!
-    for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done
+    for n in {1..100}; do [[ -s $CASE_DIR/port ]] && break; sleep .1; done # wait: 輪詢
     export SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$(cat "$CASE_DIR/port")/v1/chat/completions"
     PATH="$case_tmp/bin:$PATH" TMPDIR="$case_tmp" timeout 240s xvfb-run -a -s '-screen 0 1540x980x24' "$PWD/scripts/gui-repair-smoke.sh" --inside >"$CASE_DIR/session.log" 2>&1
     cleanup_case

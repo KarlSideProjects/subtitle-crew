@@ -28,7 +28,7 @@ wait_for() {
             printf '等待預覽失敗：%s\n' "$*" >&2
             return 1
         fi
-        sleep .04
+        sleep .04 # wait: 輪詢
     done
 }
 

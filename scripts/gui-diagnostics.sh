@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/gui-probe.sh
 run=${1:-}
 [[ $# == 1 && $run =~ ^run\.[A-Za-z0-9]+$ ]] || exit 2
 input="target/gui-runs/$run"
@@ -25,6 +26,10 @@ while IFS= read -r -d '' trace; do
     if [[ -f $folder/failure.png && ! -L $folder/failure.png ]]; then
         cp "$folder/failure.png" "$dest/"
     fi
+    find "$folder" -maxdepth 1 -type f -regextype posix-extended -regex '.*/model-buttons-failed-[0-9]+x[0-9]+\.png' -exec cp {} "$dest/" \;
+    find "$folder" -maxdepth 1 -type f -name '*session.log' -print0 | sort -z | while IFS= read -r -d '' session; do
+        gui_failure_reasons "$session"
+    done > "$dest/reasons.txt"
 done < <(find "$input" -maxdepth 3 -type f -name trace.txt -print0)
 # A runner may fail before opening a display.
 printf 'GUI run %s\n' "$run" > "$output/run.txt"

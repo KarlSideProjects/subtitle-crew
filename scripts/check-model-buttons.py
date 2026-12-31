@@ -28,7 +28,7 @@ def wait_for(read, matches, label):
         value = read()
         if matches(value):
             return value
-        time.sleep(0.05)
+        time.sleep(0.05)  # wait: 輪詢
     raise AssertionError(label)
 
 

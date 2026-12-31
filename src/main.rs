@@ -5178,6 +5178,14 @@ impl Render for CloseWindowTooltip {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Stretch every redraw so GUI scripts that race the screen fail here, not in CI.
+        #[cfg(test)]
+        if let Some(ms) = std::env::var("SUBTRANS_SMOKE_SLOW_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         #[cfg(test)]
         if std::env::var_os("SUBTRANS_CREW_SMOKE").is_some() {
             return gui_cat::crew_smoke();

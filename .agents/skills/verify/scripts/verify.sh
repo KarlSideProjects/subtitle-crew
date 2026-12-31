@@ -5,6 +5,7 @@ self=$(realpath "${BASH_SOURCE[0]}")
 cd "$(dirname "$self")/../../../.."
 source scripts/gui-assertions.sh
 source scripts/gui-probe.sh
+source scripts/gui-run.sh
 
 name=${VERIFY_NAME:-default}
 [[ $name =~ ^[a-z0-9-]+$ ]] || { echo 'VERIFY_NAME 只能用小寫英數和連字號' >&2; exit 2; }
@@ -22,7 +23,7 @@ serve() {
     SUBTRANS_MOCK_MODELS_FILE="$VERIFY_TMP/models" SUBTRANS_MOCK_JOURNEY_FILE="$VERIFY_TMP/smart" SUBTRANS_MOCK_FAST_FILE="$VERIFY_TMP/fast" \
         target/debug/examples/mock 0 2> "$VERIFY_TMP/port" &
     mock=$!
-    for _ in {1..100}; do [[ -s $VERIFY_TMP/port ]] && break; sleep .1; done
+    for _ in {1..100}; do [[ -s $VERIFY_TMP/port ]] && break; sleep .1; done # wait: 輪詢
     port=$(cat "$VERIFY_TMP/port")
     export SUBTRANS_JOURNEY_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$port/v1/chat/completions"
     "$VERIFY_APP" gui_tests::gui_smoke --ignored --exact --nocapture > "$run/app.log" 2>&1 &
@@ -31,7 +32,7 @@ serve() {
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n $window ]] && break
         kill -0 "$app" 2>/dev/null || die '程式在開窗前結束'
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     [[ -n ${window:-} ]] || die '30 秒內沒有開窗'
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
@@ -42,7 +43,7 @@ serve() {
 
 launch() {
     alive && die "「$name」已在執行。先 stop，或換一個 VERIFY_NAME"
-    for cmd in Xvfb xvfb-run xdotool ffmpeg dbus-run-session xwininfo xclip jq ss fusermount3 setsid; do command -v "$cmd" >/dev/null || die "缺少工具 $cmd"; done
+    for cmd in Xvfb xvfb-run xdotool ffmpeg dbus-run-session xwininfo xclip python3 ss fusermount3 setsid; do command -v "$cmd" >/dev/null || die "缺少工具 $cmd"; done
     unset VK_DRIVER_FILES
     for icd in /usr/share/vulkan/icd.d/lvp_icd{,.x86_64}.json; do [[ -r $icd ]] && export VK_DRIVER_FILES=$icd && break; done
     [[ -n ${VK_DRIVER_FILES:-} ]] || die '缺少 Mesa lavapipe Vulkan ICD'
@@ -54,8 +55,7 @@ launch() {
     mkdir "$dir/out"
     source_id > "$dir/source"
     cargo build --example mock --locked --offline 2> "$dir/build.log" || die "建置失敗，見 $dir/build.log"
-    VERIFY_APP=$(cargo test --bin subtitle-crew --locked --offline --no-run --message-format=json 2>> "$dir/build.log" |
-        jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "subtitle-crew") | .executable // empty')
+    VERIFY_APP=$(gui_build_app "$dir/build.log")
     [[ -x $VERIFY_APP ]] || die "建置失敗，見 $dir/build.log"
     VERIFY_TMP=$(mktemp -d)
     export VERIFY_APP VERIFY_TMP VERIFY_NAME="$name" VERIFY_RUN="$dir"
@@ -87,7 +87,7 @@ ZENITY
     # shortcut: sessions end after two hours; raise it if one drive needs longer.
     setsid timeout 2h dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$self" __serve > "$dir/session.log" 2>&1 < /dev/null &
     echo $! > "$dir/group"
-    for _ in {1..200}; do [[ -s $dir/state ]] && break; kill -0 "$!" 2>/dev/null || break; sleep .2; done
+    for _ in {1..200}; do [[ -s $dir/state ]] && break; kill -0 "$!" 2>/dev/null || break; sleep .2; done # wait: 輪詢
     if ! { [[ -s $dir/state ]] && attach && wait_new 'SMOKE_JOURNEY home'; }; then
         tail -n 20 "$dir/session.log" "$dir/app.log" >&2 || true
         stop
@@ -110,7 +110,7 @@ wait_new() {
     until new_events | grep -F -- "$1" > /dev/null; do
         kill -0 "$app" 2>/dev/null || die '程式已結束'
         (( SECONDS < deadline )) || { new_events >&2; die "等不到事件：$1"; }
-        sleep .1
+        sleep .1 # wait: 輪詢
     done
     gui_sync
 }
@@ -134,17 +134,12 @@ stop() {
         group=$(cat "$run/group")
         kill -TERM -- "-$group" 2>/dev/null || true
         kill -CONT -- "-$group" 2>/dev/null || true
-        for _ in {1..50}; do pgrep -g "$group" > /dev/null || break; sleep .1; done
+        for _ in {1..50}; do pgrep -g "$group" > /dev/null || break; sleep .1; done # wait: 輪詢
         ! pgrep -g "$group" > /dev/null || kill -KILL -- "-$group"
     fi
     if [[ -s $run/tmp ]]; then
         tmp=$(cat "$run/tmp")
-        [[ $tmp == /*/tmp.* ]] || die "暫存目錄名稱不符，未清理：$tmp"
-        # The desktop portal leaves a FUSE mount here; deleting through it is unsafe.
-        mounts() { awk -v dir="$tmp/" 'index($5, dir) == 1 {print $5}' /proc/self/mountinfo; }
-        while read -r mount; do [[ -z $mount ]] || fusermount3 -uz -- "$mount" || true; done <<< "$(mounts)"
-        [[ -z $(mounts) ]] || die "仍有掛載，未清理：$tmp"
-        rm -rf --one-file-system -- "$tmp"
+        [[ ! -e $tmp ]] || gui_remove_tmp "$tmp"
     fi
     [[ ! -e $run ]] || printf '已停止，證據保留在 %s\n' "$(realpath "$run")"
 }
@@ -157,7 +152,7 @@ case ${1:-} in
     stop) stop ;;
     click) attach; act; gui_sync mousemove --window "$window" "$2" "$3" click "${4:-1}"; new_events ;;
     key) attach; act; gui_sync windowfocus "$window" key "${@:2}"
-        sleep .1 # The app ignores a second P within 50 ms, so a held key cannot approve unread cues.
+        sleep .1 # wait: The app ignores a second P within 50 ms, so a held key cannot approve unread cues.
         new_events ;;
     type) attach; act; xdotool windowfocus "$window" type --delay 25 -- "$2"; gui_sync; new_events ;;
     wait) attach; wait_new "$2"; new_events ;;

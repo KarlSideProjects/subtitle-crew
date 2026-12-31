@@ -8,7 +8,7 @@ if [[ ${1:-} == --inside ]]; then
     export SUBTRANS_HYBRID_SMOKE=1 SUBTRANS_SMOKE_ENDPOINT="http://127.0.0.1:$HYBRID_PORT/v1/chat/completions"
     unset WAYLAND_DISPLAY
     export GDK_BACKEND=x11 GSK_RENDERER=cairo XDG_SESSION_TYPE=x11
-    LD_PRELOAD="$HYBRID_TMP/redirect.so" cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke -- --ignored --exact --nocapture >"$HYBRID_LOG/app.log" 2>&1 &
+    LD_PRELOAD="$HYBRID_TMP/redirect.so" "$SMOKE_APP" gui_tests::gui_smoke --ignored --exact --nocapture >"$HYBRID_LOG/app.log" 2>&1 &
     app=$!
     gui_probe_start "$HYBRID_LOG" "$HYBRID_LOG/app.log" "${0##*/}"
     trap 'gui_probe_exit "$?"; kill "$app" 2>/dev/null || true; if [[ -f "$HYBRID_TMP/child.pid" ]]; then kill -- -$(cat "$HYBRID_TMP/child.pid") 2>/dev/null || true; fi' EXIT
@@ -20,7 +20,7 @@ if [[ ${1:-} == --inside ]]; then
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n ${window:-} ]] && break
         kill -0 "$app" 2>/dev/null || { cat "$HYBRID_LOG/app.log" >&2; exit 1; }
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
@@ -70,7 +70,10 @@ HYBRID_LOG=$(gui_run_dir gui-hybrid-smoke)
 export HYBRID_LOG
 HYBRID_TMP=$(mktemp -d)
 export HYBRID_TMP
-trap 'rm -rf "$HYBRID_TMP"' EXIT
+trap 'gui_remove_tmp "$HYBRID_TMP" || exit 1' EXIT
+SMOKE_APP=$(gui_build_app "$HYBRID_LOG/build.log")
+[[ -x $SMOKE_APP ]]
+export SMOKE_APP
 mkdir -m 700 "$HYBRID_TMP/runtime"
 mkdir -p "$HYBRID_TMP/instructions"
 export XDG_RUNTIME_DIR="$HYBRID_TMP/runtime" XAUTHORITY="$HYBRID_TMP/Xauthority"
@@ -90,7 +93,7 @@ test ! -f "$HYBRID_TMP/count" || count=\$(cat "$HYBRID_TMP/count")
 count=\$((count + 1))
 echo \$count > "$HYBRID_TMP/count"
 printf 'INFO: Translated batch 1.1: 0/1 lines (0%%)\\n'
-if [ \$count -eq 1 ]; then sleep 50; fi
+if [ \$count -eq 1 ]; then sleep 50; fi # wait: 模擬翻譯卡住，等使用者取消
 if [ \$count -eq 2 ]; then exit 1; fi
 cat > "\$3" <<'SRT'
 1
@@ -104,8 +107,8 @@ export SUBTRANS_CMD="$HYBRID_TMP/subtrans"
 cargo build --example mock --locked --offline
 target/debug/examples/mock 0 2>"$HYBRID_TMP/mock-port" &
 mock=$!
-trap 'kill "$mock" 2>/dev/null || true; rm -rf "$HYBRID_TMP"' EXIT
-for n in {1..100}; do [[ -s $HYBRID_TMP/mock-port ]] && break; kill -0 "$mock"; sleep .1; done
+trap 'kill "$mock" 2>/dev/null || true; gui_remove_tmp "$HYBRID_TMP" || exit 1' EXIT
+for n in {1..100}; do [[ -s $HYBRID_TMP/mock-port ]] && break; kill -0 "$mock"; sleep .1; done # wait: 輪詢
 HYBRID_PORT=$(cat "$HYBRID_TMP/mock-port")
 [[ $HYBRID_PORT =~ ^[0-9]+$ ]]
 (( HYBRID_PORT > 0 && HYBRID_PORT <= 65535 ))
@@ -135,4 +138,4 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
 }
 C
 cc -shared -fPIC -DMOCK_PORT="$HYBRID_PORT" -o "$HYBRID_TMP/redirect.so" "$HYBRID_TMP/redirect.c" -ldl
-TMPDIR="$HYBRID_TMP" timeout 120s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside
+TMPDIR="$HYBRID_TMP" timeout 120s xvfb-run -a -s '-screen 0 1540x980x24' bash "$0" --inside 2>&1 | tee "$HYBRID_LOG/session.log"

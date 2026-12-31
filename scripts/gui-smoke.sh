@@ -20,7 +20,7 @@ if [[ ${1:-} == --inside ]]; then
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n $window ]] && break
         kill -0 "$app" 2>/dev/null || { cat "$SMOKE_LOG/app.log" >&2; exit 1; }
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
@@ -47,7 +47,7 @@ if [[ ${1:-} == --inside ]]; then
         button=$(ffmpeg -loglevel error -i "$SMOKE_LOG/home.png" -vf crop=1:1:503:595 -pix_fmt rgb24 -f rawvideo - | od -An -tx1)
         [[ ${button// /} == ad452a ]] && break
         (( SECONDS < deadline )) || { echo '首頁選影片按鈕未就緒' >&2; exit 1; }
-        sleep .2
+        sleep .2 # wait: 輪詢
     done
     gui_sync
     xdotool mousemove --window "$window" 538 600 click 1
@@ -221,7 +221,7 @@ PYJSON
                 gui_probe_wait "$1" 1 "$SECONDS"
                 return 1
             fi
-            sleep .2
+            sleep .2 # wait: 輪詢
         done
     }
     wait_for_v11 SMOKE_V11_STORY
@@ -238,13 +238,13 @@ PYJSON
     }
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running.png"
-    sleep .5
+    sleep .5 # wait: 比較兩張動畫截圖需要時間差
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-later.png"
     gui_resize 980 660
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-small.png"
-    sleep .5
+    sleep .5 # wait: 比較兩張動畫截圖需要時間差
     ensure_running
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/v11-running-small-later.png"
     gui_resize 1200 760
@@ -292,12 +292,12 @@ export SMOKE_LOG
 SMOKE_TMP=$(mktemp -d)
 export SMOKE_TMP
 cleanup() {
+    local status=$?
     if [[ -n ${SMOKE_MOCK_PID:-} ]]; then kill -CONT "$SMOKE_MOCK_PID" 2>/dev/null || true; fi
     jobs -pr | xargs -r kill 2>/dev/null || true
     wait
-    if ! awk -v dir="$SMOKE_TMP/" 'index($5, dir) == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo; then
-        rm -rf "$SMOKE_TMP"
-    fi
+    if (( status )); then find "$SMOKE_LOG" -name '*session.log' -print0 | while IFS= read -r -d '' session; do gui_failure_reasons "$session"; done >&2; fi
+    gui_remove_tmp "$SMOKE_TMP" || exit 1
 }
 trap cleanup EXIT
 trap "exit 143" TERM
@@ -366,15 +366,7 @@ if [[ ${1:-} != --mock-built && ${1:-} != --crew-only ]]; then
     cargo build --example mock --locked --offline >> "$SMOKE_LOG/build.log" 2>&1
 fi
 # Resolve once, before any window startup timeout. Core tests build concurrently.
-SMOKE_APP=$(cargo test --bin subtitle-crew --locked --offline gui_tests::gui_smoke --no-run \
-        --message-format=json 2>> "$SMOKE_LOG/build.log" | tee -a "$SMOKE_LOG/build.log" | python3 -c '
-import json, sys
-for line in sys.stdin:
-    result = json.loads(line)
-    if result["reason"] == "compiler-artifact" and result.get("executable"):
-        if result["target"]["name"] == "subtitle-crew" and result["profile"]["test"]:
-            print(result["executable"])
-')
+SMOKE_APP=$(gui_build_app "$SMOKE_LOG/build.log")
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
 if [[ ${1:-} == --crew-only ]]; then
@@ -392,12 +384,11 @@ export SUBTRANS_MOCK_MODELS_FILE="$SMOKE_TMP/models-mode"
 export SUBTRANS_MOCK_JOURNEY_FILE="$SMOKE_TMP/journey-smart"
 target/debug/examples/mock 0 2> "$SMOKE_TMP/port" &
 export SMOKE_MOCK_PID=$!
-for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done
+for n in {1..100}; do [[ -s $SMOKE_TMP/port ]] && break; sleep .1; done # wait: 輪詢
 [[ $(cat "$SMOKE_TMP/port") =~ ^[0-9]+$ ]]
 if [[ ${1:-} != --loading-only && ${1:-} != --journey-only && ${1:-} != --asr-only && ${1:-} != --settings-only && ${1:-} != --preview-only ]]; then
     TMPDIR="$SMOKE_TMP" timeout 120s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24' "$0" --inside > "$SMOKE_LOG/session.log" 2>&1 &
     if ! wait "$!"; then
-        grep '^Timed out waiting for SMOKE_' "$SMOKE_LOG/session.log" >&2 || true
         printf "GUI smoke failed; see %s/session.log and app.log\n" "$SMOKE_LOG" >&2
         exit 1
     fi
@@ -465,7 +456,7 @@ def wait_capture(stage):
     for _ in range(300):
         if captured.exists():
             return
-        time.sleep(.1)
+        time.sleep(.1) # wait: 輪詢
     raise TimeoutError(stage)
 
 def show(stage, done, total, **details):
@@ -501,7 +492,7 @@ cat > "$SMOKE_TMP/probe/ffprobe" <<'PROBE'
 if [[ ${!#} == "$SMOKE_ASR_VIDEO" ]]; then
     for _ in {1..300}; do
         [[ -f "$SMOKE_LOG/loading-captured" ]] && break
-        sleep .1
+        sleep .1 # wait: 輪詢
     done
 fi
 exec "$REAL_FFPROBE" "$@"

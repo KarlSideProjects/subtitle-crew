@@ -3,10 +3,11 @@
 set -euo pipefail
 unset GITHUB_OUTPUT
 # Window timeouts must never include a wait for Cargo's shared build lock.
-if grep -nE 'cargo test .*gui_tests::gui_smoke -- ' "$(dirname "$0")"/gui-{smoke,journey-smoke,preview}.sh; then
+if grep -nE 'cargo test .*gui_tests::gui_smoke -- ' "$(dirname "$0")"/gui-*.sh; then
     echo '視窗測試必須直接啟動已建置的 SMOKE_APP' >&2
     exit 1
 fi
+"$(dirname "$0")/test-gui-waits.sh"
 "$(dirname "$0")/test-gui-assertions.sh"
 "$(dirname "$0")/test-gui-diagnostics.sh"
 tmp=$(mktemp -d)
@@ -50,7 +51,7 @@ case " ${BLOCK_PHASES:-} " in
 esac
 SH
 printf '%s\n' 'bash scripts/block-phase.sh core' 'exit "$CORE"' > .agents/skills/cue-writeback/run.sh
-printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'if [[ ${1:-} == --crew-only ]]; then gui_run_dir gui-crew-smoke >/dev/null || exit 2; echo crew >> calls; exit "${CREW:-0}"; fi' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s\n" "${1:-}" >> calls' 'bash scripts/block-phase.sh gui-smoke' 'exit "$GUI"' > scripts/gui-smoke.sh
+printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'if [[ ${1:-} == --crew-only ]]; then gui_run_dir gui-crew-smoke >/dev/null || exit 2; echo crew >> calls; exit "${CREW:-0}"; fi' 'log=$(gui_run_dir gui-smoke)' 'printf "gui %s%s\n" "${1:-}" "${SUBTRANS_SMOKE_SLOW_MS:+ slow=$SUBTRANS_SMOKE_SLOW_MS}" >> calls' 'bash scripts/block-phase.sh gui-smoke' 'exit "$GUI"' > scripts/gui-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-blind-smoke)' 'bash scripts/block-phase.sh gui-blind-smoke' 'exit "${BLIND:-0}"' > scripts/gui-blind-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-hybrid-smoke)' 'touch hybrid-ran' 'exit "${HYBRID:-0}"' > scripts/gui-hybrid-smoke.sh
 printf '%s\n' '#!/bin/bash' 'source scripts/gui-run.sh' 'log=$(gui_run_dir gui-repair-smoke)' 'touch repair-ran' '[[ ${1:-} == --mock-built ]] || exit 2' 'exit "${REPAIR:-0}"' > scripts/gui-repair-smoke.sh
@@ -121,6 +122,12 @@ rm -r target/gui-runs
 : > calls
 check_status 99 0 0 --ui
 [[ $(cat calls) == $'crew\npreview\ngui ' && -e hybrid-ran && -e repair-ran ]]
+rm -r target/gui-runs
+
+rm hybrid-ran repair-ran
+: > calls
+check_status 99 0 0 --slow
+[[ $(cat calls) == 'gui  slow=150' && -e hybrid-ran && -e repair-ran ]]
 rm -r target/gui-runs
 
 : > calls
