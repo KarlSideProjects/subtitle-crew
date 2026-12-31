@@ -83,7 +83,7 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
             Copy-Item -LiteralPath "$PSScriptRoot/Update.ps1" -Destination $work.FullName
             $hash = if ($case -eq '雜湊錯誤') { '0' * 64 } else { (Get-FileHash -LiteralPath $updateZip).Hash.ToLowerInvariant() }
             $updateArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $work.FullName +
-                '\Update.ps1" 4242 "' + $updateZip + '" ' + $hash + ' -TestInstall'
+                '\Update.ps1" 4242 ' + $hash + ' -TestInstall'
             $updateLog = Join-Path $test.FullName 'update.log'
             $updating = Start-Process -FilePath $powershell -ArgumentList $updateArgs -PassThru -RedirectStandardOutput $updateLog
             $null = $updating.Handle

@@ -1,7 +1,6 @@
 ﻿#requires -Version 5.1
 param(
     [int]$FromProcess,
-    [string]$ZipPath,
     [string]$Sha256,
     [switch]$TestInstall
 )
@@ -21,9 +20,8 @@ try {
         ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw '更新暫存目錄不符。'
     }
-    if ($ZipPath -ne (Join-Path $directory.FullName 'SubtitleCrew-Windows-x64.zip')) {
-        throw '更新檔案位置不符。'
-    }
+    # Built here, because a path from the caller may use short names such as RUNNER~1.
+    $ZipPath = Join-Path $directory.FullName 'SubtitleCrew-Windows-x64.zip'
     $zipItem = Get-Item -LiteralPath $ZipPath
     if ($zipItem.PSIsContainer -or ($zipItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw '更新檔案格式不符。'

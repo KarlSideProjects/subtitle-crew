@@ -462,8 +462,8 @@ impl Studio {
                     this.status = "工作狀態已變更，暫停更新。".into();
                 } else {
                     let error = match result {
-                        Ok((dir, file)) if cfg!(windows) => {
-                            match start_install(dir, &file, &release.digest) {
+                        Ok((dir, _)) if cfg!(windows) => {
+                            match start_install(dir, &release.digest) {
                                 Ok(installer) => {
                                     this.watch_install(release, installer, cx);
                                     return;
@@ -553,9 +553,9 @@ impl Studio {
     }
 }
 
-fn start_install(dir: tempfile::TempDir, file: &Path, digest: &str) -> std::io::Result<Installer> {
+fn start_install(dir: tempfile::TempDir, digest: &str) -> std::io::Result<Installer> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?;
-    Installer::start(&Path::new(&base).join("SubtitleCrew"), dir, file, digest)
+    Installer::start(&Path::new(&base).join("SubtitleCrew"), dir, digest)
 }
 
 fn stage(

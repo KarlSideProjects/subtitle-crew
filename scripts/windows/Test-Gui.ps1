@@ -124,8 +124,17 @@ try {
     if ($LASTEXITCODE -or $exe.Count -ne 1 -or !(Test-Path -LiteralPath $exe[0] -PathType Leaf)) {
         throw '開發版測試程式建置失敗。'
     }
-    & $exe[0] update_install::
-    if ($LASTEXITCODE) { throw '更新看門狗測試失敗。' }
+    # This is a GUI executable, so the call operator would return before the tests end.
+    $watchLog = Join-Path $env:TEMP "subtitle-crew-watch-$([guid]::NewGuid()).log"
+    $watch = Start-Process -FilePath $exe[0] -ArgumentList 'update_install:: --test-threads 1' -PassThru `
+        -RedirectStandardOutput $watchLog -RedirectStandardError "$watchLog.err"
+    $null = $watch.Handle
+    $ended = $watch.WaitForExit(300000)
+    if (!$ended) { & "$env:SystemRoot\System32\taskkill.exe" /F /T /PID $watch.Id | Out-Null }
+    $watchOutput = Get-Content -LiteralPath $watchLog, "$watchLog.err" -Encoding UTF8
+    $watchOutput | Write-Host
+    Remove-Item -LiteralPath $watchLog, "$watchLog.err" -ErrorAction SilentlyContinue
+    if (!$ended -or $watch.ExitCode -ne 0 -or !($watchOutput -match '^test result: ok\. [1-9]')) { throw '更新看門狗測試失敗。' }
 
     $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "subtitle-crew-gui-$([guid]::NewGuid())")
     $log = Join-Path $work.FullName 'app.log'

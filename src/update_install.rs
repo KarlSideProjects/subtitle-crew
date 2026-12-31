@@ -132,7 +132,7 @@ pub(super) struct Installer;
 
 #[cfg(not(windows))]
 impl Installer {
-    pub fn start(_: &Path, _: tempfile::TempDir, _: &Path, _: &str) -> io::Result<Self> {
+    pub fn start(_: &Path, _: tempfile::TempDir, _: &str) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
     pub fn id(&self) -> u32 {
@@ -186,12 +186,7 @@ mod native {
     }
 
     impl Installer {
-        pub fn start(
-            base: &Path,
-            dir: tempfile::TempDir,
-            package: &Path,
-            digest: &str,
-        ) -> io::Result<Self> {
+        pub fn start(base: &Path, dir: tempfile::TempDir, digest: &str) -> io::Result<Self> {
             let script = dir.path().join("Update.ps1");
             fs::write(&script, include_bytes!("../scripts/windows/Update.ps1"))?;
             let log = File::create(base.join("update.log"))?;
@@ -209,7 +204,6 @@ mod native {
                 .args(["-ExecutionPolicy", "Bypass", "-File"])
                 .arg(script)
                 .arg(std::process::id().to_string())
-                .arg(package)
                 .arg(digest)
                 .current_dir(base)
                 .stdin(Stdio::null())
@@ -457,7 +451,7 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             let work = dir.path().to_owned();
-            let installer = Installer::start(base.path(), dir, &package, &digest).unwrap();
+            let installer = Installer::start(base.path(), dir, &digest).unwrap();
             (base, work, installer)
         }
 
@@ -511,7 +505,8 @@ mod tests {
             wait("swap", || read_log(&installer.log()).step == 3);
             assert!(!installer.stop() && !installer.exited());
             wait("finish", || installer.exited());
-            assert!(read_log(&installer.log()).done && !work.exists());
+            let raw = installer.log();
+            assert!(read_log(&raw).done && !work.exists(), "{raw}");
         }
 
         #[test]
@@ -519,9 +514,10 @@ mod tests {
             let (_base, work, mut installer) =
                 run("Write-Host '安裝未完成：磁碟空間不足。'\nexit 7");
             wait("exit", || installer.exited());
-            let log = read_log(&installer.log());
-            assert_eq!(log.failure.as_deref(), Some("磁碟空間不足。"));
-            assert!(!log.done && !work.exists());
+            let raw = installer.log();
+            let log = read_log(&raw);
+            assert_eq!(log.failure.as_deref(), Some("磁碟空間不足。"), "{raw}");
+            assert!(!log.done && !work.exists(), "{raw}");
         }
     }
 }
