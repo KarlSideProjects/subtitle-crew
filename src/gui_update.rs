@@ -1,11 +1,52 @@
 use super::*;
 use crate::update_rate as rate;
+use std::time::Instant;
 use update::Release;
+use update_install::{Installer, Monitor, Next, STALL, STEPS};
+
+const SLOW: Duration = Duration::from_secs(20);
 
 pub(super) struct Transfer {
     done: u64,
     estimate: String,
     cancel: Arc<AtomicBool>,
+}
+
+pub(super) struct Install {
+    installer: Installer,
+    started: Instant,
+    monitor: Monitor,
+}
+
+impl Install {
+    fn new(installer: Installer) -> Self {
+        Self {
+            installer,
+            started: Instant::now(),
+            monitor: Monitor::new(),
+        }
+    }
+
+    fn detail(&self) -> String {
+        if self.monitor.idle >= STALL {
+            return "替換程式時沒有回應。請重新開機。若桌面捷徑打不開，請重新安裝，專案資料會保留。"
+                .into();
+        }
+        if self.monitor.idle >= SLOW {
+            return format!(
+                "已經 {} 秒沒有動靜。滿 {} 分鐘會自動停止，並保留目前版本。",
+                self.monitor.idle.as_secs(),
+                STALL.as_secs() / 60
+            );
+        }
+        format!(
+            "這一步已進行 {} 秒。新版開啟後，這個視窗會自動關閉。",
+            self.monitor
+                .now
+                .saturating_sub(self.monitor.step_started)
+                .as_secs()
+        )
+    }
 }
 
 pub(super) enum State {
@@ -16,16 +57,37 @@ pub(super) enum State {
     Available(Release),
     Preview(Release, Option<String>),
     Downloading(Release, Transfer),
+    Installing(Release, Box<Install>),
 }
 
 impl Studio {
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         if std::env::var_os("SUBTRANS_JOURNEY_SMOKE").is_some() {
-            self.updater = State::Available(update::sample_release());
+            let release = update::sample_release();
+            // Draws the installation page without installing anything.
+            self.updater = match std::env::var("SUBTRANS_UPDATE_SMOKE").as_deref() {
+                #[cfg(not(windows))]
+                Ok(kind) => {
+                    let mut install = Install::new(Installer);
+                    install.monitor.log.step = 2;
+                    install.monitor.log.text =
+                        "偵測到相容的 NVIDIA GPU，正在下載加速工具（約 2.87 GB）…".into();
+                    install.monitor.now = Duration::from_secs(150);
+                    if kind == "idle" {
+                        install.monitor.idle = Duration::from_secs(95);
+                    }
+                    State::Installing(release, Box::new(install))
+                }
+                _ => State::Available(release),
+            };
             return;
         }
-        if !update::installed() || matches!(self.updater, State::Checking | State::Downloading(..))
+        if !update::installed()
+            || matches!(
+                self.updater,
+                State::Checking | State::Downloading(..) | State::Installing(..)
+            )
         {
             return;
         }
@@ -57,7 +119,9 @@ impl Studio {
             .text_sm()
             .text_color(rgb(0x6b584e));
         let label = match &self.updater {
-            State::Hidden | State::Preview(..) | State::Downloading(..) => return div(),
+            State::Hidden | State::Preview(..) | State::Downloading(..) | State::Installing(..) => {
+                return div()
+            }
             State::Checking => return row.child("正在檢查更新…"),
             State::Available(release) => {
                 return row
@@ -187,6 +251,68 @@ impl Studio {
                                         }
                                     })),
                             ),
+                    );
+                (release, footer)
+            }
+            State::Installing(release, install) => {
+                let bars = (1..=STEPS).map(|step| {
+                    div().flex_1().h(px(8.)).rounded_md().bg(rgb(
+                        if step <= install.monitor.log.step {
+                            0xad452a
+                        } else {
+                            0xf1e1cf
+                        },
+                    ))
+                });
+                let footer = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(install.monitor.log.text.clone()),
+                            )
+                            .child(format!("第 {} 步，共 {STEPS} 步", install.monitor.log.step)),
+                    )
+                    .child(div().flex().gap_1().children(bars))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(0x6b584e))
+                                    .child(install.detail()),
+                            )
+                            .when(install.monitor.log.step < 3, |row| {
+                                row.child(
+                                    div()
+                                        .id("cancel_install")
+                                        .cursor_pointer()
+                                        .rounded_lg()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(rgb(0xf4e6d5))
+                                        .child("取消更新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_install("已取消更新，目前版本未變更。");
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     );
                 (release, footer)
             }
@@ -336,6 +462,15 @@ impl Studio {
                     this.status = "工作狀態已變更，暫停更新。".into();
                 } else {
                     let error = match result {
+                        Ok((dir, file)) if cfg!(windows) => {
+                            match start_install(dir, &file, &release.digest) {
+                                Ok(installer) => {
+                                    this.watch_install(release, installer, cx);
+                                    return;
+                                }
+                                Err(_) => "無法啟動更新程式，請稍後重試。".into(),
+                            }
+                        }
                         Ok((dir, file)) => {
                             if launch(dir, &file, &release.digest).is_ok() {
                                 cx.quit();
@@ -353,6 +488,74 @@ impl Studio {
         })
         .detach();
     }
+
+    /// Returns false while program files are being replaced, which must run to the end.
+    pub(super) fn stop_install(&mut self, message: &str) -> bool {
+        let State::Installing(release, install) = &mut self.updater else {
+            return true;
+        };
+        if !install.installer.stop() {
+            return false;
+        }
+        self.updater = State::Preview(release.clone(), Some(message.into()));
+        #[cfg(test)]
+        eprintln!("SMOKE_UPDATE_STOPPED");
+        true
+    }
+
+    fn watch_install(&mut self, release: Release, installer: Installer, cx: &mut Context<Self>) {
+        let id = installer.id();
+        self.updater = State::Installing(release, Box::new(Install::new(installer)));
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            match this.update(cx, |this, cx| this.check_install(id, cx)) {
+                Ok(true) => {}
+                _ => return,
+            }
+        })
+        .detach();
+    }
+
+    fn check_install(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
+        let safe = self.update_safe();
+        let State::Installing(release, install) = &mut self.updater else {
+            return false;
+        };
+        if install.installer.id() != id {
+            return false;
+        }
+        // Check for the exit first, so lines written just before it are not missed.
+        let exited = install.installer.exited();
+        let log = update_install::read_log(&install.installer.log());
+        let activity = install.installer.activity();
+        let now = install.started.elapsed();
+        cx.notify();
+        match install.monitor.observe(now, log, exited, activity) {
+            Next::Wait => true,
+            Next::Finish if safe => {
+                cx.quit();
+                false
+            }
+            Next::Finish => {
+                self.updater = State::Hidden;
+                self.status = "新版已開啟。請儲存這裡的工作，再關閉這個舊版視窗。".into();
+                false
+            }
+            Next::Failed(message) => {
+                self.updater = State::Preview(release.clone(), Some(message));
+                false
+            }
+            Next::Stalled(message) => !self.stop_install(&message),
+        }
+    }
+}
+
+fn start_install(dir: tempfile::TempDir, file: &Path, digest: &str) -> std::io::Result<Installer> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?;
+    Installer::start(&Path::new(&base).join("SubtitleCrew"), dir, file, digest)
 }
 
 fn stage(
@@ -382,29 +585,11 @@ fn stage(
 }
 
 fn launch(dir: tempfile::TempDir, file: &Path, digest: &str) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let script = dir.path().join("Update.ps1");
-        fs::write(&script, include_bytes!("../scripts/windows/Update.ps1"))?;
-        let mut cmd = std::process::Command::new(
-            Path::new(&std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?)
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
-        cmd.creation_flags(0x00000010); // CREATE_NEW_CONSOLE
-        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let script = dir.path().join("update.sh");
-        fs::write(&script, include_bytes!("../scripts/linux/update.sh"))?;
-        let mut cmd = Command::new("/bin/bash");
-        cmd.arg(script);
-        cmd
-    };
-    cmd.arg(std::process::id().to_string())
+    let script = dir.path().join("update.sh");
+    fs::write(&script, include_bytes!("../scripts/linux/update.sh"))?;
+    std::process::Command::new("/bin/bash")
+        .arg(script)
+        .arg(std::process::id().to_string())
         .arg(file)
         .arg(digest)
         .arg(std::env::current_exe()?)

@@ -22,10 +22,10 @@ function Get-AmdCandidate($build) {
     if ($build -lt 22000 -or $env:HIP_VISIBLE_DEVICES -in '', '-1' -or
         $env:ROCR_VISIBLE_DEVICES -in '', '-1' -or $env:CUDA_VISIBLE_DEVICES -in '', '-1') { return $false }
     try {
-        $windows = Get-CimInstance -ClassName Win32_OperatingSystem
+        $windows = Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 20
         if ($windows.ProductType -ne 1) { return $false }
-        $adapters = Get-CimInstance -ClassName Win32_VideoController
-        $processors = (Get-CimInstance -ClassName Win32_Processor).Name
+        $adapters = Get-CimInstance -ClassName Win32_VideoController -OperationTimeoutSec 20
+        $processors = (Get-CimInstance -ClassName Win32_Processor -OperationTimeoutSec 20).Name
         return (Test-AmdCandidate $build $windows.ProductType $adapters $processors)
     } catch {
         Write-Host '無法查詢 AMD 顯示卡，將沿用現有語音辨識工具。'
@@ -62,8 +62,10 @@ raise SystemExit(1)
         $env:PATH = "$amdDir;$cleanPath"
         # The packaged SDK uses custom. Its offload-arch launcher points to staging Python.
         $env:ROCM_SDK_TARGET_FAMILY = 'custom'
-        & "$amdDir\python.exe" -I -B -X utf8 -c $probe | Out-Host
-        if ($LASTEXITCODE) { throw 'AMD GPU 或 Cohere 語音辨識工具驗證失敗' }
+        Write-Host '正在檢查 AMD 加速工具…'
+        try { Invoke-Tool 180 "$amdDir\python.exe" ('-I -B -X utf8 -c "' + $probe + '"') | Out-Host }
+        catch [TimeoutException] { throw }
+        catch { throw 'AMD GPU 或 Cohere 語音辨識工具驗證失敗' }
     } finally {
         $env:PATH, $env:ROCM_SDK_TARGET_FAMILY = $previousPath, $previousFamily
     }

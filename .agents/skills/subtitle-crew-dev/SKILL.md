@@ -37,6 +37,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **七站角色、圖集或進度卡**　先跑 `./scripts/check.sh --crew`。[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)涵蓋首屏時間、動作、透明邊界和提交漏圖。
 - **開影片或中斷取字幕**　跑 `./scripts/check.sh --loading`，依[影片中斷驗收](references/介面與字庫.md#影片中斷驗收)核對程序退出、晚到結果與重開。選音軌後另跑 `--asr`。
 - **完成勾、即時雙語預覽或錄影**　先跑 `./scripts/check.sh --preview`。依[畫面與事件驗收](references/介面與字庫.md#站號與即時雙語預覽)核對兩種尺寸和同輪素材，再跑完整驗收。
+- **更新、安裝器與背景程序**　先讀[更新卡住案例](references/回歸案例.md#更新卡住且只有終端機視窗)。進度留在字幕小隊視窗，不開終端機。每個等待都要有時間上限，或由看門狗依活動量判斷。改完跑 `./scripts/test-check.sh`、`cargo test --locked --offline --bin subtitle-crew update_install` 和 `./scripts/gui-repair-smoke.sh`。真正的 Windows 程序行為只有 Windows CI 能驗，未跑就列為未驗證。
 - **測試、CI、Git 掛鉤**　讀 docs/版本管理.md 與驗收[每次改進的固定驗證](../../../docs/驗收.md#每次改進的固定驗證)。改驗收腳本先跑 `./scripts/test-check.sh`，再核對路徑保護、格式、非法參數及完整流程。保存輸出與退出碼，修正後從頭重跑。
 
 改混合初翻或執行全片驗收時，依[同版實測與離線重驗](../../../docs/驗收.md#同版實測與離線重驗)查核建置紀錄、取消與交接、假成功和暫存快照。缺少版本證據或跨版本的結果只報離線重驗或分段補審，禁止併稱同版全片通過。
@@ -68,7 +69,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
 | 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
-| 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
+| 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `src/update_install.rs#Monitor` `scripts/windows/Install.ps1` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
 | 發行兩個平台 | `scripts/release.sh` |
 | 雙語預覽錄影與固定驗證 | `scripts/capture-ui.sh` `scripts/gui-preview.sh` `assets/cat/check_preview.py` `scripts/preview_report.py` `scripts/test_preview_report.py` |
 | 七站主角首次出現與動作 | `src/gui_cat.rs#crew_smoke` `scripts/check_crew.py` `assets/cat/check_capture.py` |

@@ -35,6 +35,37 @@ if check_stops <(echo 'this.flow.error = Some("停".into());') 2>/dev/null; then
     echo '停頓檢查未攔下反例' >&2
     exit 1
 fi
+# The Windows updater must stay inside the app, and nothing it runs may wait forever.
+check_updater() {
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+rules = (
+    (r"CREATE_NEW_CONSOLE|creation_flags\(0x0*10\)", "更新不得開啟終端機視窗"),
+    (r"&\s+(\"?\$(bin|smi|amdDir)\b|\"\$runtime\\)", "檢查工具要經 Invoke-Tool 設時間上限"),
+    (r"Get-CimInstance(?!.*-OperationTimeoutSec)", "系統查詢要設 -OperationTimeoutSec"),
+    (r"\.WaitForExit\(\)", "等待程序結束要設時間上限"),
+    (r"Start-Process.*-Wait\b(?!.*# watchdog: \S)", "沒有時間上限的等待要寫 # watchdog: 原因"),
+)
+found = [
+    f"{message}　{path}:{number}"
+    for path in sys.argv[1:]
+    for number, line in enumerate(open(path, encoding="utf-8-sig"), 1)
+    for pattern, message in rules
+    if re.search(pattern, line)
+]
+sys.exit("\n".join(found) or 0)
+PY
+}
+check_updater "$(dirname "$0")"/windows/{Install,InstallAmd,Update}.ps1 "$(dirname "$0")"/../src/{gui_update,update_install}.rs
+for bad in 'cmd.creation_flags(0x00000010);' '& "$bin\ffmpeg.exe" -version' '$a = & $smi --query-gpu=x' '& "$runtime\python.exe" -I' \
+    'Get-CimInstance -ClassName Win32_Processor' '$process.WaitForExit()' 'Start-Process a.exe -Wait'; do
+    if check_updater <(printf '%s\n' "$bad") 2>/dev/null; then
+        printf '更新檢查未攔下反例：%s\n' "$bad" >&2
+        exit 1
+    fi
+done
 "$(dirname "$0")/test-gui-assertions.sh"
 "$(dirname "$0")/test-gui-diagnostics.sh"
 tmp=$(mktemp -d)

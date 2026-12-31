@@ -1,7 +1,12 @@
 ﻿#requires -Version 5.1
-param([switch]$TestInstall)
+param(
+    [switch]$TestInstall,
+    # Set by the running app, which stays open until the new version is ready.
+    [int]$FromProcess
+)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+trap { Write-Host "安裝未完成：$($_.Exception.Message)"; break }
 $build = (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber) -as [int]
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or $build -lt 19041) {
     throw '需要 x64 Windows 10 2004 以上版本或 Windows 11。'
@@ -21,20 +26,43 @@ $env:PATH = "$bin;$runtime;$env:PATH"
 $env:TESSDATA_PREFIX = 'share\tessdata'
 
 
-function Test-Runtime {
+# Runs a tool with a time limit, so one that hangs cannot stall the whole installation.
+function Invoke-Tool($seconds, $file, $arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($file, $arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    # Tesseract needs this directory, because its data path is relative.
+    if (Test-Path -LiteralPath $runtime) { $info.WorkingDirectory = $runtime }
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if (!$process.WaitForExit($seconds * 1000)) {
+            & "$env:SystemRoot\System32\taskkill.exe" /F /T /PID $process.Id | Out-Null
+            throw [TimeoutException]::new("$([IO.Path]::GetFileName($file)) 超過 $seconds 秒沒有完成")
+        }
+        $lines = if ($output.Wait(5000)) { $output.Result -split '\r?\n' | Where-Object { $_ } }
+        if ($process.ExitCode) {
+            $lines | Out-Host
+            throw "$([IO.Path]::GetFileName($file)) 無法執行，退出碼 $($process.ExitCode)"
+        }
+        return $lines
+    } finally { $process.Dispose() }
+}
+
+function Test-Runtime($seconds = 300) {
     if (!(Test-Path -LiteralPath "$runtime\vcruntime140.dll")) { throw '缺少 Visual C++ 執行庫' }
+    Write-Host '正在檢查影片工具…'
     foreach ($tool in 'ffmpeg','ffprobe','ffplay') {
-        & "$bin\$tool.exe" -version | Out-Null
-        if ($LASTEXITCODE) { throw "$tool 無法啟動" }
+        $null = Invoke-Tool 30 "$bin\$tool.exe" '-version'
     }
-    Push-Location -LiteralPath $runtime
-    try { $langs = & "$bin\tesseract.exe" --list-langs }
-    finally { Pop-Location }
-    if ($LASTEXITCODE -or $langs -notcontains 'eng') { throw '缺少英文 OCR 字庫' }
-    & "$runtime\python.exe" -I -c 'import ssl, urllib.request, csv, concurrent.futures, subprocess'
-    if ($LASTEXITCODE) { throw 'Python 無法啟動' }
-    $variant = & "$runtime\python.exe" -I -c "import torch, torchaudio, numpy; from torchaudio.functional import forced_align, merge_tokens; from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq; from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2ForConditionalGeneration; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1; print('cu' + torch.version.cuda.replace('.', '') if torch.version.cuda else 'cpu')"
-    if ($LASTEXITCODE -or $variant -notin 'cpu','cu126','cu128') { throw 'Cohere 語音辨識工具無法啟動' }
+    Write-Host '正在檢查文字辨識工具…'
+    $langs = Invoke-Tool 30 "$bin\tesseract.exe" '--list-langs'
+    if ($langs -notcontains 'eng') { throw '缺少英文 OCR 字庫' }
+    Write-Host '正在檢查語音辨識工具…'
+    $null = Invoke-Tool 30 "$runtime\python.exe" '-I -c "import ssl, urllib.request, csv, concurrent.futures, subprocess"'
+    $probe = "import torch, torchaudio, numpy; from torchaudio.functional import forced_align, merge_tokens; from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq; from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2ForConditionalGeneration; assert torch.__version__ == torchaudio.__version__; assert torch.ones(1).sum().item() == 1; print('cu' + torch.version.cuda.replace('.', '') if torch.version.cuda else 'cpu')"
+    $variant = Invoke-Tool $seconds "$runtime\python.exe" ('-I -c "' + $probe + '"') | Select-Object -Last 1
+    if ($variant -notin 'cpu','cu126','cu128') { throw 'Cohere 語音辨識工具無法啟動' }
     return $variant
 }
 
@@ -59,28 +87,46 @@ function Get-CudaVariant {
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (!$smi) { return }
     try {
-        $adapters = & $smi '--query-gpu=driver_version,compute_cap' '--format=csv,noheader,nounits'
-        if ($LASTEXITCODE -eq 0) { Select-CudaVariant $adapters }
+        Select-CudaVariant (Invoke-Tool 30 $smi '--query-gpu=driver_version,compute_cap --format=csv,noheader,nounits')
     } catch {
         Write-Host '無法查詢 NVIDIA 顯示卡，將使用 CPU。'
     }
 }
 
-if (Get-Process -Name subtitle-crew -ErrorAction SilentlyContinue) {
-    throw '請關閉字幕小隊再重新安裝。'
+if (Get-Process -Name subtitle-crew -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $FromProcess }) {
+    throw $(if ($FromProcess) { '請先關閉其他字幕小隊視窗。' } else { '請關閉字幕小隊再重新安裝。' })
 }
 function Test-Link($path) {
     return (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
 }
 if ((Test-Link $homeDir) -or (Test-Link "$homeDir\scripts")) { throw '安裝目錄不可使用連結。' }
 New-Item -ItemType Directory -Force -Path "$homeDir\scripts" | Out-Null
+try { $installLock = [IO.File]::Open("$base\install.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+catch { throw '另一個安裝程式還在執行，請等它結束。' }
+# An interrupted installation leaves its drive letter and downloads behind.
+foreach ($line in & "$env:SystemRoot\System32\subst.exe") {
+    if ($line -match '^([A-Z]:)\\: => (.+)$' -and $Matches[2] -eq $base) {
+        & "$env:SystemRoot\System32\subst.exe" $Matches[1] /D
+    }
+}
+Get-ChildItem -LiteralPath $base -Directory -Filter 'work-*' |
+    Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+    Remove-Item -Recurse -Force -ErrorAction Continue
+$timedOut = $false
 $ready = $false
 $installedVariant = $null
 if (Test-Path -LiteralPath "$runtime\python.exe") {
-    try { $installedVariant = Test-Runtime; $ready = $true } catch { Write-Host '正在修復執行工具…' }
+    try { $installedVariant = Test-Runtime 60; $ready = $true }
+    catch [TimeoutException] {
+        # A slow check does not mean the tools are broken. Do not download them all again.
+        Write-Host '工具檢查逾時，先沿用現有工具完成更新。'
+        $ready = $timedOut = $true
+    } catch { Write-Host '正在修復執行工具…' }
 }
+Write-Host '正在檢查顯示卡…'
 $cuda = Get-CudaVariant
 $amdPending = Get-AmdCandidate $build
+if ($timedOut) { $cuda = $null; $amdPending = $false }
 if ($amdPending) {
     try {
         $amdFingerprint = (Get-FileHash -LiteralPath $amdLock).Hash
@@ -90,13 +136,16 @@ if ($amdPending) {
             Test-AmdRuntime "$homeDir\amd"
             $amdPending = $false
         }
+    } catch [TimeoutException] {
+        Write-Host 'AMD 工具檢查逾時，先沿用現有工具完成更新。'
+        $amdPending = $false
     } catch {
         Write-Host '將重新檢查 AMD ROCm 工具。'
     }
 }
 $cudaPending = $cuda -and $cuda -ne $installedVariant
 if (!$ready -or $cudaPending -or $amdPending) {
-    $temp = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
+    $temp = New-Item -ItemType Directory -Path (Join-Path $base "work-$([guid]::NewGuid())")
     $drive = $null
     try {
         # libarchive may fail to extract packages under a non-ASCII profile path.
@@ -148,7 +197,7 @@ if (!$ready -or $cudaPending -or $amdPending) {
             Copy-Item -LiteralPath $lock -Destination "$work\runtime.lock"
             $log = Join-Path $base 'install-error.log'
             $options = "create --no-rc -y -p $drive\$id\runtime -f $work\runtime.lock"
-            $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log
+            $process = Start-Process -FilePath $mamba -ArgumentList $options -Wait -PassThru -NoNewWindow -RedirectStandardError $log # watchdog: 下載時間不定，由字幕小隊依活動量判斷
             $result = $process.ExitCode
             if ($result -ne 0) {
                 Get-Content -LiteralPath $log -Tail 10
@@ -185,8 +234,7 @@ for index in range(torch.cuda.device_count()):
         continue
 raise SystemExit(1)
 '@
-                & $python -I -c $probe
-                if ($LASTEXITCODE) { throw 'NVIDIA GPU 運算驗證失敗' }
+                $null = Invoke-Tool 180 $python ('-I -c "' + $probe + '"')
                 Write-Host 'NVIDIA GPU 加速已就緒。'
             } catch {
                 Write-Warning "NVIDIA GPU 加速工具安裝或驗證失敗。GPU 無法使用時將切換到 CPU。$($_.Exception.Message)"
@@ -260,11 +308,17 @@ foreach ($file in $files) {
 }
 
 function Confirm-FirstStart($program) {
-    Write-Host '正在等待新版主視窗啟動，請勿關閉安裝視窗。'
+    Write-Host '正在等待新版主視窗啟動…'
     $process = Start-Process -FilePath $program -WorkingDirectory $homeDir -PassThru
     try {
         $stable = 0
+        $timer = [Diagnostics.Stopwatch]::StartNew()
         while (!$process.WaitForExit(500)) {
+            if ($timer.Elapsed.TotalSeconds -gt 120) {
+                $process.Kill()
+                $null = $process.WaitForExit(10000)
+                throw '新版超過 2 分鐘沒有開啟主視窗，已停止更新。'
+            }
             $process.Refresh()
             if ($process.MainWindowHandle -and $process.MainWindowTitle -like '*字幕小隊*' -and $process.Responding) {
                 if (++$stable -ge 3) { return }
@@ -274,6 +328,8 @@ function Confirm-FirstStart($program) {
     } finally { $process.Dispose() }
 }
 
+# The app must not stop the installer while it holds this file.
+$swapLock = [IO.File]::Open("$base\swap.lock", 'OpenOrCreate', 'ReadWrite', 'None')
 # Keep only installer-owned files in the rollback directory. Never move projects or caches.
 $backup = New-Item -ItemType Directory -Path (Join-Path $base ([guid]::NewGuid().ToString()))
 $moved = @{}
@@ -320,6 +376,11 @@ try {
     [IO.Directory]::Delete($backup.FullName)
     if ($moved.Count) { Write-Host '已還原舊版程式與原桌面捷徑，專案資料保留。' }
     throw
+}
+if ($FromProcess) {
+    # The app closes itself when it reads this line. Its old executable is removable after that.
+    Write-Host '更新完成。'
+    Wait-Process -Id $FromProcess -Timeout 30 -ErrorAction SilentlyContinue
 }
 Remove-Item -LiteralPath $backup.FullName -Recurse -Force -ErrorAction Continue
 $legacy = Join-Path $desktop '字幕小隊.cmd'

@@ -29,6 +29,7 @@ mod review_playback;
 mod transcript_semantic;
 mod transcript_work;
 mod update;
+mod update_install;
 mod update_rate;
 mod video;
 
@@ -2701,6 +2702,8 @@ impl Studio {
         ) && !self.no_file
             && project_changed(&self.project, self.saved_project.as_deref());
         if action == "close" && !dirty {
+            // Replacing files continues in the background if the window closes at that point.
+            self.stop_install("已取消更新，目前版本未變更。");
             self.recovery.clear_work(self.revision);
             self.final_review = None;
             cx.quit();

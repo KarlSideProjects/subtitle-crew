@@ -44,21 +44,35 @@ try {
         (Select-CudaVariant @('595.00, 6.1')) -ne 'cu126' -or
         (Select-CudaVariant @('561.17, 8.9')) -ne 'cu126' -or
         (Select-CudaVariant @('572.61, 6.1','572.61, 12.0')) -ne 'cu128') { throw 'NVIDIA 套件選擇有誤' }
+    $invokeTool = $installerAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Tool'
+    }, $false)
+    . ([scriptblock]::Create($invokeTool.Extent.Text))
+    $runtime = $test.FullName
+    $ping = "$env:SystemRoot\System32\ping.exe"
+    if (!(Invoke-Tool 30 $ping '-n 1 127.0.0.1')) { throw '工具輸出未傳回' }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $caught = $null
+    # The hung tool is a grandchild, as with launchers that start the real program.
+    try { Invoke-Tool 2 "$env:SystemRoot\System32\cmd.exe" '/c ping.exe -n 97 127.0.0.1' } catch [TimeoutException] { $caught = $_ }
+    if (!$caught -or $timer.Elapsed.TotalSeconds -gt 20) { throw '卡住的工具未在時限內停止' }
+    if (Get-CimInstance Win32_Process -Filter "Name = 'ping.exe'" | Where-Object { $_.CommandLine -like '*-n 97*' }) { throw '卡住的工具仍在執行' }
+    Write-Host '卡住的工具會在時限內停止。'
     $powershell = (Get-Item -LiteralPath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe").FullName
     $updateMarker = Join-Path $test.FullName '更新完成'
     $updateSource = New-Item -ItemType Directory -Path "$test/update-source"
     $updateFixture = Join-Path $test.FullName 'update-fixture.zip'
     $previousTemp = $env:TMP
     $env:TMP = $test.FullName
-    $holding = Start-Process -FilePath $powershell -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 90' -PassThru
     try {
         @'
-param([switch]$TestInstall)
-if (!$TestInstall) { exit 8 }
+param([switch]$TestInstall, [int]$FromProcess)
+if (!$TestInstall -or $FromProcess -ne 4242) { exit 8 }
 Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
 '@ | Set-Content -LiteralPath "$updateSource/Install.ps1" -Encoding Unicode
         Compress-Archive -LiteralPath "$updateSource/Install.ps1" -DestinationPath $updateFixture
-        foreach ($case in '雜湊錯誤','等候退出','安裝失敗') {
+        foreach ($case in '雜湊錯誤','正常更新','安裝失敗') {
             if ($case -eq '安裝失敗') {
                 'exit 7' | Set-Content -LiteralPath "$updateSource/Install.ps1"
                 Compress-Archive -LiteralPath "$updateSource/Install.ps1" -DestinationPath $updateFixture -Force
@@ -68,21 +82,16 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
             Copy-Item -LiteralPath $updateFixture -Destination $updateZip
             Copy-Item -LiteralPath "$PSScriptRoot/Update.ps1" -Destination $work.FullName
             $hash = if ($case -eq '雜湊錯誤') { '0' * 64 } else { (Get-FileHash -LiteralPath $updateZip).Hash.ToLowerInvariant() }
-            $pidToWait = if ($case -eq '等候退出') { $holding.Id } else { 2147483647 }
             $updateArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $work.FullName +
-                '\Update.ps1" ' + $pidToWait + ' "' + $updateZip + '" ' + $hash + ' "' + $powershell + '" -TestInstall'
-            $updating = Start-Process -FilePath $powershell -ArgumentList $updateArgs -PassThru
+                '\Update.ps1" 4242 "' + $updateZip + '" ' + $hash + ' -TestInstall'
+            $updateLog = Join-Path $test.FullName 'update.log'
+            $updating = Start-Process -FilePath $powershell -ArgumentList $updateArgs -PassThru -RedirectStandardOutput $updateLog
             $null = $updating.Handle
             try {
-                if ($case -eq '等候退出') {
-                    if ($updating.WaitForExit(1500) -or (Test-Path -LiteralPath $updateMarker)) {
-                        throw '更新未等候舊程式結束。'
-                    }
-                    $holding.Kill()
-                    $holding.WaitForExit()
-                }
                 if (!$updating.WaitForExit(30000)) { throw '更新未在時限內結束。' }
-                $updated = $case -eq '等候退出'
+                $updated = $case -eq '正常更新'
+                $progress = Get-Content -LiteralPath $updateLog -Raw -Encoding UTF8
+                if ($progress -notlike '*正在核對更新檔*' -or ($progress -like '*安裝未完成：*') -eq $updated) { throw "更新進度紀錄有誤（$case）。" }
                 if (($updating.ExitCode -eq 0) -ne $updated -or
                     (Test-Path -LiteralPath $updateMarker) -ne $updated -or
                     (Test-Path -LiteralPath $work.FullName)) {
@@ -93,10 +102,9 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
                 if (!$updating.HasExited) { $updating.Kill(); $updating.WaitForExit() }
             }
         }
-        Write-Host 'Windows 更新等候、雜湊拒收、安裝失敗與暫存清理通過。'
+        Write-Host 'Windows 更新進度、雜湊拒收、安裝失敗與暫存清理通過。'
     } finally {
         $env:TMP = $previousTemp
-        if (!$holding.HasExited) { $holding.Kill(); $holding.WaitForExit() }
     }
     $old = "$test\SubtitleCrew\0123456789AB"
     New-Item -ItemType Directory -Path "$old\scripts" -Force | Out-Null
@@ -167,6 +175,21 @@ Set-Content -LiteralPath "$env:LOCALAPPDATA/更新完成" -Value 'ran'
             Remove-Item -LiteralPath "$dir/runtime/Library/bin/ffprobe.exe"
         }
     }
+    # A slow check must keep the installed tools, instead of downloading them again.
+    $slowInstaller = "$test\package\Slow.ps1"
+    $slow = $installerText.Replace('Test-Runtime 60', 'Test-Runtime 0')
+    if ($slow -eq $installerText) { throw '未能注入檢查逾時測試' }
+    Set-Content -LiteralPath $slowInstaller -Value $slow -Encoding UTF8
+    $abandoned = New-Item -ItemType Directory -Path "$test\SubtitleCrew\work-abandoned"
+    $result = & $powershell -NoProfile -ExecutionPolicy Bypass -File $slowInstaller -TestInstall -FromProcess 2147483647
+    $exitCode = $LASTEXITCODE
+    $output = $result -join "`n"
+    if ($exitCode -or $output -notlike '*先沿用現有工具*' -or $output -like '*正在下載*' -or $output -notlike '*更新完成*' -or
+        (Test-Path -LiteralPath $abandoned.FullName) -or (Get-FileHash $exe).Hash -ne (Get-FileHash "$test/package/subtitle-crew.exe").Hash) {
+        $result | Write-Host
+        throw '工具檢查逾時後未沿用現有工具完成更新'
+    }
+    Write-Host '工具檢查逾時仍可完成更新。'
     $env:PATH = "$dir\runtime\Library\bin;$dir\runtime;$env:PATH"
     $env:TESSDATA_PREFIX = "$dir\runtime\share\tessdata"
     $python = "$dir\runtime\python.exe"

@@ -20,6 +20,27 @@ if [[ ${1:-} == --inside ]]; then
     done
     [[ -n ${window:-} ]]
     xdotool windowsize "$window" 1200 760 windowmove "$window" 172 110
+    if [[ $CASE_KIND == update ]]; then
+        # 安裝畫面停在 95 秒沒有動靜，取消後要能回到首頁。
+        # 這個畫面沒有首頁事件可等，視窗顯示前送按鍵會被 X 伺服器拒絕。
+        for n in {1..150}; do
+            xwininfo -id "$window" | grep -q 'Map State: IsViewable' && break
+            sleep .2 # wait: 輪詢
+        done
+        gui_sync
+        for size in 1200x760 980x660; do
+            gui_resize "${size%x*}" "${size#*x}"
+            gui_probe_capture "$size"
+            ffmpeg -y -loglevel error -f x11grab -video_size "$size" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$size.png"
+        done
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_UPDATE_STOPPED
+        xdotool mousemove --window "$window" 785 550 click 1
+        wait_event SMOKE_UPDATE_STOPPED
+        gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY home'
+        xdotool mousemove --window "$window" 190 550 click 1
+        wait_event 'SMOKE_JOURNEY home'
+        exit
+    fi
     wait_event 'SMOKE_JOURNEY home'
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event 'SMOKE_JOURNEY ready'
@@ -186,7 +207,7 @@ if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offl
 SMOKE_APP=$(gui_build_app "$run_dir/build-gui.log")
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
-for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 deferred:1200x760 offline:1200x760 locked:1200x760; do
+for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 deferred:1200x760 offline:1200x760 locked:1200x760 update:980x660; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
     case_tmp=$(mktemp -d)
@@ -228,7 +249,8 @@ SRT
     export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"
     if [[ $CASE_KIND == batch ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
     if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
-    unset SUBTRANS_MOCK_STUBBORN_REVIEW SUBTRANS_MOCK_PREVIEW_HOLD
+    unset SUBTRANS_MOCK_STUBBORN_REVIEW SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_UPDATE_SMOKE
+    [[ $CASE_KIND != update ]] || export SUBTRANS_UPDATE_SMOKE=idle
     if [[ $CASE_KIND == locked ]]; then
         export SUBTRANS_MOCK_PREVIEW_HOLD="$case_tmp/hold"
         touch "$SUBTRANS_MOCK_PREVIEW_HOLD" "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"

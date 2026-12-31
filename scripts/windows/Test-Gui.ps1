@@ -124,6 +124,8 @@ try {
     if ($LASTEXITCODE -or $exe.Count -ne 1 -or !(Test-Path -LiteralPath $exe[0] -PathType Leaf)) {
         throw '開發版測試程式建置失敗。'
     }
+    & $exe[0] update_install::
+    if ($LASTEXITCODE) { throw '更新看門狗測試失敗。' }
 
     $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "subtitle-crew-gui-$([guid]::NewGuid())")
     $log = Join-Path $work.FullName 'app.log'
