@@ -75,6 +75,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 影片擷取取消與重開 | `src/video.rs#run` `scripts/gui-smoke.sh` `scripts/gui-journey-smoke.sh` |
 | 暫存素材完整性 | `.githooks/pre-commit` `scripts/test-hook.sh` |
 | 分項與完整驗收 | `scripts/check.sh` `scripts/test-check.sh` |
+| 手動操作真實視窗並截圖存證 | `.agents/skills/verify/SKILL.md` `.agents/skills/verify/scripts/verify.sh` |
 | GPU 實機驗收報告 | `scripts/gpu-matrix.sh` |
 | 程式碼索引檢查與更新 | `scripts/update-code-index.sh` |
 
