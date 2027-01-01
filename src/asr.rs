@@ -19,6 +19,8 @@ const NVIDIA: &str = "正在用 NVIDIA GPU 辨識所選音軌";
 const AMD: &str = "正在用 AMD GPU（ROCm）辨識所選音軌";
 const CPU: &str = "沒有可用的 GPU，改用 CPU 辨識所選音軌";
 const CPU_FALLBACK: &str = "GPU 無法完成辨識，改用 CPU 重試";
+const LOW_VRAM: &str = "顯示卡記憶體不足，正在嘗試其他裝置";
+pub const CPU_LOW_VRAM: &str = "顯示卡記憶體不足，已改用 CPU 辨識";
 const AMD_RETRY: &str = "AMD GPU 無法完成辨識，正在切換辨識裝置";
 const AMD_FALLBACK: &str = "AMD GPU 無法完成辨識，改用 CPU 重試";
 const LIVE_FILE: &str = "asr-live.json";
@@ -35,6 +37,7 @@ pub fn device_name(label: &str) -> Option<&'static str> {
         AMD => Some("AMD GPU"),
         CPU => Some("CPU"),
         CPU_FALLBACK => Some("GPU 失敗後改用 CPU"),
+        CPU_LOW_VRAM => Some("CPU（顯示卡記憶體不足）"),
         AMD_FALLBACK => Some("AMD GPU 失敗後改用 CPU"),
         _ => None,
     }
@@ -219,6 +222,16 @@ pub(super) fn run(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| error)?;
+    #[cfg(test)]
+    let timed = std::env::var_os("COHERE_SYNTHETIC_MOVIE").is_some()
+        && cmd
+            .get_args()
+            .any(|arg| arg == "transcribe" || arg == "transcribe-gpu" || arg == "transcribe-cpu");
+    #[cfg(test)]
+    let started = timed.then(|| {
+        eprintln!("ASR_PID {}", child.id());
+        std::time::Instant::now()
+    });
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -232,6 +245,10 @@ pub(super) fn run(
         })?;
         poll();
         if let Some(status) = status {
+            #[cfg(test)]
+            if let Some(started) = started {
+                eprintln!("ASR_MS {}", started.elapsed().as_millis());
+            }
             if status.code() == Some(2) {
                 return Err("找不到 Cohere 辨識套件，請重新安裝語音工具".into());
             }
@@ -270,7 +287,12 @@ fn recognition_attempt(
                 "probe" => PROBE,
                 "cuda" => NVIDIA,
                 "rocm" => AMD,
+                "low-vram" => LOW_VRAM,
+                // AMD 和後續裝置的失敗原因不同時，不能只歸因於顯存。
+                "cpu-low-vram" if cpu_fallback == Some(AMD_FALLBACK) => CPU_FALLBACK,
+                "cpu-low-vram" => CPU_LOW_VRAM,
                 "cpu" => cpu_fallback.unwrap_or(CPU),
+                "cpu-fallback" if cpu_fallback == Some(CPU_LOW_VRAM) => CPU_FALLBACK,
                 "cpu-fallback" => cpu_fallback.unwrap_or(CPU_FALLBACK),
                 _ => return,
             };
@@ -333,14 +355,18 @@ fn recognize(
     let mut fallback = None;
     let mut fresh_scores = true;
     if let Some(amd) = amd {
-        let (result, _) = recognition_attempt(work, amd, cancel, progress, live, None);
+        let (result, device) = recognition_attempt(work, amd, cancel, progress, live, None);
         check(cancel)?;
         if result.is_ok() {
             return recognized_cues(work, fresh_scores);
         }
         fresh_scores = reset_recognition(work, live)?;
-        let _ = progress.send(AMD_RETRY);
-        fallback = Some(AMD_FALLBACK);
+        if device == Some(LOW_VRAM) {
+            fallback = Some(CPU_LOW_VRAM);
+        } else {
+            let _ = progress.send(AMD_RETRY);
+            fallback = Some(AMD_FALLBACK);
+        }
     }
     let (result, device) = recognition_attempt(work, cli, cancel, progress, live, fallback);
     check(cancel)?;
@@ -652,13 +678,23 @@ mod tests {
         let device = match final_progress {
             Some(NVIDIA) => "cuda",
             Some(AMD) => "rocm",
-            Some(CPU | CPU_FALLBACK | AMD_FALLBACK) => "cpu",
+            Some(CPU | CPU_FALLBACK | AMD_FALLBACK | CPU_LOW_VRAM) => "cpu",
             progress => panic!("缺少辨識裝置進度，最後收到 {progress:?}"),
         };
         println!("Cohere 辨識裝置為 {device}");
+        let reason = match final_progress {
+            Some(CPU_LOW_VRAM) => "low-vram",
+            Some(CPU_FALLBACK | AMD_FALLBACK) => "gpu-error",
+            Some(CPU) => "no-gpu",
+            _ => "none",
+        };
+        println!("ASR_REASON {reason}");
         if std::env::var("COHERE_EXPECT_FALLBACK").as_deref() == Ok("1") {
             assert!(
-                matches!(final_progress, Some(CPU_FALLBACK | AMD_FALLBACK)),
+                matches!(
+                    final_progress,
+                    Some(CPU_FALLBACK | AMD_FALLBACK | CPU_LOW_VRAM)
+                ),
                 "本次使用 CPU，但沒有觀察到 GPU 失敗後重試",
             );
         }
@@ -767,6 +803,39 @@ mod tests {
         }
         fs::write(dir.path().join(SCORE_FILE), b"{").unwrap();
         assert_eq!(recognized_cues(dir.path(), true).unwrap().1, [None; 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn low_vram_waits_for_the_actual_device_after_amd_retry() {
+        for (first, device, interim, expected) in [
+            ("low-vram", "cuda", vec![LOW_VRAM], NVIDIA),
+            ("low-vram", "cpu", vec![LOW_VRAM], CPU_LOW_VRAM),
+            ("low-vram", "cpu-fallback", vec![LOW_VRAM], CPU_FALLBACK),
+            ("rocm", "cpu-low-vram", vec![AMD, AMD_RETRY], CPU_FALLBACK),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (live, _) = std::sync::mpsc::channel();
+            recognize(
+                dir.path(),
+                shell(&format!(
+                    r#"echo {device} >asr-device.txt
+                    printf '1\n00:00:00,000 --> 00:00:01,000\nTest\n\n' >speech.srt"#
+                )),
+                Some(shell(&format!("echo {first} >asr-device.txt; exit 1"))),
+                || panic!("不應再次重試"),
+                &AtomicBool::new(false),
+                &tx,
+                &live,
+            )
+            .unwrap();
+            let mut events = rx.try_iter().collect::<Vec<_>>();
+            assert_eq!(events.pop(), Some(expected));
+            assert_eq!(events, interim);
+        }
+        assert_eq!(device_name(LOW_VRAM), None);
+        assert_eq!(device_name(CPU_LOW_VRAM), Some("CPU（顯示卡記憶體不足）"));
     }
 
     #[cfg(unix)]

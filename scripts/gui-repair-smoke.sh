@@ -93,7 +93,7 @@ if [[ ${1:-} == --inside ]]; then
             diff -u <(printf '%s\n' '孩子們在門邊靜靜等著。' '這是另一句測試字幕。' '這是最後一句測試字幕。') \
                 <(tr -d '\r' < "$SMOKE_TMP/input.zh-TW.srt" | sed -n '3~4p')
         fi
-        gui_one_click "$interactions"
+        gui_only_clicks "$interactions" 1
     }
     if [[ $CASE_KIND == direct-export ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
@@ -206,7 +206,7 @@ if [[ ${1:-} == --inside ]]; then
             gui_forbid_event "$log" SMOKE_REVIEW_DEFERRED
             gui_forbid_event "$log" SMOKE_PASSED_EXPORT
             [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
-            gui_one_click "$interactions"
+            gui_only_clicks "$interactions" 1
             exit
         fi
         if [[ $CASE_KIND == skip-export-*deferred ]]; then

@@ -19,16 +19,30 @@ for id in 9 10 invalid; do
     if gui_replay_stage "$id" < "$tmp/project.json" 2>/dev/null; then exit 1; fi
 done
 window=123
+: > "$log"
 gui_record_input "$log" windowfocus "$window" key F12
-gui_record_input "$log" mousemove --window "$window" 190 638 click 1
-gui_one_click "$log"
-for extra in 'mousemove --window 123 190 638 click 1' 'key Return' 'click --repeat 2 1'; do
+gui_record_input "$log" windowsize "$window" 980 660 windowfocus "$window" key F12
+gui_record_input "$log" windowsize "$window" 1200 760 windowfocus "$window" key F12
+gui_only_clicks "$log" 0
+if gui_only_clicks "$tmp/missing" 0 2>/dev/null; then exit 1; fi
+for count in 0 1; do
+    if (( count )); then gui_record_input "$log" mousemove --window "$window" 190 638 click 1; fi
+    gui_only_clicks "$log" "$count"
+    for extra in 'mousemove --window 123 190 638 click 1' 'key Return' 'click --repeat 2 1' 'windowfocus 123 key F12 Return'; do
+        cp "$log" "$tmp/bad"
+        gui_record_input "$tmp/bad" $extra
+        if gui_only_clicks "$tmp/bad" "$count" 2>/dev/null; then exit 1; fi
+    done
     cp "$log" "$tmp/bad"
-    gui_record_input "$tmp/bad" $extra
-    if gui_one_click "$tmp/bad" >/dev/null; then exit 1; fi
+    echo dialog >> "$tmp/bad"
+    if gui_only_clicks "$tmp/bad" "$count" 2>/dev/null; then exit 1; fi
 done
-echo dialog >> "$log"
-if gui_one_click "$log" >/dev/null; then exit 1; fi
+printf '%s\n' '選擇影片、音訊或字幕檔' > "$tmp/dialogs"
+cp "$tmp/dialogs" "$tmp/before-recognition"
+gui_unchanged_dialogs "$tmp/before-recognition" "$tmp/dialogs"
+echo '另存原文字幕' >> "$tmp/dialogs"
+if gui_unchanged_dialogs "$tmp/before-recognition" "$tmp/dialogs" 2>/dev/null; then exit 1; fi
+if gui_unchanged_dialogs "$tmp/before-recognition" "$tmp/missing" 2>/dev/null; then exit 1; fi
 printf '%s\n' 'SMOKE_TRANSLATION_STARTED' > "$log"
 gui_require_event "$log" SMOKE_TRANSLATION_STARTED
 gui_forbid_event "$log" 'SMOKE_INLINE confirm_names'

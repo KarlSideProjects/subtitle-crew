@@ -1,4 +1,4 @@
-from contextlib import chdir, nullcontext
+from contextlib import chdir, contextmanager, nullcontext
 import hashlib
 import io
 import json
@@ -11,8 +11,13 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from cohere_asr import cleanup, download, inventory, live_reporter, prepare, probe
 from cohere_infer import (
+    InsufficientGpuMemory,
     RATE, model_language, select_gpu, subtitle_cues, subtitle_scores, timestamp, transcribe, transcribe_on_device,
 )
+
+
+class OutOfMemoryError(RuntimeError):
+    pass
 
 
 def aligned(text, *words, unaligned_words=()):
@@ -234,6 +239,12 @@ class CohereInferenceTests(unittest.TestCase):
             ("probe fails", "auto", ["cpu"], ["probe", "cpu-fallback"]),
             ("GPU fails mid-audio", "auto", ["cuda", "cpu"], ["probe", "cuda", "cpu-fallback"]),
             ("GPU fails mid-audio", "gpu", ["cuda"], ["probe", "cuda"]),
+            ("low VRAM", "auto", ["cpu"], ["probe", "cpu-low-vram"]),
+            ("low VRAM", "gpu", [], ["probe", "low-vram"]),
+            ("VRAM query missing", "auto", ["cuda"], ["probe", "cuda"]),
+            ("VRAM query fails", "auto", ["cuda"], ["probe", "cuda"]),
+            ("GPU OOM mid-audio", "auto", ["cuda", "cpu"], ["probe", "cuda", "cpu-low-vram"]),
+            ("GPU OOM mid-audio", "gpu", ["cuda"], ["probe", "cuda", "low-vram"]),
             ("no GPU", "gpu", [], ["probe"]),
             ("forced CPU", "cpu", ["cpu"], ["cpu-fallback"]),
         ]:
@@ -244,9 +255,16 @@ class CohereInferenceTests(unittest.TestCase):
                 with wave.open(str(wav), "wb") as stream:
                     stream.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
                     stream.writeframes(audio_data)
-                cuda = Mock()
+                cuda = Mock(OutOfMemoryError=OutOfMemoryError, device=nullcontext)
                 cuda.is_available.return_value = scenario != "no GPU"
                 cuda.device_count.return_value = 1
+                cuda.mem_get_info.return_value = (6_000_000_000, 8_000_000_000)
+                if scenario == "low VRAM":
+                    cuda.mem_get_info.return_value = (1_000_000_000, 8_000_000_000)
+                if scenario == "VRAM query missing":
+                    del cuda.mem_get_info
+                if scenario == "VRAM query fails":
+                    cuda.mem_get_info.side_effect = RuntimeError("CUDA memory query unavailable")
                 if scenario == "probe fails":
                     cuda.is_available.side_effect = RuntimeError("CUDA driver unavailable")
                     cuda.empty_cache.side_effect = RuntimeError("CUDA driver unavailable")
@@ -271,9 +289,11 @@ class CohereInferenceTests(unittest.TestCase):
                     self.assertFalse(score_file.exists())
                     if device != "cpu":
                         progress(device)
-                        if scenario == "GPU fails mid-audio":
+                        if scenario.endswith("mid-audio"):
                             output.with_suffix(".srt.part").write_text("incomplete", encoding="utf-8")
                             live(1, 1, "partial")
+                            if scenario == "GPU OOM mid-audio":
+                                raise OutOfMemoryError()
                             raise RuntimeError("CUDA out of memory")
                     output.write_text(device, encoding="utf-8")
                     live(2, 1, "complete")
@@ -294,14 +314,16 @@ class CohereInferenceTests(unittest.TestCase):
                     self.assertFalse(srt.exists())
                 else:
                     self.assertEqual(srt.read_text("utf-8"), devices[-1])
-                retry = mode == "auto" and "cpu-fallback" in events
+                retry = mode == "auto" and events[-1] in {"cpu-fallback", "cpu-low-vram"}
                 self.assertEqual(cuda.empty_cache.call_count, int(retry))
                 if mode == "cpu":
                     cuda.is_available.assert_not_called()
+                if scenario == "low VRAM":
+                    torch.ones.assert_not_called()
                 if scenario == "AMD":
                     torch.ones.assert_called_once_with((4, 4), device="cuda:0", dtype=torch.float16)
                 snapshots = [(0, 0, "")]
-                if scenario == "GPU fails mid-audio":
+                if scenario.endswith("mid-audio"):
                     snapshots.append((1, 1, "partial"))
                 if retry:
                     snapshots.append((0, 0, ""))
@@ -332,19 +354,62 @@ class CohereInferenceTests(unittest.TestCase):
             select_gpu(torch)
         torch.cuda.set_device.assert_not_called()
 
+    def test_mixed_gpu_failures(self):
+        gib = 1 << 30
+        for failure in [RuntimeError("driver error"), None, OutOfMemoryError()]:
+            for reverse in [False, True]:
+                with self.subTest(failure=failure, reverse=reverse):
+                    torch = MagicMock()
+                    torch.version.hip = None
+                    torch.cuda.device_count.return_value = 2
+                    torch.cuda.OutOfMemoryError = OutOfMemoryError
+                    capacities = [(gib, 8 * gib), (7 * gib, 8 * gib)]
+                    torch.cuda.mem_get_info.side_effect = capacities[::-1] if reverse else capacities
+                    torch.ones.side_effect = failure
+                    with self.assertRaises(RuntimeError) as caught:
+                        select_gpu(torch, check_memory=True)
+                    self.assertEqual(isinstance(caught.exception, InsufficientGpuMemory),
+                                     isinstance(failure, OutOfMemoryError))
+                    torch.ones.assert_called_once()
+
+    def test_selects_gpu_with_enough_memory_at_its_own_precision(self):
+        torch = MagicMock()
+        torch.version.hip = None
+        torch.cuda.is_available.return_value = True
+        torch.cuda.device_count.return_value = 2
+        torch.cuda.mem_get_info.return_value = (6_000_000_000, 8_000_000_000)
+        active_device = []
+
+        @contextmanager
+        def device(index):
+            active_device.append(index)
+            try:
+                yield
+            finally:
+                active_device.pop()
+
+        torch.cuda.device.side_effect = device
+        torch.cuda.is_bf16_supported.side_effect = lambda **_: active_device[-1] == 1
+        torch.ones.return_value.__matmul__.return_value.sum.return_value.item.return_value = 64
+        self.assertEqual(select_gpu(torch, check_memory=True), "cuda")
+        self.assertEqual(torch.cuda.mem_get_info.call_args_list, [call(0), call(1)])
+        torch.ones.assert_called_once_with((4, 4), device="cuda:1", dtype=torch.float32)
+        torch.cuda.set_device.assert_called_once_with(1)
+
     def test_selected_backend_controls_device_and_empty_srt_is_successful(self):
-        for backend, device, precision, events in [
-            ("cpu", "cpu", "float32", []),
-            ("cuda", "cuda", "bfloat16", ["cuda"]),
-            ("rocm", "cuda", "float16", ["rocm"]),
+        for backend, device, native_bf16, precision, events in [
+            ("cpu", "cpu", False, "float32", []),
+            ("cuda", "cuda", True, "bfloat16", ["cuda"]),
+            ("cuda", "cuda", False, "float32", ["cuda"]),
+            ("rocm", "cuda", True, "float16", ["rocm"]),
         ]:
             torch = Mock(float32=object(), bfloat16=object(), float16=object(), inference_mode=nullcontext)
             torch.cuda.is_available.return_value = True
-            torch.cuda.is_bf16_supported.return_value = True
+            torch.cuda.is_bf16_supported.return_value = native_bf16
             transformers = Mock()
             modules = {"numpy": Mock(), "torch": torch, "transformers": transformers}
             with (
-                self.subTest(backend=backend), tempfile.TemporaryDirectory() as directory,
+                self.subTest(backend=backend, precision=precision), tempfile.TemporaryDirectory() as directory,
                 patch.dict("sys.modules", modules),
             ):
                 root = Path(directory)
@@ -401,6 +466,7 @@ class CohereInferenceTests(unittest.TestCase):
 
     def test_scoring_failure_preserves_recognition(self):
         torch = Mock(float32=object(), inference_mode=nullcontext)
+        torch.cuda.OutOfMemoryError = OutOfMemoryError
         transformers = Mock()
         processor = transformers.AutoProcessor.from_pretrained.return_value
         processor.apply_transcription_request.return_value.to.return_value = {
@@ -428,6 +494,11 @@ class CohereInferenceTests(unittest.TestCase):
             self.assertNotIn("output_scores", generate.call_args_list[1].kwargs)
             self.assertIn("First.", output.read_text("utf-8"))
             self.assertFalse(output.with_suffix(".scores.json").exists())
+            generate.reset_mock(side_effect=True)
+            generate.side_effect = OutOfMemoryError
+            with self.assertRaises(OutOfMemoryError):
+                transcribe_on_device(root, audio, output, None, "cuda", Mock(), Mock())
+            generate.assert_called_once()
 
 
 if __name__ == "__main__":

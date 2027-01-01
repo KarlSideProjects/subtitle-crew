@@ -1,6 +1,6 @@
 ---
 name: subtitle-crew-dev
-description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、七站接力進度卡、角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌與本機模型驗收。
+description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、七站接力進度卡、角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、審校、OpenCC、影片取軌、Cohere 聽寫、GPU 顯存與本機模型驗收。
 ---
 
 # 字幕小隊開發
@@ -22,7 +22,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 命令從儲存庫根目錄執行。跨領域須合併閱讀。下文「驗收」指 [docs/驗收.md](../../../docs/驗收.md)。
 
 - **逐字稿**　依[逐字稿驗收](../../../docs/介面驗收.md#逐字稿校對)查首頁、準備頁和工作台。沿用選檔和選軌，不加翻譯工站。依聽寫與檢查進度顯示「改用音軌聽寫」「校對逐字稿」「查看逐字稿」。主畫面只列待確認，「查看全部」是次要入口。改字提示就近顯示，輸入框 Ctrl+Enter 確認，Enter 換行，輸入法組字不可誤送。影片和音訊選軌後共用準備頁，並列校對與直接翻譯。完成卡可匯出，無既有進度才提供「用校對稿翻譯」。明確選用後才把完整校對稿和基準同步，先備份再進原翻譯流程，不重跑辨識。「下載原文 SRT」和恢復原文保留最初聽寫。核對 SRT 雜湊和句子編號才採用信心資料，缺分列待確認。取有分數句子最低兩成（進位，排除 ≥ 0.9）並聯集本機 Qwen4 的 1、2 級。每批最多 10 句，各句獨立，不交給模型改寫。固定使用 README 的本機型號與位址。取消、回覆錯誤或模型不符時保留已驗證批次，重試只補未檢查且未人工確認的句子。人工確認須先寫救援副本，失敗留在當句，不能改動翻譯 Cue、歷史、鎖定和時間軸。未完成只能另存草稿。
-- **無字幕影片**　依[音軌驗收](../../../docs/介面驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。自動讀取只在完全沒有內嵌字幕時列音軌。已讀取文字字幕時，使用者主動按「改用音軌聽寫」也能選音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。預設使用本機 Cohere Transcribe 2，真實模型授權後才可執行 `scripts/test-cohere-real.sh`。相容 AMD 環境以 `COHERE_EXPECT_DEVICE=rocm` 驗證。裝置取自計算測試及辨識結果，禁止只按顯卡名稱標記加速。NVIDIA 環境分別以 `COHERE_EXPECT_DEVICE=cuda` 與 `CUDA_VISIBLE_DEVICES="" COHERE_EXPECT_DEVICE=cpu` 驗證自動選擇。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
+- **無字幕影片**　依[音軌驗收](../../../docs/介面驗收.md#無字幕影片選音軌)檢查使用者選擇的實際串流編號、音軌延遲與取消。自動讀取只在完全沒有內嵌字幕時列音軌。已讀取文字字幕時，使用者主動按「改用音軌聽寫」也能選音軌。下載量和辨識時間只取自程序回報，預覽不可寫入紀錄。完成後在準備頁直接下載原文 SRT，核對時間碼和音軌。用本機 Cohere Transcribe 2。選好音軌後直到準備頁，正常流程應為零次額外操作。合成資料在 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時與辨識預覽，總長未知時不估算百分比。失敗保留原專案，不得靜默改用第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。準備頁和工作台的主按鈕直接翻譯，只有主動點「補充背景（選填）」才開片介。使用者未主動查詢，不得送出檔名。
 - **七站進度卡與角色接力**　先讀[進度卡接線與回歸](references/介面與字庫.md#進度卡接線與回歸)。用同一份工作狀態驅動左右欄，保留七站與略過分支。把分層美術輸出成程式使用的圖集，實機影片留作驗收。測試要能抓出只有合照在動、進度卡角色停住的情形。
 - **小夥伴、分層 SVG、動畫原型與圖集**　先讀[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)。全隊共用的新動作先用現行橘貓驗證，再擴充和複審全隊。分開回報原型、美術審查與正式介面接線結果。
@@ -50,7 +50,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 | 工作 | 入口 |
 | --- | --- |
-| 語音辨識、GPU 選擇和進度 | `src/asr.rs#transcribe` |
+| 語音辨識、可用顯存與裝置提示 | `scripts/cohere_infer.py` 的 select_gpu 檢查顯存，`src/asr.rs#recognize` 處理備用裝置，`src/gui_files.rs#audio_import_page` 顯示實際進度 |
 | 逐句信心、待確認和全文匯出 | `scripts/cohere_infer.py` `src/transcript.rs#Transcript` |
 | 語意檢查、人工確認與回放 | `src/transcript_semantic.rs#check` `src/transcript_work.rs#confirm_transcript` `src/transcript_work.rs#translate_transcript` `src/gui_transcript.rs` `src/recovery.rs#save_now` |
 | 擷取所選音軌 | `src/video.rs#audio_command` |
@@ -85,7 +85,11 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 
 分項驗收用 `./scripts/check.sh` 加 `--crew`、`--preview`、`--loading`、`--asr`、`--settings`、`--ui`、`--slow` 或 `--windows`。改介面腳本或等待方式時跑 `--slow`，每次重畫會多花 150 毫秒，搶在畫面前點擊的步驟會直接失敗。正式發佈先跑完整驗收。發佈入口用 `./scripts/release.sh v<版本>`，核對同一提交的 CI 與實際安裝包。失敗時修正問題後再發佈。測試導覽請執行 `./scripts/test-navigation.sh`。
 
-已獲完整模型實測授權時，可用 `./scripts/gpu-matrix.sh --cpu <CPU環境的bin> --cuda <CUDA環境的bin> --rocm <ROCm環境的bin> --amd-fallback <不相容AMD環境的bin>`，各硬體選項均可省略。套件、合成語音工具與驅動請先準備好。報告預設寫到 `target/GPU-matrix.md`，只含已驗證裝置與通過、失敗、未驗證狀態。個別測試的本機日誌留在 `target/gpu-matrix.*`。預期 ROCm 卻轉 CPU 時會判失敗，專用 fallback 測試才允許經檢查後轉 CPU。
+### 聽寫與顯存驗收
+
+- 改選卡、辨識進度或 CPU 提示時跑 `./scripts/check.sh --asr`。確認 `recognition-inputs.log` 為空，選軌前後的對話框紀錄一致。翻譯後直接存檔仍只按一次。改互動檢查先用 `./scripts/test-gui-assertions.sh` 驗證額外點擊、按鍵與彈窗都會失敗。
+- 多卡測 `test_mixed_gpu_failures`，交換卡序重跑。只有每張卡都因顯存不足而無法使用，才顯示顯存提醒。混合錯誤用一般加速失敗提示，查不到容量仍要試算。不要操作其他模型服務來騰出顯存。
+- 改實機報告先跑 `./scripts/test-gpu-matrix.sh`。已獲授權且現有顯存不足時，用 `./scripts/gpu-matrix.sh --low-vram "$bin" --report target/low-vram.md` 重跑，`$bin` 指向含 GPU 版 Python 的 bin 目錄。裝置、原因和耗時都要核對，實測與模擬分列。各平台指令與量測限制見[實機報告](../../../docs/介面驗收.md#聽寫實機報告)。
 
 ## 補翻導覽
 

@@ -280,7 +280,8 @@ llama-server -m iq2.gguf --ple ple.gguf --host 127.0.0.1 --port 8080 --reasoning
 
 - Windows 與 Linux 安裝包預設會裝好語音辨識工具。從原始碼啟動 Linux 版時可在 Python 3.13 虛擬環境執行 `python3 -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu`，再執行 `python3 -m pip install transformers==5.27.1 numpy`。Linux 使用支援 CUDA 12.8 的 NVIDIA 顯卡時，可將上方網址的 `/cpu` 改為 `/cu128`。Linux 使用相容 AMD GPU 時，請安裝與驅動相符的 PyTorch 和 torchaudio ROCm 版。在同一環境啟動字幕小隊。
 - 選好音軌後，畫面會依序顯示準備模型、擷取音軌和辨識語音。擷取時可查看已處理的音訊長度和實際等待時間。讀不到總長時不顯示百分比。辨識時可預覽最新一句，完成後可直接下載原文 SRT。
-- 擷取完成後，程式會實際測試 GPU 運算，畫面會顯示檢測中、AMD GPU（ROCm）、NVIDIA GPU 或 CPU。若 GPU 顯存不足或加速失敗，會改試其他可用環境，最後用 CPU 從頭辨識同一條音軌。完成後在音軌旁可查看最後使用的裝置。這項加速只用於語音辨識，翻譯仍由你設定的模型服務執行。
+- 擷取完成後，程式會依序檢查顯示卡的可用記憶體。空間明顯不夠載入模型就試下一張，查不到容量時仍會實測 GPU 運算。辨識途中若顯存用完，會自動切換到備用環境，必要時用 CPU 從頭聽寫同一條音軌。
+- 因顯存不足改用 CPU 時，進度畫面會顯示原因，無須按確認。完成後可在音軌旁查看實際使用的裝置。字幕小隊不會關閉其他模型服務，翻譯仍沿用原本的設定。
 - 第一次選音軌會從 Hugging Face 下載約 4.3 GB 的 [Cohere Transcribe 2 完整模型](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)，檢查 SHA-256 後留在本機。下載中斷可重選音軌續傳。每小時音訊另需約 115 MB 暫存空間。語音辨識不會上傳影片或音訊，之後翻譯會使用你設定的模型服務。
 - 支援中文、英文、日文、韓文、越南文、阿拉伯文、德文、希臘文、西班牙文、法文、義大利文、荷蘭文、波蘭文和葡萄牙文。優先使用音軌的語言標記，沒有可用標記時由模型判斷。其他語言建議匯入 SRT。
 - 沒有音軌、只有圖片字幕或字幕格式不支援時，請改開外掛 SRT。辨識結果可能聽錯人名、漏聽或誤認背景音，請校對後再使用。

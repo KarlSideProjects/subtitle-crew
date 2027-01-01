@@ -165,7 +165,15 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     gui_forbid_event "$SMOKE_LOG/journey.log" SMOKE_FILE_LOADED
     xdotool mousemove --window "$window" 200 538 click 1
     wait_event SMOKE_ASR_PICKER 2
-    xdotool mousemove --window "$window" 500 335 click 1
+    # 選軌可能立即觸發對話框，須先保存對話框紀錄。
+    cp "$SMOKE_LOG/dialogs.log" "$SMOKE_LOG/before-recognition.log"
+    interactions="$SMOKE_LOG/recognition-inputs.log"
+    : > "$interactions"
+    xdotool() {
+        gui_record_input "$interactions" "$@"
+        command xdotool "$@"
+    }
+    command xdotool mousemove --window "$window" 500 335 click 1
     wait_event 'SMOKE_ASR_SELECTED 2'
     wait_event SMOKE_ASR_LIVE_DOWNLOAD
     capture audio-download
@@ -179,13 +187,17 @@ if [[ -n ${SMOKE_ASR_VIDEO:-} ]]; then
     wait_event SMOKE_ASR_LIVE_SPEECH
     capture audio-rocm
     touch "$SMOKE_LOG/speech-captured"
-    wait_event 'SMOKE_ASR_DEVICE GPU 無法完成辨識，改用 CPU 重試'
+    wait_event 'SMOKE_ASR_DEVICE 顯示卡記憶體不足，已改用 CPU 辨識'
+    gui_forbid_event "$SMOKE_LOG/journey.log" 'SMOKE_ASR_DEVICE GPU 無法完成辨識'
     wait_event SMOKE_ASR_LIVE_SPEECH 2
     capture audio-fallback
     touch "$SMOKE_LOG/fallback-captured"
     wait_event SMOKE_FILE_LOADED
     wait_event 'SMOKE_JOURNEY ready'
     capture audio-ready
+    gui_only_clicks "$interactions" 0
+    gui_unchanged_dialogs "$SMOKE_LOG/before-recognition.log" "$SMOKE_LOG/dialogs.log"
+    unset -f xdotool
     xdotool mousemove --window "$window" 320 324 click 1
     wait_event 'SMOKE_SAVED original'
     grep -Fq "Second audio track" "$SMOKE_ASR_OUTPUT"

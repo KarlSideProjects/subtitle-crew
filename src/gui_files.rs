@@ -428,6 +428,11 @@ impl Studio {
                                     .flex_col()
                                     .gap_3()
                                     .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(heading))
+                                    .when(running && heading == asr::CPU_LOW_VRAM, |panel| {
+                                        panel.child(div().text_sm().text_color(rgb(0x6b584e))
+                                            .whitespace_normal()
+                                            .child("聽寫會繼續，速度可能較慢。下次開始前可先關閉其他占用顯卡的程式。"))
+                                    })
                                     .child(div().text_sm().text_color(rgb(0x6b584e)).child(short_title(&audio.file)))
                                     .when(choosing, |panel| {
                                         panel

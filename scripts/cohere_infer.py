@@ -8,6 +8,8 @@ import re
 import wave
 
 RATE = 16000
+# Cohere Transcribe 2.0 的 BF16 權重約 4.295 GB，向下取整估算最低需求。
+MODEL_WEIGHT_BYTES_16BIT = 4_290_000_000
 LANGUAGES = frozenset("ar de el en es fr it ja ko nl pl pt vi zh".split())
 ISO_639_2 = dict(zip(
     "ara deu ell eng spa fra ita jpn kor nld pol por vie zho ger gre fre dut chi".split(),
@@ -134,7 +136,7 @@ def subtitle_scores(cues, tokens):
     return scores
 
 
-def generated_tokens(generated, tokenizer, torch):
+def generated_tokens(generated, tokenizer, torch, device):
     try:
         scores = generated.scores
         if not scores or generated.sequences.shape[0] != 1 or len(scores) > generated.sequences.shape[1]:
@@ -151,25 +153,59 @@ def generated_tokens(generated, tokenizer, torch):
             (tokenizer.convert_ids_to_tokens(token), score)
             for token, score in zip(ids.tolist(), probabilities, strict=True) if token not in special
         ]
-    except (AssertionError, AttributeError, IndexError, TypeError, ValueError, RuntimeError, MemoryError):
+    except (AssertionError, AttributeError, IndexError, TypeError, ValueError, RuntimeError, MemoryError) as error:
+        if device == "cuda" and isinstance(error, torch.cuda.OutOfMemoryError):
+            raise
         return []
 
 
-def select_gpu(torch):
+class InsufficientGpuMemory(RuntimeError):
+    pass
+
+
+def model_dtype(torch, backend):
+    if backend == "rocm":
+        return torch.float16
+    if backend == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
+        return torch.bfloat16
+    return torch.float32
+
+
+def insufficient_gpu_memory(torch, backend, index):
+    try:
+        free, total = torch.cuda.mem_get_info(index)
+        if not 0 <= free <= total or total == 0:
+            return False
+        with torch.cuda.device(index):
+            dtype = model_dtype(torch, backend)
+    except (AssertionError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    required = MODEL_WEIGHT_BYTES_16BIT * (2 if dtype == torch.float32 else 1)
+    return free < required
+
+
+def select_gpu(torch, *, check_memory=False):
     if not torch.cuda.is_available():
         return None
     count = torch.cuda.device_count()
-    rocm = bool(torch.version.hip)
+    backend = "rocm" if torch.version.hip else "cuda"
+    low_memory_count = 0
     for index in range(count):
+        if check_memory and insufficient_gpu_memory(torch, backend, index):
+            low_memory_count += 1
+            continue
         try:
             sample = torch.ones(
-                (4, 4), device=f"cuda:{index}", dtype=torch.float16 if rocm else torch.float32,
+                (4, 4), device=f"cuda:{index}", dtype=torch.float16 if backend == "rocm" else torch.float32,
             )
             if (sample @ sample).sum().item() == 64:
                 torch.cuda.set_device(index)
-                return "rocm" if rocm else "cuda"
-        except (RuntimeError, AssertionError):
-            continue
+                return backend
+        except (RuntimeError, AssertionError) as error:
+            if check_memory and isinstance(error, torch.cuda.OutOfMemoryError):
+                low_memory_count += 1
+    if count and low_memory_count == count:
+        raise InsufficientGpuMemory("GPU 可用顯存不足")
     if count:
         raise RuntimeError("沒有 GPU 通過運算檢查")
     return None
@@ -182,12 +218,7 @@ def transcribe_on_device(model_dir, audio, srt, language, backend, progress, liv
 
     # PyTorch exposes ROCm devices through the same API as CUDA.
     device = "cpu" if backend == "cpu" else "cuda"
-    if backend == "rocm":
-        dtype = torch.float16
-    elif device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
-        dtype = torch.bfloat16
-    else:
-        dtype = torch.float32
+    dtype = model_dtype(torch, backend)
     processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         model_dir, local_files_only=True, use_safetensors=True, dtype=dtype,
@@ -208,13 +239,17 @@ def transcribe_on_device(model_dir, audio, srt, language, backend, progress, liv
                 if use_scores:
                     try:
                         generated = model.generate(**inputs, return_alignment_logits=True, output_scores=True)
-                    except (AssertionError, RuntimeError, TypeError, ValueError, MemoryError):
+                    except (AssertionError, RuntimeError, TypeError, ValueError, MemoryError) as error:
+                        if device == "cuda" and isinstance(error, torch.cuda.OutOfMemoryError):
+                            raise
                         use_scores = False
                 if not use_scores:
                     generated = model.generate(**inputs, return_alignment_logits=True)
                 text = processor.decode(generated.sequences, skip_special_tokens=True)
                 has_text = any(item.strip() for item in text)
-                tokens = generated_tokens(generated, processor.tokenizer, torch) if has_text and use_scores else []
+                tokens = (
+                    generated_tokens(generated, processor.tokenizer, torch, device) if has_text and use_scores else []
+                )
                 alignment_logits = generated.alignment_logits
                 del generated
                 if has_text:
@@ -266,10 +301,15 @@ def transcribe(model_dir, wav, srt, language=None, *, mode="auto", progress=lamb
         progress("probe")
         import torch
 
+        fallback = "cpu-fallback"
         try:
-            if backend := select_gpu(torch):
+            if backend := select_gpu(torch, check_memory=True):
                 return transcribe_on_device(model_dir, audio, srt, language, backend, progress, update)
-        except (RuntimeError, AssertionError):
+        except (RuntimeError, AssertionError) as error:
+            if isinstance(error, (InsufficientGpuMemory, torch.cuda.OutOfMemoryError)):
+                if mode == "gpu":
+                    progress("low-vram")
+                fallback = "cpu-low-vram"
             if mode == "gpu":
                 raise
         else:
@@ -286,5 +326,5 @@ def transcribe(model_dir, wav, srt, language=None, *, mode="auto", progress=lamb
         except (RuntimeError, AssertionError):
             pass
         audio.rewind()
-        progress("cpu-fallback")
+        progress(fallback)
         return transcribe_on_device(model_dir, audio, srt, language, "cpu", progress, update)

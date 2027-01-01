@@ -53,8 +53,19 @@ gui_record_input() {
         echo input >> "$log"
     fi
 }
-gui_one_click() {
-    gui_log_check "$1" && diff -u <(echo click) "$1"
+gui_only_clicks() {
+    gui_log_check "$1" || return 1
+    awk -v expected="$2" '$0 != "click" { unexpected = 1 } END { exit (unexpected || NR != expected) }' "$1" || {
+        printf '出現禁止事件或讀取失敗：操作紀錄應只有 %s 次點擊\n' "$2" >&2
+        return 1
+    }
+}
+gui_unchanged_dialogs() {
+    gui_log_check "$1" && gui_log_check "$2" || return 1
+    cmp -s "$1" "$2" || {
+        printf '出現禁止事件或讀取失敗：辨識期間的對話框紀錄有變\n' >&2
+        return 1
+    }
 }
 # The synthetic repair has one failed first cue and two successful cues.
 gui_repair_requests() {
