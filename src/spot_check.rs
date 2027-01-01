@@ -6,6 +6,15 @@ use std::collections::BTreeMap;
 /// 一次送出的字幕範圍。
 const WINDOW: usize = 20;
 
+/// 前後各附幾句。數字取自同題評分，Q4 附 3 句最準，其餘照 IQ3 的最佳設定。
+pub fn context_for(model: &str) -> usize {
+    if model.to_ascii_lowercase().contains("q4_k") {
+        3
+    } else {
+        6
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -88,6 +97,7 @@ pub struct Batch {
 pub fn next_batch(
     rendered: &[Cue],
     checks: &Checks,
+    context: usize,
     wanted: impl Fn(usize) -> bool,
 ) -> Option<Batch> {
     let open = |index: &usize| {
@@ -102,7 +112,8 @@ pub fn next_batch(
             .filter(open)
             .map(|i| rendered[i].clone())
             .collect(),
-        context: rendered[first.saturating_sub(2)..(end + 2).min(rendered.len())].to_vec(),
+        context: rendered[first.saturating_sub(context)..(end + context).min(rendered.len())]
+            .to_vec(),
     })
 }
 
@@ -233,8 +244,8 @@ mod tests {
         let mut checks = Checks::new();
         let wanted = |index: usize| index != 2;
         let mut seen = Vec::new();
-        while let Some(batch) = next_batch(&cues, &checks, wanted) {
-            assert!(batch.targets.len() <= WINDOW && batch.context.len() <= WINDOW + 4);
+        while let Some(batch) = next_batch(&cues, &checks, 6, wanted) {
+            assert!(batch.targets.len() <= WINDOW && batch.context.len() <= WINDOW + 2 * 6);
             let ids: Vec<_> = batch.targets.iter().map(|cue| cue.id).collect();
             let found = read(&batch, &[], |_| Ok(reply(&ids, serde_json::json!([])))).unwrap();
             assert!(found.values().all(|check| check.verdict == Verdict::Clear));
@@ -250,15 +261,34 @@ mod tests {
         );
         cues[9].translation.push('！');
         assert!(verdict(&checks, &cues[9]).is_none());
-        let again = next_batch(&cues, &checks, wanted).unwrap();
+        let again = next_batch(&cues, &checks, 6, wanted).unwrap();
         assert_eq!(again.targets.len(), 1);
         assert_eq!(again.targets[0].id, 10);
     }
 
     #[test]
+    fn neighbours_follow_the_model() {
+        let mut checks = Checks::new();
+        let cues = cues(60);
+        let first = next_batch(&cues, &checks, 6, |_| true).unwrap();
+        let ids: Vec<_> = first.targets.iter().map(|cue| cue.id).collect();
+        checks.extend(read(&first, &[], |_| Ok(reply(&ids, serde_json::json!([])))).unwrap());
+        for (model, from, to) in [
+            ("qwen4-35b-a3b-gsq-rco-iq3_s", 15, 46),
+            ("qwen4-35b-a3b-gsq-rco-Q4_K_S", 18, 43),
+            ("other", 15, 46),
+        ] {
+            let batch = next_batch(&cues, &checks, context_for(model), |_| true).unwrap();
+            assert_eq!((batch.targets[0].id, batch.targets.len()), (21, 20));
+            let ends = (batch.context[0].id, batch.context.last().unwrap().id);
+            assert_eq!(ends, (from, to), "{model}");
+        }
+    }
+
+    #[test]
     fn only_evidenced_doubts_are_reported_and_bad_replies_are_not_clear() {
         let cues = cues(3);
-        let batch = next_batch(&cues, &Checks::new(), |_| true).unwrap();
+        let batch = next_batch(&cues, &Checks::new(), 6, |_| true).unwrap();
         let found = read(&batch, &[], |prompt| {
             let good = serde_json::json!([{"id":1,"category":"negation","source_quote":"Line","target_quote":"句","note":"意思相反"}]);
             let bad = serde_json::json!([{"id":2,"category":"meaning","source_quote":"沒有這段","target_quote":"句","note":"亂引"}]);
@@ -305,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_batch_that_times_out_is_read_one_by_one() {
-        let batch = next_batch(&cues(4), &Checks::new(), |_| true).unwrap();
+        let batch = next_batch(&cues(4), &Checks::new(), 6, |_| true).unwrap();
         let target = |prompt: &str| {
             let (_, ids) = prompt.rsplit_once("目標：").unwrap();
             serde_json::from_str::<Vec<usize>>(ids.lines().next().unwrap()).unwrap()

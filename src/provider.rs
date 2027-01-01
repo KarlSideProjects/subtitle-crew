@@ -43,6 +43,37 @@ pub fn complete_with_tuning(
     complete_with_default_off(endpoint, model, key, prompt, max_tokens, tuning, false)
 }
 
+/// 優先抽查重讀用，回傳輸出上限、參數與等待秒數。
+/// 本機 Strata 的 Qwen 沒指定思考時先低度推理，其他服務照原設定。
+fn reread_plan(
+    endpoint: &str,
+    model: &str,
+    max_tokens: u32,
+    tuning: &crate::model::ModelTuning,
+) -> (u32, crate::model::ModelTuning, u64) {
+    let mut tuning = tuning.clone();
+    let local = reqwest::Url::parse(endpoint).is_ok_and(|url| strata_qwen(&url, model));
+    if !local || tuning.thinking.is_some() {
+        return (max_tokens, tuning, 90);
+    }
+    tuning.thinking = Some(true);
+    tuning.effort = Some("low".into());
+    // 推理也算輸出，一批常要一分多鐘，沿用一般上限會中途被切斷。
+    (max_tokens.max(12_000), tuning, 300)
+}
+
+pub fn complete_reread(
+    endpoint: &str,
+    model: &str,
+    key: &str,
+    prompt: &str,
+    max_tokens: u32,
+    tuning: &crate::model::ModelTuning,
+) -> Result<(String, Option<Usage>), String> {
+    let (limit, tuning, timeout) = reread_plan(endpoint, model, max_tokens, tuning);
+    request(endpoint, model, key, prompt, limit, &tuning, false, timeout)
+}
+
 pub(crate) fn complete_with_default_off(
     endpoint: &str,
     model: &str,
@@ -51,6 +82,29 @@ pub(crate) fn complete_with_default_off(
     max_tokens: u32,
     tuning: &crate::model::ModelTuning,
     default_off: bool,
+) -> Result<(String, Option<Usage>), String> {
+    request(
+        endpoint,
+        model,
+        key,
+        prompt,
+        max_tokens,
+        tuning,
+        default_off,
+        90,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request(
+    endpoint: &str,
+    model: &str,
+    key: &str,
+    prompt: &str,
+    max_tokens: u32,
+    tuning: &crate::model::ModelTuning,
+    default_off: bool,
+    timeout: u64,
 ) -> Result<(String, Option<Usage>), String> {
     tuning.validate()?;
     if max_tokens == 0 {
@@ -63,7 +117,7 @@ pub(crate) fn complete_with_default_off(
     }
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(timeout))
         .build()
         .map_err(|_| "Unable to initialize HTTP client")?;
     let mut payload = json!({"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]});
@@ -204,6 +258,38 @@ pub fn json_content(raw: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{json_content, strata_qwen};
+
+    #[test]
+    fn reread_thinks_a_little_only_on_local_qwen() {
+        use super::reread_plan;
+        use crate::model::ModelTuning;
+        let zero = ModelTuning {
+            temperature: Some(0.0),
+            ..Default::default()
+        };
+        let strata = "http://127.0.0.1:8080/v1/chat/completions";
+        let (limit, tuning, timeout) = reread_plan(strata, "qwen4", 4096, &zero);
+        assert_eq!((limit, timeout), (12_000, 300));
+        assert_eq!(tuning.temperature, Some(0.0));
+        assert_eq!(tuning.thinking, Some(true));
+        assert_eq!(tuning.effort.as_deref(), Some("low"));
+        assert!(tuning.validate().is_ok());
+        // 使用者自己關掉思考，或用其他服務，都不改。
+        let off = ModelTuning {
+            thinking: Some(false),
+            ..zero.clone()
+        };
+        for (endpoint, model, tuning) in [
+            (strata, "qwen4", &off),
+            (strata, "other", &zero),
+            ("https://example.com/v1/chat/completions", "qwen4", &zero),
+        ] {
+            assert_eq!(
+                reread_plan(endpoint, model, 4096, tuning),
+                (4096, tuning.clone(), 90)
+            );
+        }
+    }
 
     #[test]
     fn thinking_option_is_limited_to_local_qwen() {

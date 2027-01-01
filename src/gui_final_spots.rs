@@ -138,7 +138,7 @@ impl Studio {
         cx.notify();
     }
 
-    fn spot_step(&self, token: &Arc<AtomicBool>, endpoint: &str) -> Step {
+    fn spot_step(&self, token: &Arc<AtomicBool>, endpoint: &str, loaded: Option<&str>) -> Step {
         let Some(review) = self.final_review.as_ref().filter(|review| {
             review
                 .spot_run
@@ -155,9 +155,12 @@ impl Studio {
         if self.cancel.is_some() || self.starting || review.cards_running {
             return Step::Wait;
         }
-        match spot_check::next_batch(&review.rendered, &self.project.spot_checks, |index| {
-            review.spot_wanted(index)
-        }) {
+        match spot_check::next_batch(
+            &review.rendered,
+            &self.project.spot_checks,
+            spot_check::context_for(loaded.unwrap_or(&critic.model)),
+            |index| review.spot_wanted(index),
+        ) {
             Some(batch) => {
                 let terms = self.project.settings.advanced.terms.clone();
                 Step::Read(Box::new((batch, critic, terms)))
@@ -221,8 +224,19 @@ impl Studio {
                     _ => return,
                 }
             }
+            // 進度檔可能記著上次的模型，附幾句要看現在載入的是哪個。
+            let loaded = if local {
+                let endpoint = endpoint.clone();
+                cx.background_executor()
+                    .spawn(async move { subtitle_crew::film::local_model_at(&endpoint).ok() })
+                    .await
+            } else {
+                None
+            };
             loop {
-                let Ok(step) = this.update(cx, |this, _| this.spot_step(&token, &endpoint)) else {
+                let Ok(step) = this.update(cx, |this, _| {
+                    this.spot_step(&token, &endpoint, loaded.as_deref())
+                }) else {
                     return;
                 };
                 let (batch, critic, terms) = match step {
@@ -242,7 +256,7 @@ impl Studio {
                                 if stop.load(Ordering::Acquire) {
                                     return Err("已停止".into());
                                 }
-                                subtitle_crew::provider::complete_with_tuning(
+                                subtitle_crew::provider::complete_reread(
                                     &critic.endpoint,
                                     &critic.model,
                                     &key,

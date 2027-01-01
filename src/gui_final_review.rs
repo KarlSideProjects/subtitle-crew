@@ -4012,7 +4012,8 @@ mod tests {
         for cue in &mut project.cues {
             (cue.start_ms, cue.end_ms) = (cue.id as u64 * 1000, cue.id as u64 * 1000 + 900);
         }
-        let batch = spot_check::next_batch(&project.cues, &Default::default(), |_| true).unwrap();
+        let batch =
+            spot_check::next_batch(&project.cues, &Default::default(), 6, |_| true).unwrap();
         project.spot_checks = spot_check::read(&batch, &[], |_| {
             Ok(r#"{"covered":[1,2,3,4],"issues":[{"id":2,"category":"omission","source_quote":"2","target_quote":"2","note":"甲"},{"id":3,"category":"meaning","source_quote":"3","target_quote":"3","note":"乙"}]}"#.into())
         })
@@ -4055,7 +4056,8 @@ mod tests {
         for cue in &mut project.cues {
             (cue.start_ms, cue.end_ms) = (cue.id as u64 * 1000, cue.id as u64 * 1000 + 900);
         }
-        let batch = spot_check::next_batch(&project.cues, &Default::default(), |_| true).unwrap();
+        let batch =
+            spot_check::next_batch(&project.cues, &Default::default(), 6, |_| true).unwrap();
         project.spot_checks = spot_check::read(&batch, &[], |_| {
             Ok(r#"{"covered":[1,2,3],"issues":[{"id":1,"category":"meaning","source_quote":"1","target_quote":"1","note":"語氣偏軟"},{"id":3,"category":"meaning","source_quote":"3","target_quote":"3","note":"動作者弄錯"}]}"#.into())
         })
