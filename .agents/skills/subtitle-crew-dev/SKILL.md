@@ -31,7 +31,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **錯譯、重播、防護**　按主題與輪次讀[回歸案例](references/回歸案例.md)和 docs/experiments/README.md。新案例記入相關參考文件。
 - **英翻繁中語意驗證與重譯**　依驗收[確定性語意檢查](../../../docs/譯文品質驗收.md#確定性語意檢查)及[校訂驗收](references/校訂驗收.md)分測錨點、意圖和第十版受約束重譯。固定原譯、模型回覆、規則及預期命中，離線重播比對輸出位元組與退出碼。生成和模型投票不能決定規則是否通過。合格候選須由使用者確認。
 - **寫回、鎖定、版本、歷史、專案存讀**　先讀[字幕寫回](../cue-writeback/SKILL.md)並執行驗證。禁止只改雜湊通過檢查。
-- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證一頁選擇題、同類合併、選擇即確認、自己改、取消確認、快捷鍵、返回續審、從終審、引導頁和工作台正式匯出 SRT、未確認句數註記、缺譯時另存草稿、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。優先抽查是選看，不得增加必看題數或擋下匯出，線上模型未按開始不得送出，依[優先抽查](../../../docs/終審驗收.md#優先抽查)驗。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
+- **集中終審、草稿、正式匯出**　依[單次終審](references/單次終審.md)驗證一頁選擇題、同類合併、選擇即確認、自己改、取消確認、快捷鍵、返回續審、從終審、引導頁和工作台正式匯出 SRT、未確認句數註記、缺譯時另存草稿、長訊息首尾可讀、未存檔關閉保護、原軸、逐條評讀、待定詞、帶片抽查、例外及提交重播。優先抽查是選看，不得增加必看題數或擋下匯出，線上模型未按開始不得送出，依[優先抽查](../../../docs/終審驗收.md#優先抽查)驗。改模型、前後句數、批次、溫度或推理強度前，先讀[調整優先抽查參數](references/回歸案例.md#調整優先抽查參數)。用只有 SRT 的合成專案驗證正式匯出的檔名、文字和時間，並確認此路線無須評讀、盲審、規則例外或看片。含稽核紀錄的匯出用實際匯出的繁中副本比對評語。不得讓模型代簽、拿舊核准套新譯文或在簽核後改字。
 - **閱讀提示與字卡補譯**　依[閱讀提示與畫面字卡](references/單次終審.md#閱讀提示與畫面字卡)驗收。字數、行數或閱讀速度超標只提示，不觸發縮寫、重翻或改軸。字卡預設關閉，關閉時不得取樣或啟動字卡模型。啟用後另存附加軌，不得寫回對白時間軸。
 - **語音辨識、模型參數、Windows 或 Linux 發佈**　先看下方[發佈與功能導覽](#發佈與功能導覽)。
 - **七站角色、圖集或進度卡**　先跑 `./scripts/check.sh --crew`。[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)涵蓋首屏時間、動作、透明邊界和提交漏圖。
@@ -69,6 +69,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 終審選擇題、合併與確認 | `src/gui_final_questions.rs#collect` `src/gui_final_questions.rs#answer_question` |
 | 集中終審選軌回放 | `src/review_playback.rs#cue_window` `src/gui_final_review.rs` `src/video.rs` |
 | 終審選擇題與優先抽查 | `src/gui_final_questions.rs` `src/gui_final_spots.rs#start_spot_check` `src/spot_check.rs#next_batch` |
+| 優先抽查的前後句數與推理設定 | `src/spot_check.rs#context_for` `src/provider.rs#reread_plan` |
 | 模型管理與裝置試算 | `src/gui_models.rs#model_page` `scripts/cohere_asr.py` `src/asr.rs#lock_cache` |
 | 跨集改名預覽與備份 | `src/series.rs#scan` `src/gui_glossary.rs` `src/engine.rs#save_checked` |
 | 自動更新與重啟 | `src/update.rs#check` `src/gui_update.rs#update_page` `src/gui_update.rs#download_update` `src/update_rate.rs#tick` `src/update_install.rs#Monitor` `scripts/windows/Install.ps1` `scripts/linux/update.sh` `scripts/windows/Update.ps1` |
@@ -136,6 +137,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **各站必須揭露做法**　「提示詞」與引擎共用實際指令片段，隱去使用者資料。「固定檢查」說明確定性規則、失敗後果與人工判斷範圍。更新提示詞、分流或門檻時，同步核對七站、逐句試算與測試。禁止把模型回答或預覽當成確定性驗收結果。
 
 - 引導頁以 A「全程路線」為主，B「逐句對照」和 C「批次紀錄」只供查看。依[三種檢視](references/介面與字庫.md#三種檢視)和驗收[七畫面引導與工作台切換](../../../docs/介面驗收.md#七畫面引導與工作台切換)測試。左欄保留小隊和操作，維持暖底、深棕字與磚紅主按鈕。引導和工作台須同輪通過。按鈕移動時對照點擊區與事件，不因超時刪斷言。核對時間碼、譯文、原檔雜湊及匯出事件。
+- **操作手冊**　按鈕名稱、步驟或畫面有變時，同次更新 [docs/操作手冊.md](../../../docs/操作手冊.md) 和 `docs/screenshots/manual/`。截圖用[實窗驗證技能](../verify/SKILL.md)或本輪完整驗收的合成畫面，逐張打開看。匯出後的訊息會顯示存檔路徑，露出家目錄或帳號的截圖不得採用。角色還沒載入、有黑邊的要重拍或裁切。手冊要註明截圖用模擬翻譯。
 - 圖集依驗收[字幕工作小隊](../../../docs/介面驗收.md#字幕工作小隊)檢查光圈、接縫和步驟。圖示由 assets/logo.svg 等比置中輸出透明 512×512 的 assets/logo.png，重建後檢查頂欄與桌面啟動。README 只用本輪完整驗收的合成畫面，先核對首頁、設定、翻譯、校對與工作台及「字幕小隊」標題。
 - 改模擬等待時重跑 `synthetic_run_resumes_and_rejects_changed_input`、`v11_interrupted_scan_resumes_and_exports_complete_report` 和完整 GUI。中斷前保留延遲，確認子程序未成功結束後才在個別暫存目錄建立 SUBTRANS_MOCK_FAST_FILE 指定檔，下次中斷前移除。禁止全域加速。核對故事進度、截圖和完成事件。中斷桌面驗收時確認 xvfb-run 暫存檔在該次 SMOKE_TMP 內且不殘留 Xauthority。
 
