@@ -33,6 +33,7 @@ if [[ ${1:-} == --inside ]]; then
         cmp "$SMOKE_TMP/original.srt" "$SMOKE_TMP/input.srt"
         gui_forbid_event "$CASE_DIR/app.log" SMOKE_PASSED_EXPORT
         gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY exported'
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_COMPLETION
         [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
         xdotool key Escape
         gui_sync
@@ -127,15 +128,18 @@ if [[ ${1:-} == --inside ]]; then
     }
     if [[ $CASE_KIND == direct-export ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
+        gui_forbid_event "$log" SMOKE_COMPLETION
         xdotool mousemove --window "$window" 336 504 click 1
         check_export
+        wait_event 'SMOKE_COMPLETION guide 0'
+        gui_completion_after_export "$log" guide 0
         screenshot 1200x760 after-export
         # 直接匯出會略過終審。可另存全檢和實際匯出的版本。
-        click 1030 174
-        gui_sync
+        click 1030 302
+        wait_event 'SMOKE_STATION 6'
         gui_forbid_event "$log" SMOKE_STAGE_OPEN
         for station in 5 7; do
-            click "$((928 + (station - 5) * 102))" 174
+            click "$((928 + (station - 5) * 102))" 302
             wait_event "SMOKE_STAGE_OPEN $station"
             click 732 440
             wait_event "SMOKE_STAGE_SAVED $station"
@@ -145,6 +149,8 @@ if [[ ${1:-} == --inside ]]; then
         cmp "$SMOKE_TMP/input.zh-TW.srt" "$SMOKE_TMP/input.5-技術全檢.zh-TW.srt"
         cmp "$SMOKE_TMP/input.zh-TW.srt" "$SMOKE_TMP/input.7-匯出副本.zh-TW.srt"
         [[ $(gui_event_count "$log" SMOKE_PASSED_EXPORT) == 1 ]]
+        gui_resize 980 660
+        screenshot 980x660 after-export-small
         exit
     fi
     if [[ $CASE_KIND == success ]]; then
@@ -255,6 +261,7 @@ if [[ ${1:-} == --inside ]]; then
             gui_require_event "$log" 'SMOKE_SMART_OUTCOME 2 3 1'
             gui_forbid_event "$log" SMOKE_REVIEW_DEFERRED
             gui_forbid_event "$log" SMOKE_PASSED_EXPORT
+            gui_forbid_event "$log" SMOKE_COMPLETION
             [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
             gui_only_clicks "$interactions" 1
             exit
@@ -276,8 +283,13 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
         if [[ $CASE_KIND == skip-export* ]]; then
             check_export
+            expected=0
+            [[ $CASE_KIND != skip-export-*deferred ]] || expected=1
+            wait_event "SMOKE_COMPLETION guide $expected"
+            gui_completion_after_export "$log" guide "$expected"
         else
             gui_forbid_event "$log" SMOKE_PASSED_EXPORT
+            gui_forbid_event "$log" SMOKE_COMPLETION
             [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
         fi
         screenshot "$CASE_SIZE" reviewed

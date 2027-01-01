@@ -1,6 +1,6 @@
 ---
 name: subtitle-crew-dev
-description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、七站接力進度卡、各站字幕下載、角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、智慧審校、OpenCC、影片取軌、Cohere 聽寫、GPU 顯存與本機模型驗收。
+description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵蓋 Rust、GPUI、七站接力進度卡、各站字幕下載、正式匯出完成提示、角色分層與多動作動畫、字幕翻譯、專名字庫、跨集共用、智慧審校、OpenCC、影片取軌、Cohere 聽寫、GPU 顯存與本機模型驗收。
 ---
 
 # 字幕小隊開發
@@ -28,6 +28,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 - **無字幕影片**　依[音軌驗收](../../../docs/介面驗收.md#無字幕影片選音軌)查實際串流編號、延遲與取消。完全沒有內嵌字幕才自動列音軌，已讀文字字幕須主動選「改用音軌聽寫」。選軌後本機 Cohere Transcribe 2 自動處理到準備頁。從 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時、預覽和下載的原文 SRT。數字只取程序回報，預覽不入日誌。失敗保留原專案，不可擅換第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。準備頁和工作台的主按鈕直接翻譯，只有主動點「補充背景（選填）」才開片介。使用者未主動查詢，不得送出檔名。
   - **補充背景**　核對[片介流程和驗收](references/介面與字庫.md#片名辨識片介與本機模型)。預設顯示內建初譯的資料匯流圖，分批範例與提示詞比較預設收合。對照 `src/film.rs` 的 `Film::context` 和 `src/engine.rs` 的 `translate_batch`，不可把示例當成實際請求。
+  - **正式匯出完成提示**　引導頁與工作台共用目前版本的正式寫檔結果。改字後提示重新匯出，未確認句數取匯出快照，工作台標記另列。改動時同步[操作手冊](../../../docs/操作手冊.md#匯出後如何確認完成)與[雙尺寸驗收](../../../docs/介面驗收.md#正式匯出完成提示)。
   - **各站下載**　先看[版本與操作](references/介面與字庫.md#各站字幕下載)，再跑[下載驗收](../../../docs/介面驗收.md#各站字幕下載)。第三站起沿用完成勾和完整譯文判斷。同步更新「工站說明」、下載確認框和[操作手冊](../../../docs/操作手冊.md#先下載某一站的字幕)。
   - **翻譯總耗時**　以本次開檔為範圍。測停止、續跑、自動補翻、單獨審校和換檔。引導頁與工作台共用[秒錶](../../../docs/介面驗收.md#翻譯總耗時)。用實際累計秒數畫秒針，停表顯示雙直線，計時結束顯示勾號。不得由秒錶推斷審校或匯出成功。勿用模型單次等待時間或整部影片長度代替。
 - **七站進度卡與角色接力**　先跑 `./scripts/check.sh --crew`，再讀[進度卡接線與回歸](references/介面與字庫.md#進度卡接線與回歸)。用同一份工作狀態驅動左右欄，保留七站與略過分支。把分層美術輸出成程式使用的圖集，實機影片留作驗收。測試要能抓出只有合照在動、進度卡角色停住的情形。
@@ -63,6 +64,7 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 七站狀態、角色與進度卡 | `src/gui_studio.rs#studio_display` → `src/gui_journey.rs#journey_render` → `src/gui_flow.rs#crew_sidebar`、`src/gui_flow.rs#relay_view` → `src/gui_cat.rs#relay_strip`、`src/gui_cat.rs#progress_card` |
 | 選軌與語音進度介面 | `src/gui_files.rs#audio_import_page` |
 | 補充背景與分批示例 | `src/gui_film.rs#film_editor_page` → `src/gui_film.rs#submit_film`，背景取自 `src/film.rs#context` 與 `src/model.rs#context_summary` |
+| 匯出完成與再編輯 | `src/gui_journey.rs#current_export` → `src/gui_completion.rs#completion_banner`、`src/gui_completion.rs#completion_summary`、`src/gui_flow.rs#flow_strip`、`src/gui_flow.rs#crew_sidebar` |
 | 各站字幕下載 | `src/gui_flow.rs#relay_view` → `src/gui_flow/download.rs#stage_downloads`、`src/gui_flow/copies.rs#observe` |
 | 工站說明與下載確認 | `src/gui_flow.rs#crew_sidebar`、`src/gui_flow/download.rs#download_overlay`、`src/gui_flow/download.rs#save_download`、`scripts/gui-repair-smoke.sh` |
 | 翻譯總耗時 | `src/main.rs#TranslationTime`、`src/main.rs#start_translation_clock`、`src/main.rs#cancel_job`、`src/gui_timer.rs#timer`、`src/gui_pages.rs#journey_working`、`src/gui_journey.rs#journey_done`、`src/gui_flow.rs#flow_strip` |

@@ -63,6 +63,14 @@ if [[ ! -r $log ]]; then
 fi
 printf '%s\n' 'GUI 事件斷言通過'
 chmod 600 "$log"
+printf '%s\n' SMOKE_TRANSLATION_FINISHED SMOKE_PASSED_EXPORT 'SMOKE_COMPLETION guide 0' 'SMOKE_COMPLETION workbench 1' > "$log"
+gui_completion_after_export "$log" guide 0
+gui_completion_after_export "$log" workbench 1
+if gui_completion_after_export "$log" workbench 0 2>/dev/null; then exit 1; fi
+sed '1i SMOKE_COMPLETION guide 0' "$log" > "$tmp/bad"
+if gui_completion_after_export "$tmp/bad" guide 0 2>/dev/null; then exit 1; fi
+sed '/^SMOKE_PASSED_EXPORT$/d' "$log" > "$tmp/bad"
+if gui_completion_after_export "$tmp/bad" guide 0 2>/dev/null; then exit 1; fi
 printf '%s\n' SMOKE_TRANSLATION_STARTED SMOKE_TRANSLATION_FINISHED > "$log"
 printf '%s\n' 'draft first reason=1' > "$tmp/requests"
 gui_repair_waits_for_review "$log" "$tmp/requests"

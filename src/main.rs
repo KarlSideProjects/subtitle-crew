@@ -5,6 +5,7 @@ mod buddy;
 mod dependencies;
 mod gui_ass;
 mod gui_cat;
+mod gui_completion;
 mod gui_edit;
 mod gui_files;
 mod gui_film;
@@ -3923,13 +3924,14 @@ impl Studio {
                             if action == "export" {
                                 let (path, text) = output_receiver.try_recv().ok().unzip();
                                 this.output_path = path;
-                                this.flow.record_export(text.flatten());
+                                let copy = text.flatten();
+                                this.flow.exported = copy.as_ref().map(|_| revision);
+                                this.flow.record_export(copy);
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_JOURNEY exported");
                                 }
                                 this.flow.log("字幕檔寫入成功");
-                                this.flow.exported = Some(revision);
                                 this.flow.exported_pending = None;
                                 if this.revision == revision && this.cancel.is_none() {
                                     this.flow.stopped = false;
@@ -4323,7 +4325,8 @@ impl Studio {
             .cloned();
         let needs_v11 =
             self.project.settings.advanced.v11.quality > 0 && !self.project.v11.complete;
-        let quick_export = self.can_quick_export(pending);
+        let finished = self.current_export().is_some();
+        let quick_export = !finished && self.can_quick_export(pending);
         let repairing = !self.project.repair_ids.is_empty();
         let next_step = if repairing {
             "start_main"
@@ -4534,7 +4537,7 @@ impl Studio {
                         ]
                         .into_iter()
                         .map(|(id, label)| {
-                            let primary = id == next_step && self.cancel.is_none()
+                            let primary = !finished && id == next_step && self.cancel.is_none()
                                 && (id != "export" || !quick_export)
                                 && (repairing || pending > 0 || issues == 0 || needs_v11);
                             div()
@@ -4559,7 +4562,7 @@ impl Studio {
                     .when(self.project.asr_track.is_some(), |header| {
                         header.child(self.original_srt_button("workbench_original_srt", cx))
                     })
-                    .when(self.final_ready(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
+                    .when(!finished && self.final_ready(), |header| header.child(div().id("workbench_export_passed").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xffffff)).child("正式匯出 SRT").on_click(cx.listener(|this,_,_,cx| this.action("export_passed", cx)))))
                     .when(!repairing && pending == 0 && issues > 0 && !needs_v11 && !self.final_ready(), |header| header.child(div().id("check_issues_next").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0xad452a)).text_color(rgb(0xfffdf9)).child(format!("檢查 {} 句", issues)).on_click(cx.listener(move |this, _, _, cx| { this.filter = false; this.issue_filter = true; this.selected = first_issue; cx.notify(); }))))
                     .child(div().id("journey_return").cursor_pointer().px_2().py_1().rounded_md().bg(rgb(0xffe7cd)).child("返回引導").on_click(cx.listener(|this, _, _, cx| { this.show_tuning = false; this.journey = this.current_journey(); cx.notify(); })))
                     .child(

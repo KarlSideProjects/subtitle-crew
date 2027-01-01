@@ -22,6 +22,21 @@ gui_event_count() {
     [[ $status == 0 || $status == 1 ]] || { printf '讀取事件失敗：%s\n' "$1" >&2; return 1; }
     printf '%s\n' "$count"
 }
+gui_completion_after_export() {
+    local log=$1 view=$2 count=$3
+    gui_log_check "$log" || return 1
+    awk -v view="$view" -v count="$count" '
+        /^SMOKE_PASSED_EXPORT$/ { exported = 1 }
+        $1 == "SMOKE_COMPLETION" {
+            if (!exported) early = 1
+            if ($2 == view && $3 == count && NF == 3) found = 1
+        }
+        END { exit (early || !found) }
+    ' "$log" || {
+        printf '缺少必要事件或讀取失敗：匯出後的完成畫面 %s %s\n' "$view" "$count" >&2
+        return 1
+    }
+}
 # 只把指定句最後一次移交的失敗類型交給測試，專案內容留在本機。
 gui_replay_stage() {
     python3 -I -B -c '

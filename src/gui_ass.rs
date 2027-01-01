@@ -310,6 +310,7 @@ impl Studio {
         cx.spawn(async move |this, cx| {
             let path = picker.await;
             let _ = this.update(cx, |this, cx| {
+                let pending = this.unconfirmed_count();
                 let note = if formal {
                     this.unconfirmed_note()
                 } else {
@@ -353,6 +354,7 @@ impl Studio {
                         this.recovery.invalidate();
                         if formal {
                             this.flow.exported = Some(revision);
+                            this.flow.exported_pending = Some((revision, pending));
                             this.output_path = Some(path.clone());
                             this.flow.record_export(None);
                             this.flow.log(format!("已正式匯出 ASS{note}"));

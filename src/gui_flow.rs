@@ -56,6 +56,7 @@ pub(super) struct Flow {
     pub failed: usize,
     pub stopped: bool,
     pub exported: Option<u64>,
+    pub(super) export_details: bool,
     pub(super) exported_pending: Option<(u64, usize)>,
     pub dialog: Option<(usize, &'static str)>,
     pub error: Option<String>,
@@ -1047,7 +1048,7 @@ impl Studio {
         let loading = self.file_loading.is_some();
         let repairing = self.repair_visible();
         let route = flow_text(&self.project.settings.advanced, self.mode);
-        let saved = f.exported == Some(self.revision) && self.output_path.is_some();
+        let saved = self.current_export().is_some();
         let new_case = self.project.original_baseline.is_some();
         let all_passed = step == 6 && new_case && (final_passed || self.final_ready());
         let checked_copy = self.final_review.is_some()
@@ -1196,6 +1197,8 @@ impl Studio {
             };
             let value = if working == Some(i) && !skipped {
                 "進行中"
+            } else if saved && i == 3 && review_override == Some("待人工確認") {
+                "可選看"
             } else if let Some(status) = review_override {
                 status
             } else if skipped {
@@ -1360,7 +1363,7 @@ impl Studio {
         use inspect::Tab;
         let f = &self.flow;
         let route = flow_text(&self.project.settings.advanced, self.mode);
-        let saved = f.exported == Some(self.revision) && self.output_path.is_some();
+        let saved = self.current_export().is_some();
         let new_case = self.project.original_baseline.is_some();
         let all_passed = step == 6 && new_case && self.final_ready();
         let stopping = self
@@ -1421,7 +1424,8 @@ impl Studio {
                 "確認後可另存字幕副本。",
             ];
         }
-        let show_message = !active
+        let show_message = !saved
+            && !active
             && !stopping
             && !f.stopped
             && (f.error.is_some() || review_failed || review_incomplete || manual);
@@ -1433,18 +1437,14 @@ impl Studio {
             label
         } else if active {
             "正在處理"
+        } else if saved {
+            "字幕已正式匯出"
         } else if f.stopped {
             "已取消，進度已保留"
         } else if f.error.is_some() || review_failed {
             "系統錯誤"
         } else if review_incomplete {
             "審校未完成，請查看並重試"
-        } else if saved {
-            if new_case {
-                "已正式匯出"
-            } else {
-                "已存檔"
-            }
         } else if all_passed {
             "可正式匯出 SRT 或 ASS"
         } else if manual {
@@ -1526,7 +1526,9 @@ impl Studio {
                             }),
                         ),
                     )
-                    .when(show_message, |row| row.child(self.flow_message_trigger(cx)))
+                    .when(show_message || (saved && issues > 0), |row| {
+                        row.child(self.flow_message_trigger(cx))
+                    })
                     .child(
                         div()
                             .id("crew_flow_collapse")
@@ -1555,22 +1557,26 @@ impl Studio {
                             })),
                     ),
             )
-            .child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
-                "已翻 {}　未翻 {}　{}　・{}{}",
-                self.project.cues.len().saturating_sub(pending),
-                pending,
-                if all_passed {
-                    "沒有未確認的句子".to_string()
-                } else {
-                    format!("工作台待確認 {issues} 句")
-                },
-                status,
-                if new_case && !all_passed && self.final_resume.is_none() {
-                    "　・終審另計"
-                } else {
-                    ""
-                }
-            )))
+            .child(div().text_sm().text_color(rgb(0x806d62)).child(if saved {
+                format!("已翻 {} 句　・　字幕已正式匯出", self.project.cues.len())
+            } else {
+                format!(
+                    "已翻 {}　未翻 {}　{}　・{}{}",
+                    self.project.cues.len().saturating_sub(pending),
+                    pending,
+                    if all_passed {
+                        "沒有未確認的句子".to_string()
+                    } else {
+                        format!("工作台待確認 {issues} 句")
+                    },
+                    status,
+                    if new_case && !all_passed && self.final_resume.is_none() {
+                        "　・終審另計"
+                    } else {
+                        ""
+                    }
+                )
+            }))
             .when(show_message && f.message_open, |panel| {
                 panel.child(self.flow_message_details(
                     review_failed,
@@ -1593,6 +1599,28 @@ impl Studio {
                     })
             }),
         ));
+        if saved {
+            let unconfirmed = self.export_unconfirmed();
+            panel = panel
+                .when(unconfirmed > 0, |panel| {
+                    panel.child(
+                        div()
+                            .rounded_md()
+                            .bg(rgb(0xfff3e2))
+                            .p_2()
+                            .text_sm()
+                            .text_color(rgb(0x87481f))
+                            .child(format!(
+                                "匯出時有 {unconfirmed} 句未確認，已按當時的譯文存檔。可自行選看。"
+                            )),
+                    )
+                })
+                .when(f.message_open && issues > 0, |panel| {
+                    panel.child(div().text_sm().text_color(rgb(0x806d62)).child(format!(
+                        "工作台另有 {issues} 句標記，可到「逐句對照」查看。"
+                    )))
+                });
+        }
         if f.inspect.tab != Tab::Route {
             return if self.show_flow_details {
                 panel.child(self.inspector_body(cx))
@@ -1617,7 +1645,11 @@ impl Studio {
                 heading,
                 d[0].to_owned(),
                 format!("查看　{}", titles[selected]),
-                format!("實際進度　{}", titles[live]),
+                if saved {
+                    "字幕已正式匯出".into()
+                } else {
+                    format!("實際進度　{}", titles[live])
+                },
             )
         } else if let Some(load) = loading {
             (
@@ -1626,7 +1658,7 @@ impl Studio {
                 titles[live].into(),
                 String::new(),
             )
-        } else if paused {
+        } else if paused && !saved {
             (
                 status.to_owned(),
                 format!(
@@ -1696,7 +1728,10 @@ impl Studio {
             current,
             next,
         ));
-        if !viewing && self.show_flow_details {
+        if saved && !viewing {
+            card = None;
+        }
+        if !viewing && self.show_flow_details && !saved {
             panel = panel.children(card.take());
         }
         let description =
@@ -1921,7 +1956,7 @@ impl Studio {
         let names = p.settings.advanced.review_v9 || p.settings.advanced.v11.quality > 0;
         let scan = p.glossary.scanned.max(f.scan).min(n);
         let needs_scan = names && !p.glossary.complete && pending > 0;
-        let saved = f.exported == Some(self.revision);
+        let saved = self.current_export().is_some();
         let all_passed = p.original_baseline.is_some() && pending == 0 && self.final_ready();
         let final_step = final_step_text(p.original_baseline.is_some(), saved, all_passed);
         let active = self.cancel.is_some() || self.starting;
@@ -2005,8 +2040,8 @@ impl Studio {
             (2, format!("共 {pending} 句  →  開始翻譯"))
         } else if pending > 0 {
             (2, format!("還有 {pending} 句  →  繼續補翻"))
-        } else if saved && p.original_baseline.is_some() {
-            (5, format!("已正式匯出字幕{}", self.unconfirmed_note()))
+        } else if saved {
+            (5, "點角色右上角的箭頭，可以另存該站的字幕。".into())
         } else if self.can_quick_export(pending) {
             (
                 5,
@@ -2020,16 +2055,12 @@ impl Studio {
         } else if issues > 0 {
             (
                 4,
-                if saved {
-                    format!("已存檔，仍有 {issues} 句要檢查")
-                } else if p.original_baseline.is_some() {
+                if p.original_baseline.is_some() {
                     format!("檢查 {issues} 句  →  集中終審")
                 } else {
                     format!("檢查 {issues} 句  →  存成字幕")
                 },
             )
-        } else if saved {
-            (5, "已匯出，字幕存好了".into())
         } else {
             (5, format!("下一步  →  {}", final_step.2))
         };
@@ -2050,7 +2081,13 @@ impl Studio {
             }
             .into();
         }
-        if !active && f.dialog.is_none() && f.error.is_none() && review_incomplete && pending == 0 {
+        if !saved
+            && !active
+            && f.dialog.is_none()
+            && f.error.is_none()
+            && review_incomplete
+            && pending == 0
+        {
             hint = "審校未完成，按「AI 檢查」或「返回引導」重新審校".into();
         }
         if repair_ready {
@@ -2122,6 +2159,9 @@ impl Studio {
                 },
             );
         }
+        if saved && values[3] == "待人工確認" {
+            values[3] = "可選看".into();
+        }
         let branches = [
             ("保留原譯", f.smart.low_done, f.smart.low),
             ("一起修正", f.smart.medium_done, f.smart.medium),
@@ -2146,17 +2186,17 @@ impl Studio {
             .flex_col()
             .gap_3()
             .text_color(rgb(0x432d26))
-            .child(
+            .when(saved, |p| p.children(self.completion_banner(false, cx)))
+            .when(!saved || f.export_details, |panel| panel.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
+                    .when(self.export_changed(), |r| r.children(self.completion_banner(false, cx)))
+                    .when(!self.export_changed(), |r| r.child(div()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(0x432d26))
-                            .child("即時流程"),
-                    )
+                            .child("即時流程")))
                     .child(div().text_sm().child(if state == crate::gui_studio::WorkflowState::Cancelling { format!("● {}", state.status()) } else if repair_ready { "● 字幕已補齊".into() } else if !running && !f.stopped && (f.error.is_some() || review_failed) { "● 系統錯誤".into() } else if !running && !f.stopped && !saved && !all_passed && state == crate::gui_studio::WorkflowState::NeedsDecision { "● 待人工確認".into() } else if running || saved || review_done { flow_status(f, running, saved, review_done, review_incomplete).to_string() } else { format!("● {}", state.status()) }))
                     .when(show_message, |row| row.child(self.flow_message_trigger(cx)))
                     .child(div().flex_1())
@@ -2193,7 +2233,7 @@ impl Studio {
                                 cx.notify();
                             })),
                     ),
-            )
+            ))
             .child(div().flex().flex_col().child(relay.strip)
                 .child(div().flex().w_full().children(values.into_iter().enumerate().map(|(i, value)| {
                     div().id(("flow_node", i)).cursor_pointer().flex_1().text_center()
@@ -2237,10 +2277,10 @@ impl Studio {
                     }))
                     .children(self.translation_time.timer(state, false)),
             )
-            .when(show_message && f.message_open, |panel| {
+            .when(show_message && f.message_open && (!saved || f.export_details), |panel| {
                 panel.child(self.flow_message_details(review_failed, review_incomplete, if all_passed { 0 } else { issues }))
             })
-            .when(f.expanded, |view| {
+            .when(f.expanded && (!saved || f.export_details), |view| {
                 view.child(
                     div()
                         .id("flow_log")

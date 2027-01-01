@@ -18,6 +18,8 @@ struct Download {
 
 impl Flow {
     pub(crate) fn record_export(&mut self, text: Option<String>) {
+        self.export_details = false;
+        self.message_open = false;
         self.downloads.copies.get_mut().record_export(text);
     }
 }

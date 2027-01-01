@@ -158,9 +158,22 @@ impl Studio {
         review_incomplete(&self.flow, &self.project)
     }
 
+    pub(super) fn current_export(&self) -> Option<&str> {
+        let path = self.output_path.as_deref()?;
+        (is_saved(self.flow.exported, self.revision, !path.is_empty())
+            && !self.no_file
+            && self.file_loading.is_none()
+            && !self.starting
+            && self.cancel.is_none())
+        .then_some(path)
+    }
+
     pub(super) fn current_journey(&mut self) -> Journey {
         if self.no_file {
             return Journey::Home;
+        }
+        if self.current_export().is_some() {
+            return Journey::Done;
         }
         if self.starting
             || self.cancel.is_some()
@@ -280,14 +293,13 @@ impl Studio {
             Journey::Working if repairing => self.repair_summary(pending, cx),
             Journey::Working => self.journey_working(window, cx),
             Journey::Review => self.journey_review(cx),
+            Journey::Done if self.current_export().is_some() => {
+                self.completion_summary(pending, cx)
+            }
             Journey::Done => self.journey_done(all_passed, quick_export, cx),
             Journey::Workbench => unreachable!(),
         };
-        let saved = is_saved(
-            self.flow.exported,
-            self.revision,
-            self.output_path.is_some(),
-        );
+        let saved = self.current_export().is_some();
         let next = match self.journey {
             Journey::Home => "下一步：選擇影片、音訊或字幕檔",
             Journey::Ready if self.project.asr_track.is_some() => "下一步：校對、匯出或翻譯",
@@ -464,6 +476,7 @@ impl Studio {
                             ),
                     ),
             )
+            .children(self.completion_banner(true, cx))
             .child(
                 div()
                     .id("journey_content")
@@ -489,19 +502,21 @@ impl Studio {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(
-                                div()
-                                    .w(px(image_width))
-                                    .h(px(scene_height))
-                                    .when(compact_scene, |scene| scene.mx_auto())
-                                    .flex_shrink_0()
-                                    .rounded_xl()
-                                    .overflow_hidden()
-                                    .child(crate::gui_cat::cat_scene(
-                                        step,
-                                        active || loading.is_some(),
-                                    )),
-                            )
+                            .when(!saved, |panel| {
+                                panel.child(
+                                    div()
+                                        .w(px(image_width))
+                                        .h(px(scene_height))
+                                        .when(compact_scene, |scene| scene.mx_auto())
+                                        .flex_shrink_0()
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .child(crate::gui_cat::cat_scene(
+                                            step,
+                                            active || loading.is_some(),
+                                        )),
+                                )
+                            })
                             .child(div().id("journey_panel").w_full().child(page))
                             .when(repairing || self.journey == Journey::Review, |panel| {
                                 panel.children(
@@ -515,7 +530,7 @@ impl Studio {
                                     .text_color(rgb(0xa65e16))
                                     .child(message.clone())
                             }))
-                            .when(loading.is_none() && !repairing, |panel| {
+                            .when(!saved && loading.is_none() && !repairing, |panel| {
                                 panel.child(div().text_sm().text_color(rgb(0x6b584e)).child(next))
                             }),
                     )
@@ -730,11 +745,6 @@ impl Studio {
             .units
             .iter()
             .any(|unit| unit.needs_retry() && !unit.pending.is_empty());
-        let saved = is_saved(
-            self.flow.exported,
-            self.revision,
-            self.output_path.is_some(),
-        );
         let export_error = self.status.starts_with("未匯出")
             || self.status.starts_with("操作失敗")
             || self.status.starts_with("已取消");
@@ -766,9 +776,7 @@ impl Studio {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .child(if saved {
-                        "字幕已存檔！"
-                    } else if all_passed {
+                    .child(if all_passed {
                         "疑點都確認好了"
                     } else if quick_export {
                         "翻譯已完成"
@@ -782,26 +790,30 @@ impl Studio {
                         "太好了，全部確認好了！"
                     }),
             )
-            .child(div().text_sm().text_color(rgb(0x6b584e)).child(if saved {
-                format!("已儲存字幕{}，可開啟資料夾查看。", self.unconfirmed_note())
-            } else if quick_export {
-                format!(
-                    "字幕可直接存到{}，未確認的句子會保留目前譯文。",
-                    self.quick_export_location()
-                )
-            } else if all_passed {
-                "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。".into()
-            } else if resume.is_some() {
-                "選過的句子都有保留。沒確認的照綠色譯文，也可以直接匯出。".into()
-            } else if self.project.original_baseline.is_some() && unreviewed {
-                "有幾句模型審不出來，已保留譯文並請你看看。其他沒有疑點的句子不用按。".into()
-            } else if self.project.original_baseline.is_some() {
-                "只列出有疑點的句子請你選，其他不用按。看完或不想看都能匯出。".into()
-            } else if stale {
-                "部分建議已過期，原譯保留；可重新審校。".into()
-            } else {
-                "字幕已準備好，可以另存新檔。".into()
-            }))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x6b584e))
+                    .child(if quick_export {
+                        format!(
+                            "字幕可直接存到{}，未確認的句子會保留目前譯文。",
+                            self.quick_export_location()
+                        )
+                    } else if all_passed {
+                        "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。".into()
+                    } else if resume.is_some() {
+                        "選過的句子都有保留。沒確認的照綠色譯文，也可以直接匯出。".into()
+                    } else if self.project.original_baseline.is_some() && unreviewed {
+                        "有幾句模型審不出來，已保留譯文並請你看看。其他沒有疑點的句子不用按。"
+                            .into()
+                    } else if self.project.original_baseline.is_some() {
+                        "只列出有疑點的句子請你選，其他不用按。看完或不想看都能匯出。".into()
+                    } else if stale {
+                        "部分建議已過期，原譯保留；可重新審校。".into()
+                    } else {
+                        "字幕已準備好，可以另存新檔。".into()
+                    }),
+            )
             .child(
                 div()
                     .rounded_xl()
@@ -876,30 +888,6 @@ impl Studio {
                         .py_2()
                         .child("查看終審紀錄")
                         .on_click(cx.listener(|this, _, _, cx| this.action("export", cx))),
-                )
-            })
-            .when(saved, |panel| {
-                panel.child(
-                    div()
-                        .id("journey_open_folder")
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(rgb(0xad452a))
-                        .child("開啟資料夾")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(parent) = this
-                                .output_path
-                                .as_ref()
-                                .and_then(|p| Path::new(p).parent())
-                            {
-                                let folder = if parent.as_os_str().is_empty() {
-                                    Path::new(".")
-                                } else {
-                                    parent
-                                };
-                                cx.open_with_system(folder);
-                            }
-                        })),
                 )
             })
             .child(

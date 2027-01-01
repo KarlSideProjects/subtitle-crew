@@ -190,11 +190,29 @@ if [[ ${1:-} == --inside ]]; then
     # 取消確認後仍能直接匯出，不能默默補成使用者確認過。
     xdotool mousemove --window "$window" 905 252 click 1
     wait_event 'SMOKE_FINAL_REOPEN 1'
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_COMPLETION
     xdotool mousemove --window "$window" 866 630 click 1
     wait_event SMOKE_PASSED_EXPORT
     grep -q 'Edited translation revised' "$SMOKE_TMP/final.srt"
     grep -q '00:00:01,000 --> 00:00:02,000' "$SMOKE_TMP/final.srt"
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/export-unconfirmed.png"
+    xdotool mousemove --window "$window" 55 632 click 1
+    wait_event 'SMOKE_FINAL_BACK workbench'
+    wait_event 'SMOKE_COMPLETION workbench 1'
+    gui_completion_after_export "$SMOKE_LOG/app.log" workbench 1
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/workbench-completed-small.png"
+    xdotool mousemove --window "$window" 796 290 click 1
+    wait_event 'SMOKE_COMPLETION_DETAILS true'
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/workbench-completed-details.png"
+    xdotool mousemove --window "$window" 796 290 click 1
+    wait_event 'SMOKE_COMPLETION_DETAILS false'
+    gui_resize 1200 760
+    ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/workbench-completed.png"
+    gui_resize 980 660
+    cp "$SMOKE_TMP/final.srt" "$SMOKE_TMP/formal-before-edit.srt"
+    xdotool mousemove --window "$window" 588 50 click 1
+    wait_event SMOKE_FINAL_RESUME
+    completions=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_COMPLETION workbench')
     xdotool windowfocus "$window" key p
     wait_event 'SMOKE_FINAL_ANSWER 1 Keep'
     # 自己改過的句子也能換回原本譯文，復原後回到手改的字。
@@ -206,7 +224,11 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 258 153 click 1
     wait_event 'SMOKE_FINAL_FILTER all 1'
     xdotool mousemove --window "$window" 55 632 click 1
-    wait_event 'SMOKE_FINAL_BACK workbench'
+    wait_event 'SMOKE_FINAL_BACK workbench' 2
+    wait_event 'SMOKE_COMPLETION_STALE workbench'
+    [[ $(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_COMPLETION workbench') == "$completions" ]]
+    cmp "$SMOKE_TMP/formal-before-edit.srt" "$SMOKE_TMP/final.srt"
+    ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/workbench-completed-stale.png"
     xdotool mousemove --window "$window" 588 50 click 1
     wait_event 'SMOKE_FINAL_RESUME All 1'
     xdotool mousemove --window "$window" 250 632 click 1
@@ -221,7 +243,7 @@ PY
     xdotool mousemove --window "$window" 422 510 click 1
     wait_event 'SMOKE_FINAL_PASS 1 false'
     xdotool mousemove --window "$window" 55 632 click 1
-    wait_event 'SMOKE_FINAL_BACK workbench' 2
+    wait_event 'SMOKE_FINAL_BACK workbench' 3
     gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/exported.png"
     xdotool mousemove --window "$window" 925 285 click 1
