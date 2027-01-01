@@ -16,8 +16,7 @@
 
 ## Proof and skip reporting
 
-- 每個功能附上動作前後的截圖，以及 `actions.log`。
-- 有存檔就附上 `out/` 內檔案的核對結果。
+- 依[存證方式](../SKILL.md#evidence)附上前後截圖、`actions.log` 和存檔核對結果。
 - 走不到的入口要寫出試過的指令和卡住的原因。不能拿另一個入口的結果代替。
 
 ## Feature entry contract

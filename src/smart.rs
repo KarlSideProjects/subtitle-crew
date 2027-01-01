@@ -246,7 +246,7 @@ fn review_prechecked_meter_mode<F: FnMut(&Progress)>(
 ) -> Result<Outcome, String> {
     let url = reqwest::Url::parse(&config.endpoint).map_err(|_| "無效的本機端點")?;
     if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        return Err("V11 僅支援本機端點".into());
+        return Err("智慧審校僅支援本機端點".into());
     }
     let tracker = meter.smart_attempts.clone();
     let mut ask = |prompt: &str, deep: bool| {

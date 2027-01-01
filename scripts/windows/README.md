@@ -36,4 +36,4 @@ Windows 11 偵測到相容的 Radeon 或 Ryzen AI 和驅動時，會從 NuGet、
 
 推送時 Windows CI 用 Verify.ps1 -SkipWindow -FullAmd 模擬相容顯卡，下載整套 AMD 元件，驗證匯入、時間對齊和無 GPU 時保留原環境。不加 -FullAmd 時改測套件安裝中斷的情境。實機請用合成影片選第二軌，確認顯示 AMD GPU，再關閉程式，設定 `$env:HIP_VISIBLE_DEVICES='-1'` 重開，確認仍能透過其他裝置完成同一軌辨識。
 
-使用者選擇音軌時才會下載 [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。權重、分詞器與設定的版本、大小及 SHA-256 見 `scripts/cohere-model.json`。快取在 `%LOCALAPPDATA%\SubtitleCrew\asr\cohere-transcribe-2.0`，跨版本重用。下載中斷會保留 `.part`，下次要求續傳。驗證成功後才改為正式檔名。每次辨識的 WAV 和 SRT 使用獨立暫存目錄，工作結束時清理。Windows 自動驗收不下載模型。
+可在模型管理預先下載，或選軌時按需下載 [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。權重、分詞器與設定的版本、大小及 SHA-256 見 `scripts/cohere-model.json`。快取在 `%LOCALAPPDATA%\SubtitleCrew\asr\cohere-transcribe-2.0`，跨版本重用。下載中斷會保留 `.part`，下次要求續傳。驗證成功後才改為正式檔名。每次辨識的 WAV 和 SRT 使用獨立暫存目錄，工作結束時清理。Windows 自動驗收不下載模型。

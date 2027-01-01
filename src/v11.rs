@@ -175,7 +175,7 @@ fn ask(
 ) -> Result<String, String> {
     let url = reqwest::Url::parse(&config.endpoint).map_err(|_| "無效的本機端點")?;
     if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        return Err("V11 僅支援本機端點".into());
+        return Err("故事校訂僅支援本機端點".into());
     }
     let mut stage = config.clone();
     stage.limits.tuning = tuning.with_global(&config.limits.tuning);
@@ -202,7 +202,8 @@ fn ask(
 }
 
 fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
-    serde_json::from_str(crate::provider::json_content(raw)).map_err(|_| "V11 回應格式錯誤".into())
+    serde_json::from_str(crate::provider::json_content(raw))
+        .map_err(|_| "故事校訂回應格式錯誤".into())
 }
 
 fn parse_empty<T: serde::de::DeserializeOwned + Default>(raw: &str) -> Result<T, String> {
@@ -210,7 +211,7 @@ fn parse_empty<T: serde::de::DeserializeOwned + Default>(raw: &str) -> Result<T,
     if value.as_array().is_some_and(Vec::is_empty) {
         return Ok(T::default());
     }
-    serde_json::from_value(value).map_err(|_| "V11 回應格式錯誤".into())
+    serde_json::from_value(value).map_err(|_| "故事校訂回應格式錯誤".into())
 }
 
 #[derive(Default, Deserialize)]

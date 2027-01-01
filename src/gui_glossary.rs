@@ -110,7 +110,7 @@ pub(super) fn action(mut p: Project, action: &str) -> Result<(Option<Project>, S
         "series_out" => {
             let terms = &p.settings.advanced.terms;
             if terms.is_empty() {
-                return Err("先開字幕，選第九版開始翻譯".into());
+                return Err("先開啟字幕並翻譯，或載入已有的字庫".into());
             }
             g::validate(terms)?;
             let path = dialog(&[

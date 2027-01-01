@@ -9,16 +9,12 @@ fn toggle_tip(current: Option<&'static str>, id: &'static str) -> Option<&'stati
     }
 }
 
-fn select_version(project: &mut Project, busy: bool, version: u8) -> bool {
-    if busy
-        || version != 11
-        || (project.settings.advanced.review_version() == version
-            && project.settings.advanced.v11.quality == 0)
+fn select_version(project: &mut Project, busy: bool) -> bool {
+    if busy || (project.settings.advanced.review_v11 && project.settings.advanced.v11.quality == 0)
     {
         return false;
     }
-    select_gui_review(project, version);
-    project.settings.advanced.v11.quality = 0;
+    select_gui_review(project);
     true
 }
 
@@ -305,65 +301,56 @@ impl Studio {
     }
     pub(super) fn version_choices(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.cancel.is_some() || self.starting;
+        let selected = self.project.settings.advanced.review_v11;
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(
-                [(11u8, "第十一版 智慧審校", "重點查疑難句")]
-                    .into_iter()
-                    .map(|(version, label, detail)| {
-                        let selected = self.project.settings.advanced.review_version() == version;
-                        div()
-                            .id(("journey_version", version as usize))
-                            .when(!busy, |choice| {
-                                choice
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0xffd9b5)))
-                            })
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .rounded_md()
-                            .bg(rgb(if busy {
-                                0xeee7df
-                            } else if selected {
-                                0xffe7cd
-                            } else {
-                                0xfaf3e7
-                            }))
-                            .text_color(rgb(if busy {
-                                0x6b584e
-                            } else if selected {
-                                0x92361f
-                            } else {
-                                0x432d26
-                            }))
-                            .when(selected, |choice| choice.font_weight(FontWeight::BOLD))
-                            .child(format!(
-                                "{}  {} · {}",
-                                if selected { "●" } else { "○" },
-                                label,
-                                detail
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let previous = this.project.clone();
-                                if select_version(
-                                    &mut this.project,
-                                    this.cancel.is_some() || this.starting,
-                                    version,
-                                ) {
-                                    this.record_change(&previous, "切換審校方式");
-                                    this.restore_review();
-                                    this.revision += 1;
-                                    #[cfg(test)]
-                                    if smoke_endpoint().is_some() {
-                                        eprintln!("SMOKE_JOURNEY_VERSION {version}");
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                    }),
+            .child(
+                div()
+                    .id(("journey_version", 11usize))
+                    .when(!busy, |choice| {
+                        choice
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xffd9b5)))
+                    })
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .rounded_md()
+                    .bg(rgb(if busy {
+                        0xeee7df
+                    } else if selected {
+                        0xffe7cd
+                    } else {
+                        0xfaf3e7
+                    }))
+                    .text_color(rgb(if busy {
+                        0x6b584e
+                    } else if selected {
+                        0x92361f
+                    } else {
+                        0x432d26
+                    }))
+                    .when(selected, |choice| choice.font_weight(FontWeight::BOLD))
+                    .child(format!(
+                        "{}  智慧審校 · 重點查疑難句",
+                        if selected { "●" } else { "○" }
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let previous = this.project.clone();
+                        if select_version(&mut this.project, this.cancel.is_some() || this.starting)
+                        {
+                            this.record_change(&previous, "切換審校方式");
+                            this.restore_review();
+                            this.revision += 1;
+                            #[cfg(test)]
+                            if smoke_endpoint().is_some() {
+                                eprintln!("SMOKE_JOURNEY_VERSION 11");
+                            }
+                            cx.notify();
+                        }
+                    })),
             )
             .when(self.project.settings.advanced.v11.quality > 0, |view| {
                 view.child(
@@ -774,15 +761,14 @@ mod tests {
         let mut project = new_gui_project();
         project.cues.push(Default::default());
         project.settings.advanced.select_review(9);
-        assert!(!select_version(&mut project, true, 11));
+        assert!(!select_version(&mut project, true));
         assert_eq!(project.settings.advanced.review_version(), 9);
-        assert!(select_version(&mut project, false, 11));
+        assert!(select_version(&mut project, false));
         assert_eq!(project.cues.len(), 1);
-        assert!(!select_version(&mut project, false, 11));
-        assert!(!select_version(&mut project, false, 9));
+        assert!(!select_version(&mut project, false));
         project.settings.advanced.v11.quality = 1;
-        assert!(!select_version(&mut project, false, 10));
-        assert!(select_version(&mut project, false, 11));
+        assert!(!select_version(&mut project, true));
+        assert!(select_version(&mut project, false));
         assert_eq!(project.settings.advanced.v11.quality, 0);
     }
 }

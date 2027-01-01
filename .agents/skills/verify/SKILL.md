@@ -11,13 +11,16 @@ description: 啟動字幕小隊桌面視窗，像使用者一樣點選、輸入�
 
 ## Launch
 
+預設實例是 `default`。要並行操作，在不同終端機先各自設定名稱，例如 `export VERIFY_NAME=review`，再依序執行下列指令。
+
 ```bash
 $v launch
+R=target/verify/${VERIFY_NAME:-default}/current
 ```
 
 印出 `就緒：<證據目錄>` 才算啟動完成。此時首頁已畫好，可以點選。原始碼有改時會先編譯，第一次可能要幾分鐘。
 
-預設實例叫 `default`。要同時開好幾個，就在每個指令前加 `VERIFY_NAME=<名稱>`。各實例的螢幕、模型、連接埠和暫存目錄都分開。同名實例還在執行時，`launch` 會拒絕啟動。沒有關閉的實例兩小時後自動結束。
+各實例的螢幕、模型、連接埠和暫存目錄都分開。同名實例還在執行時，`launch` 會拒絕啟動。沒有關閉的實例兩小時後自動結束。
 
 ## Doctor
 
@@ -47,7 +50,7 @@ $v size 980 660               # 改視窗尺寸
 系統對話框由腳本代答：
 
 ```bash
-$v pick <檔案>        # 下次「選檔」會選它，預設是三句的 sample.srt
+$v pick "$R/sample.srt"        # 下次「選檔」會選它，預設是三句的 sample.srt
 $v answer cancel      # 之後的對話框一律取消，包括輸入金鑰
 $v answer             # 恢復正常回答。存檔對話框會存進 <證據目錄>/out/
 $v answer 捨棄變更    # 回答詢問視窗的指定按鈕，用完要再執行 $v answer
@@ -67,11 +70,11 @@ $v mock models offline # 本機模型狀態：offline、loading、empty、multip
 
 ## Evidence
 
-證據在 `target/verify/<名稱>/run.*/`，`current` 指向最近一次。內容有截圖、`actions.log`（做過的動作）、`app.log`（完整事件）、`dialogs.log`（開過的對話框）和 `out/`（使用者存出的檔案）。
+證據在 `target/verify/<名稱>/run.*/`，`current` 指向最近一次。內容有截圖、`actions.log`（做過的動作）、`app.log`（完整事件）、`dialogs.log`（開過的對話框）和 `out/`（經對話框存出的檔案）。
 
 - 用滑鼠和鍵盤走使用者的路線。事件只用來判斷時機，不能取代畫面。
 - 動作前後各拍一張，並真的打開截圖看。
-- 存檔類功能要讀 `out/` 裡的檔案，核對文字和時間軸。
+- 讀取實際存檔，核對文字和時間軸。對話框存到 `$R/out/`，一鍵存檔則在來源旁，例如 `$R/sample.zh-TW.srt`。
 - 改介面時，1200×760 和 980×660 都要拍。
 - 模擬模型只證明流程，報告要寫明「翻譯品質未驗」。
 
@@ -79,7 +82,7 @@ $v mock models offline # 本機模型狀態：offline、loading、empty、multip
 
 ```bash
 $v stop
-ls target/verify/default/current/
+ls "$R/"
 ```
 
 只會關閉同名實例，並刪除它的暫存目錄。證據會留下。操作失敗後也要 `stop`。若顯示「測試暫存目錄未能清除」，把該路徑寫進回報。

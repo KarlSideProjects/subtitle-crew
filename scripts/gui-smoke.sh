@@ -106,6 +106,7 @@ if [[ ${1:-} == --inside ]]; then
     xdotool mousemove --window "$window" 478 50 click 1
     wait_event SMOKE_TRANSLATION_STARTED 4
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/resumed.png"
+    wait_event "SMOKE_SMART_OUTCOME 1 1 0"
     wait_event SMOKE_TRANSLATION_FINISHED 4
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/translated.png"
     xdotool mousemove --window "$window" 1078 540 click 5 click 5 click 5
@@ -178,10 +179,11 @@ PY
     gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/history.png"
     gui_resize 1200 760
-    xdotool mousemove --window "$window" 1150 293 click 1
+    xdotool mousemove --window "$window" 1150 279 click 1
     gui_sync
+    outcomes=$(gui_event_count "$SMOKE_LOG/app.log" "SMOKE_SMART_OUTCOME 0 0 0")
     xdotool mousemove --window "$window" 70 485 click 1
-    wait_event 'SMOKE_SMART_OUTCOME 1 1 0'
+    wait_event 'SMOKE_SMART_OUTCOME 0 0 0' "$((outcomes + 1))"
     wait_event SMOKE_TRANSLATION_FINISHED 5
     xdotool mousemove --window "$window" 870 362 click 1
     gui_sync

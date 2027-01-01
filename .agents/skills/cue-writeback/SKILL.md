@@ -20,7 +20,7 @@ description: 修改字幕寫回、鎖定、版本號、編輯歷史或專案存�
 - `bounded` 用兩句字幕做五步廣度優先搜尋，快照可重送。核對準駁、版本、其他句與歷史。拒絕不改專案，改回相同文字也算編輯。初始狀態與無效快照值見驗證器。
 - 一步寫回對應 `apply_translation` 獨占專案的區間。確認 `start_translation` 取得鎖後傳入請求版本，寫回和 `toggle_lock` 都遵守 `next_version`。
 - `normal_reload` 驗證普通重載。`boundary_reload` 驗證 u64::MAX−1 可讀，拒絕寫回及切換鎖定且原案不變。`penultimate_reload` 驗證再低一版仍可遞增並重載。
-- 搜尋只驗單次寫入。匯入配對另看 src/srt.rs 的 `pair_translation`。第五版整組回滾、遠距上下文過期及重審決策另查 src/main.rs 的 `stage_v5` 與 GUI 測試。不要外推到實際排程、取消與鎖的競爭、專案復原或切換、任意長度事件、磁碟故障或譯文語意。
+- 搜尋只驗單次寫入。匯入配對另看 src/srt.rs 的 `pair_translation`。上下文過期及續審決策另查[續跑與取消案例](../subtitle-crew-dev/references/回歸案例.md#未翻句與審校失敗同時出現)。不要外推到實際排程、取消與鎖的競爭、專案復原或切換、任意長度事件、磁碟故障或譯文語意。
 
 ## 反例與同步
 

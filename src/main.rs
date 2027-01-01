@@ -78,10 +78,10 @@ fn apply_advanced_preset(
     }
 }
 
-fn select_gui_review(project: &mut Project, version: u8) {
-    let changed_to_smart = version == 11
-        && (!project.settings.advanced.review_v11 || project.settings.advanced.v11.quality > 0);
-    project.settings.advanced.select_review(version);
+fn select_gui_review(project: &mut Project) {
+    let changed_to_smart =
+        !project.settings.advanced.review_v11 || project.settings.advanced.v11.quality > 0;
+    project.settings.advanced.select_review(11);
     if changed_to_smart
         && project
             .cues
@@ -95,7 +95,7 @@ fn select_gui_review(project: &mut Project, version: u8) {
 fn select_story_quality(project: &mut Project, quality: u8) {
     if quality == 0 && project.settings.advanced.review_v10 && !project.settings.advanced.review_v11
     {
-        select_gui_review(project, 11);
+        select_gui_review(project);
     } else {
         project.settings.advanced.v11.quality = quality;
     }
@@ -3997,39 +3997,29 @@ impl Studio {
                         )
                         .child(self.flow_strip(0, 0, cx))
                         .child(
-                            div().flex().gap_2().children(
-                                [(11, "第十一版 智慧審校")]
-                                    .into_iter()
-                                    .map(|(version, label)| {
-                                        div()
-                                            .id(("home_review_version", usize::from(version)))
-                                            .cursor_pointer()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_md()
-                                            .bg(rgb(
-                                                if self.project.settings.advanced.review_version()
-                                                    == version
-                                                {
-                                                    0xffe7cd
-                                                } else {
-                                                    0xf4e6d5
-                                                },
-                                            ))
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.cancel.is_none() && !this.starting {
-                                                    select_gui_review(&mut this.project, version);
-                                                    #[cfg(test)]
-                                                    if smoke_endpoint().is_some() {
-                                                        eprintln!("SMOKE_HOME_VERSION {version}");
-                                                    }
-                                                    this.revision += 1;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                    }),
-                            ),
+                            div()
+                                .id(("home_review_version", 11usize))
+                                .cursor_pointer()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(if self.project.settings.advanced.review_v11 {
+                                    0xffe7cd
+                                } else {
+                                    0xf4e6d5
+                                }))
+                                .child("智慧審校")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.cancel.is_none() && !this.starting {
+                                        select_gui_review(&mut this.project);
+                                        #[cfg(test)]
+                                        if smoke_endpoint().is_some() {
+                                            eprintln!("SMOKE_HOME_VERSION 11");
+                                        }
+                                        this.revision += 1;
+                                        cx.notify();
+                                    }
+                                })),
                         )
                         .child(self.dependency_notice(cx))
                         .child(
@@ -4540,20 +4530,6 @@ impl Studio {
                                         }))
                                     }))
                             }))
-                            .child(div().flex().flex_wrap().gap_1().child("審校方式").children(
-                                [("第四版 快速", 4), ("第五版 仔細核對", 5), ("第六版 逐句核對", 6), ("第七版 連著看", 7), ("第八版 嚴格核對", 8), ("第九版 先對名字", 9), ("第十一版 智慧審校", 11)].into_iter().enumerate().map(|(i, (label, value))| {
-                                    div().id(("review_version", i)).px_2().rounded_md().cursor_pointer()
-                                        .bg(rgb(if self.project.settings.advanced.review_version() == value { 0xffe7cd } else { 0xfffdf9 }))
-                                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.cancel.is_none() && !this.starting && this.project.settings.advanced.review_version() != value {
-                                                let previous = this.project.clone();
-                                                select_gui_review(&mut this.project, value);
-                                                this.record_change(&previous, "切換審校方式");
-                                                this.revision += 1;
-                                                cx.notify();
-                                            }
-                                        }))
-                                })))
                             .when(self.project.settings.advanced.review_v11, |view| view.child(div().flex().gap_2().child("智慧審校並行數").children([1usize, 2].into_iter().map(|n| {
                                 div().id(("smart_concurrency", n)).cursor_pointer().px_2().rounded_md()
                                     .bg(rgb(if self.project.settings.advanced.smart_concurrency == n { 0xffe7cd } else { 0xfffdf9 }))
@@ -4566,26 +4542,24 @@ impl Studio {
                     ))
             ))
             .when(self.show_tools && self.show_tuning, |view| view.child(div().mx_4().text_sm().child("模型參數區可向下捲動，查看更多設定。")))
-            .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("審校流程").children(
-                [(11u8, "智慧審校")].into_iter().map(|(version, label)| {
-                    div().id(("quick_review_version", version as usize)).cursor_pointer().px_2().py_1().rounded_md()
-                        .bg(rgb(if self.project.settings.advanced.review_version() == version { 0xffe7cd } else { 0xf4e6d5 }))
-                        .child(label).on_click(cx.listener(move |this, _, _, cx| {
-                            if this.cancel.is_none() && !this.starting && (this.project.settings.advanced.review_version() != version || this.project.settings.advanced.v11.quality > 0) {
-                                let previous = this.project.clone();
-                                select_gui_review(&mut this.project, version);
-                                this.project.settings.advanced.v11.quality = 0;
-                                this.record_change(&previous, "切換審校方式");
-                                this.flow.begin();
-                                this.revision += 1;
-                                #[cfg(test)]
-                                if smoke_endpoint().is_some() { eprintln!("SMOKE_QUICK_VERSION {version}"); }
-                                cx.notify();
-                            }
-                        }))
-                })
+            .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("審校流程").child(
+                div().id(("quick_review_version", 11usize)).cursor_pointer().px_2().py_1().rounded_md()
+                    .bg(rgb(if self.project.settings.advanced.review_v11 { 0xffe7cd } else { 0xf4e6d5 }))
+                    .child("智慧審校").on_click(cx.listener(|this, _, _, cx| {
+                        if this.cancel.is_none() && !this.starting && (!this.project.settings.advanced.review_v11 || this.project.settings.advanced.v11.quality > 0) {
+                            let previous = this.project.clone();
+                            select_gui_review(&mut this.project);
+                            this.record_change(&previous, "切換審校方式");
+                            this.flow.begin();
+                            this.revision += 1;
+                            #[cfg(test)]
+                            if smoke_endpoint().is_some() { eprintln!("SMOKE_QUICK_VERSION 11"); }
+                            cx.notify();
+                        }
+                    }))
             ))
-            .child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("舊版故事校訂").children(
+            .when(self.project.settings.advanced.review_v11, |view| view.child(div().mx_4().text_sm().child("先分辨風險，再依需要核對譯文。")))
+            .when(!self.project.settings.advanced.review_v11, |view| view.child(div().mx_4().flex().flex_wrap().gap_2().items_center().child("舊版故事校訂").children(
                 [(0u8, "快速"), (1, "精緻"), (2, "極致")].into_iter().map(|(quality, label)| {
                     div().id(("quality", quality as usize)).cursor_pointer().px_2().py_1().rounded_md()
                         .bg(rgb(if self.project.settings.advanced.v11.quality == quality { 0xffe7cd } else { 0xf4e6d5 }))
@@ -4606,7 +4580,7 @@ impl Studio {
                             this.revision += 1; cx.notify();
                         }
                     }))
-            }))).child(div().text_sm().child(if self.project.settings.advanced.review_v11 { "先分辨風險，再依需要核對譯文。" } else if self.project.settings.advanced.v11.quality == 0 && self.project.settings.advanced.review_v10 { "先核對名詞，再看前後文。" } else if self.project.settings.advanced.v11.semantic { "先比較多版，再讀前後文找錯誤、改口語；平手保留原稿。" } else if self.project.settings.advanced.v11.ranked { "再翻兩版，換順序比兩次。意見不同就留原句。" } else if self.project.settings.advanced.v11.independent { "不看初稿再譯，比較新舊，不全覆寫。" } else if self.project.settings.advanced.v11.deep { "逐句核對前後譯文。" } else { "整段查看並找出問題。" })))
+            }))).child(div().text_sm().child(if self.project.settings.advanced.v11.quality == 0 && self.project.settings.advanced.review_v10 { "先核對名詞，再看前後文。" } else if self.project.settings.advanced.v11.semantic { "先比較多版，再讀前後文找錯誤、改口語；平手保留原稿。" } else if self.project.settings.advanced.v11.ranked { "再翻兩版，換順序比兩次。意見不同就留原句。" } else if self.project.settings.advanced.v11.independent { "不看初稿再譯，比較新舊，不全覆寫。" } else if self.project.settings.advanced.v11.deep { "逐句核對前後譯文。" } else { "整段查看並找出問題。" }))))
             .when(!self.project.v11.pending.is_empty() || !self.project.v11.conflicts.is_empty(), |view| view.child(div().mx_4().id("v11_pending").cursor_pointer().child(format!("{} 項待確認，點此查看", self.project.v11.pending.len() + self.project.v11.conflicts.len())).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(index) = this.project.v11.pending.first().copied().or_else(|| this.project.v11.conflicts.first().map(|item| item.id)).and_then(|id| this.project.cues.iter().position(|cue| cue.id == id)) { this.selected = index; this.filter = false; this.issue_filter = false; this.show_v11_changes = true; cx.notify(); }
             }))))

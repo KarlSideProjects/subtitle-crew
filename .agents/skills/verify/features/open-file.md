@@ -17,8 +17,6 @@
 
 ## Driving it with verify.sh
 
-Preconditions: 剛啟動，停在首頁。
-
 - **取消選檔。** `$v answer cancel`、`$v click 200 538`、`$v wait SMOKE_FILE_CANCELLED`。首頁不變。再執行 `$v answer`。
 - **選到壞檔。** `echo 'not a subtitle' > $R/bad.srt`、`$v pick $R/bad.srt`、`$v click 200 538`、`$v wait SMOKE_FILE_FAILED`、`$v shot bad`。首頁下方說明第 1 段開頭不是字幕編號。Big5 檔會提示另存成 UTF-8，用 `printf '1\n00:00:01,000 --> 00:00:02,000\n\xa7\x41\n' > $R/big5.srt` 產生。
 - **開啟字幕。** `$v pick $R/sample.srt`、`$v click 200 538`、`$v wait 'SMOKE_JOURNEY ready'`、`$v shot ready`。左側顯示「已開啟 sample.srt」和「共 3 句」。
