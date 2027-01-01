@@ -236,12 +236,16 @@ impl TranslationTime {
         }
     }
 
-    fn label(&self, now: Instant) -> Option<String> {
+    fn seconds(&self, now: Instant) -> Option<u64> {
         let elapsed = self.total?
             + self
                 .started
                 .map_or(Duration::ZERO, |start| now.duration_since(start));
-        let seconds = elapsed.as_secs();
+        Some(elapsed.as_secs())
+    }
+
+    fn label(&self, now: Instant) -> Option<String> {
+        let seconds = self.seconds(now)?;
         let time = match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
             (0, 0, s) => format!("{s} 秒"),
             (0, m, s) => format!("{m} 分 {s} 秒"),

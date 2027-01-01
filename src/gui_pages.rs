@@ -708,27 +708,46 @@ impl Studio {
                         })),
                 )
             })
-            .when_some(
-                self.translation_time.label(Instant::now()),
-                |panel, label| panel.child(div().text_sm().text_color(rgb(0x6b584e)).child(label)),
-            )
-            .child(preview_smoke_control(
+            .child(
                 div()
-                    .id("toggle_preview")
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0xad452a))
-                    .child(if self.flow.preview_collapsed {
-                        "展開雙語預覽 ▾".to_owned()
-                    } else {
-                        format!("即時雙語預覽　#{preview_id} ▴")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.flow.preview_collapsed = !this.flow.preview_collapsed;
-                        cx.notify();
-                    })),
-                "toggle",
-            ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(preview_smoke_control(
+                        div()
+                            .id("toggle_preview")
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(0xad452a))
+                            .child(if self.flow.preview_collapsed {
+                                "展開雙語預覽 ▾".to_owned()
+                            } else {
+                                format!("即時雙語預覽　#{preview_id} ▴")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.flow.preview_collapsed = !this.flow.preview_collapsed;
+                                cx.notify();
+                            })),
+                        "toggle",
+                    ))
+                    .when_some(
+                        self.translation_time.seconds(Instant::now()),
+                        |row, seconds| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(0x6b584e))
+                                    .child(format!(
+                                        "總耗時 {:02}:{:02}:{:02}",
+                                        seconds / 3600,
+                                        seconds / 60 % 60,
+                                        seconds % 60
+                                    )),
+                            )
+                        },
+                    ),
+            )
             .when(
                 !self.flow.preview_collapsed && !self.project.cues.is_empty(),
                 |panel| {
