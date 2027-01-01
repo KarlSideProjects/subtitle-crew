@@ -564,9 +564,6 @@ impl Studio {
                             display.count
                         },
                     ))
-                    .when_some(self.translation_time.label(Instant::now()), |row, label| {
-                        row.child(div().text_xs().text_color(rgb(0x6b584e)).child(label))
-                    })
                     .when_some(percent, |row, value| {
                         row.child(
                             div()
@@ -711,6 +708,10 @@ impl Studio {
                         })),
                 )
             })
+            .when_some(
+                self.translation_time.label(Instant::now()),
+                |panel, label| panel.child(div().text_sm().text_color(rgb(0x6b584e)).child(label)),
+            )
             .child(preview_smoke_control(
                 div()
                     .id("toggle_preview")
