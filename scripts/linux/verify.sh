@@ -43,6 +43,8 @@ entry=share/applications/org.karlsideprojects.SubtitleCrew.desktop
 cmp "$executable" "$usr/lib/subtitle-crew/subtitle-crew"
 cmp assets/logo.png "$usr/share/icons/hicolor/512x512/apps/subtitle-crew.png"
 grep -Fx 'Exec=/usr/bin/subtitle-crew %f' "$usr/$entry"
+grep -Fx 'Icon=subtitle-crew' "$usr/$entry"
+grep -Fx "StartupWMClass=$(basename -- "$entry" .desktop)" "$usr/$entry"
 grep -Fx 'Terminal=false' "$usr/$entry"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$usr/$entry"; fi
 if [[ ${TEST_INSTALLED_DEB:-0} == 1 ]]; then
@@ -64,15 +66,19 @@ fi
 # 在解包副本模擬斷線、略過、重試與再次啟動，避免碰到使用者的安裝。
 (
     export XDG_DATA_HOME="$scratch/模擬 安裝"
-    export PATH="$usr/bin:$PATH"
-    lib="$usr/lib/subtitle-crew"
+    mock_usr="$scratch/mock-deb/usr"
+    export PATH="$mock_usr/bin:$PATH"
+    lib="$mock_usr/lib/subtitle-crew"
+    install -Dm755 "$usr/lib/subtitle-crew/launch" "$lib/launch"
+    mkdir -p "$mock_usr/bin"
+    cp -P "$usr/bin/subtitle-crew" "$mock_usr/bin/"
     cat >"$lib/install-asr.sh" <<'MOCK'
 echo attempt >>"$1/attempts"
 [[ $(wc -l <"$1/attempts") -ge 3 ]] || exit 1
 mkdir -p "$1/asr/bin"
 ln -s /usr/bin/python3 "$1/asr/bin/python3"
 MOCK
-    cat >"$usr/bin/zenity" <<'MOCK'
+    cat >"$mock_usr/bin/zenity" <<'MOCK'
 #!/bin/bash
 case $1 in
     --progress) cat >/dev/null ;;
@@ -80,12 +86,12 @@ case $1 in
     *) exit 2 ;;
 esac
 MOCK
-    printf '#!/bin/bash\necho "$1" >>"$XDG_DATA_HOME/opened"\n' >"$lib/subtitle-crew"
-    chmod +x "$usr/bin/zenity"
-    timeout 10s "$usr/bin/subtitle-crew" 略過
+    printf '#!/bin/bash\ntest "$SUBTITLE_CREW_SYSTEM_LAUNCH" = 1 || exit 2\necho "$1" >>"$XDG_DATA_HOME/opened"\n' >"$lib/subtitle-crew"
+    chmod +x "$mock_usr/bin/zenity" "$lib/subtitle-crew"
+    timeout 10s "$mock_usr/bin/subtitle-crew" 略過
     test ! -e "$XDG_DATA_HOME/SubtitleCrew/asr-install.sha256"
-    RETRY=1 timeout 10s "$usr/bin/subtitle-crew" 重試
-    timeout 10s "$usr/bin/subtitle-crew" 再開
+    RETRY=1 timeout 10s "$mock_usr/bin/subtitle-crew" 重試
+    timeout 10s "$mock_usr/bin/subtitle-crew" 再開
     test "$(wc -l <"$XDG_DATA_HOME/SubtitleCrew/attempts")" = 3
     diff <(printf '%s\n' 略過 重試 再開) "$XDG_DATA_HOME/opened"
 )
@@ -94,6 +100,7 @@ cmp "$package/target/release/subtitle-crew" "$app/target/release/subtitle-crew"
 cmp "$package/assets/logo.png" "$XDG_DATA_HOME/icons/hicolor/512x512/apps/subtitle-crew.png"
 grep -Fx 'Name=字幕小隊' "$desktop"
 grep -Fx 'Icon=subtitle-crew' "$desktop"
+grep -Fx "StartupWMClass=$(basename -- "$desktop" .desktop)" "$desktop"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$desktop"; fi
 
 printf '1\n00:00:01,000 --> 00:00:03,000\nThis is a synthetic subtitle.\n' >"$HOME/合成 字幕.srt"
@@ -214,21 +221,38 @@ for icd in /usr/share/vulkan/icd.d/lvp*.json; do
     if [[ -f $icd ]]; then export VK_DRIVER_FILES="$icd"; break; fi
 done
 unset WAYLAND_DISPLAY
+unset SUBTITLE_CREW_SYSTEM_LAUNCH
 export GDK_BACKEND=x11 XDG_SESSION_TYPE=x11
-timeout 40s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' bash -s -- "$app" "$HOME/合成 字幕.srt" <<'INNER'
+deb_data="$scratch/deb-data"
+deb_app="$deb_data/SubtitleCrew"
+mkdir -p "$deb_app/asr/bin"
+ln -s /usr/bin/python3 "$deb_app/asr/bin/python3"
+stamp=$(sha256sum "$usr/lib/subtitle-crew/install-asr.sh")
+printf '%s\n' "${stamp%% *}" >"$deb_app/asr-install.sha256"
+timeout 60s dbus-run-session -- xvfb-run -a -s '-screen 0 1540x980x24 -noreset' bash -s -- \
+    "$app/start.sh" "$desktop" "$usr/bin/subtitle-crew" "$usr/$entry" "$HOME/合成 字幕.srt" "$deb_data" <<'INNER'
 set -euo pipefail
-"$1/start.sh" "$2" &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
-for ((i = 0; i < 120; i++)); do
-    if xwininfo -root -tree | grep -E '字幕小隊.*1200x760' >/dev/null; then
-        exit 0
-    fi
-    kill -0 "$pid" 2>/dev/null || exit 1
-    sleep .2
-done
-printf '%s\n' '安裝後未能開出字幕小隊主視窗。' >&2
-exit 1
+check_window() (
+    expected_class=$(basename -- "$2" .desktop)
+    "$1" "$3" &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    for ((i = 0; i < 120; i++)); do
+        window=$(xwininfo -root -tree | awk '/字幕小隊.*1200x760/ && !found { print $1; found=1 }')
+        if [[ -n $window ]] &&
+            xprop -id "$window" -notype WM_CLASS | grep -Fx "WM_CLASS = \"$expected_class\", \"$expected_class\"" &&
+            xprop -id "$window" -notype -len 16 -f _NET_WM_ICON 32c ' = $0x$1\n' _NET_WM_ICON |
+                grep -Fx '_NET_WM_ICON = 512x512'; then
+            exit 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep .2
+    done
+    printf '無法驗證 %s 的主視窗識別與圖示。\n' "$expected_class" >&2
+    exit 1
+)
+check_window "$1" "$2" "$5"
+XDG_DATA_HOME="$6" check_window "$3" "$4" "$5"
 INNER
 cmp "$HOME/合成 字幕.srt" "$scratch/original.srt"
 printf '%s\n' 'Linux 安裝、重裝、圖示和合成字幕開窗通過。'

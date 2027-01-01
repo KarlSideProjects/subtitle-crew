@@ -14,8 +14,11 @@ public static class GuiSmokeNative {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetClassLongPtrW(IntPtr window, int index);
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+
+    public static bool HasWindowIcon(IntPtr window) { return GetClassLongPtrW(window, -14) != IntPtr.Zero; } // GCLP_HICON
 
     public static IntPtr FindDialog(uint pid, string title) {
         IntPtr found = IntPtr.Zero;
@@ -160,6 +163,7 @@ try {
             $app.MainWindowHandle
         }
     }
+    if (![GuiSmokeNative]::HasWindowIcon($main)) { throw '主視窗未載入 Windows 圖示。' }
     $homeEvent = 'SMOKE_JOURNEY home'
     Wait-AppEvent $homeEvent
     Wait-AppEvent 'SMOKE_WINDOWS_PICKER'

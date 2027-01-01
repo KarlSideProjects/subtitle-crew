@@ -45,4 +45,4 @@ setup_asr
 if [[ -x $runtime/bin/python3 ]]; then
     export PATH="$runtime/bin:$PATH"
 fi
-exec "$root/subtitle-crew" "$@"
+SUBTITLE_CREW_SYSTEM_LAUNCH=1 exec "$root/subtitle-crew" "$@"

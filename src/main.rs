@@ -5368,7 +5368,16 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("subtitle-crew".into()),
+                app_id: Some(
+                    if cfg!(target_os = "linux")
+                        && std::env::var("SUBTITLE_CREW_SYSTEM_LAUNCH").as_deref() == Ok("1")
+                    {
+                        "org.karlsideprojects.SubtitleCrew"
+                    } else {
+                        "subtitle-crew"
+                    }
+                    .into(),
+                ),
                 icon: image::load_from_memory_with_format(
                     gui_journey::LOGO_PNG,
                     image::ImageFormat::Png,

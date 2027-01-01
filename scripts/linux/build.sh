@@ -66,7 +66,7 @@ Type=Application
 Name=字幕小隊（系統版）
 Exec=/usr/bin/subtitle-crew %f
 Icon=subtitle-crew
-StartupWMClass=subtitle-crew
+StartupWMClass=org.karlsideprojects.SubtitleCrew
 Terminal=false
 Categories=AudioVideo;
 DESKTOP

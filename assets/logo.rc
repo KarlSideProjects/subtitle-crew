@@ -1,1 +1,2 @@
+// GPUI loads the main executable's icon using resource ID 1.
 1 ICON "logo.ico"
