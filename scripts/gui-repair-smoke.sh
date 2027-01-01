@@ -13,6 +13,30 @@ if [[ ${1:-} == --inside ]]; then
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 120))"
         gui_sync
     }
+    click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
+    screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
+    check_stage_copy() {
+        local size=$1 x=$2 y=$3 count=${4:-1}
+        local width=${size%x*} height=${size#*x} suffix= file
+        (( count == 1 )) || suffix=.$count
+        file="$SMOKE_TMP/input.3-初譯$suffix.zh-TW.srt"
+        click "$x" "$y"
+        wait_event 'SMOKE_STAGE_OPEN 3' "$count"
+        screenshot "$size" "stage-dialog-$size"
+        click "$((width / 2 + 132))" "$((height / 2 + 60))"
+        wait_event 'SMOKE_STAGE_SAVED 3' "$count"
+        [[ $(gui_event_count "$CASE_DIR/app.log" 'SMOKE_STAGE_SAVED 3') == "$count" ]]
+        diff -u <(sed '3c模擬翻譯 0
+7c模擬翻譯 1
+11c模擬翻譯 2' "$SMOKE_TMP/original.srt"; echo) \
+            <(tr -d '\r' < "$file")
+        cmp "$SMOKE_TMP/original.srt" "$SMOKE_TMP/input.srt"
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_PASSED_EXPORT
+        gui_forbid_event "$CASE_DIR/app.log" 'SMOKE_JOURNEY exported'
+        [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
+        xdotool key Escape
+        gui_sync
+    }
     for n in {1..150}; do
         window=$(xwininfo -root -tree | awk '/1200x760/ {print $1; exit}')
         [[ -n $window ]] && break
@@ -55,6 +79,13 @@ if [[ ${1:-} == --inside ]]; then
             sleep .1 # wait: 輪詢
         done
         gui_sync
+        gui_require_event "$CASE_DIR/requests.log" review
+        screenshot 1200x760 stage-workbench
+        click 625 210
+        gui_sync
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_STAGE_OPEN
+        check_stage_copy 1200x760 458 210
+        gui_forbid_event "$CASE_DIR/app.log" SMOKE_TRANSLATION_FINISHED
         xdotool mousemove --window "$window" 1060 660 click --repeat 10 5
         gui_sync
         xdotool mousemove --window "$window" 1060 655 click 1
@@ -80,7 +111,6 @@ if [[ ${1:-} == --inside ]]; then
     command xdotool mousemove --window "$window" 200 590 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     gui_forbid_event "$CASE_DIR/app.log" SMOKE_FILM_LOOKUP
-    screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
     screenshot 1200x760 initial
     log="$CASE_DIR/app.log"
     check_export() {
@@ -99,6 +129,22 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
         xdotool mousemove --window "$window" 336 504 click 1
         check_export
+        screenshot 1200x760 after-export
+        # 直接匯出會略過終審。可另存全檢和實際匯出的版本。
+        click 1030 174
+        gui_sync
+        gui_forbid_event "$log" SMOKE_STAGE_OPEN
+        for station in 5 7; do
+            click "$((928 + (station - 5) * 102))" 174
+            wait_event "SMOKE_STAGE_OPEN $station"
+            click 732 440
+            wait_event "SMOKE_STAGE_SAVED $station"
+            xdotool key Escape
+            gui_sync
+        done
+        cmp "$SMOKE_TMP/input.zh-TW.srt" "$SMOKE_TMP/input.5-技術全檢.zh-TW.srt"
+        cmp "$SMOKE_TMP/input.zh-TW.srt" "$SMOKE_TMP/input.7-匯出副本.zh-TW.srt"
+        [[ $(gui_event_count "$log" SMOKE_PASSED_EXPORT) == 1 ]]
         exit
     fi
     if [[ $CASE_KIND == success ]]; then
@@ -106,8 +152,13 @@ if [[ ${1:-} == --inside ]]; then
         wait_event 'SMOKE_JOURNEY_STAGE done'
         gui_repair_requests "$CASE_DIR/requests.log" success
         gui_repair_events "$CASE_DIR/app.log" success
+        check_stage_copy 1200x760 726 174
+        gui_resize 980 660
+        screenshot 980x660 stage-guide
+        check_stage_copy 980x660 600 174 2
+        cmp "$SMOKE_TMP/input.3-初譯.zh-TW.srt" "$SMOKE_TMP/input.3-初譯.2.zh-TW.srt"
+        gui_resize 1200 760
         # 優先抽查在背景跑，可暫停再繼續。列出的句子選看，不進「想請你看」。
-        click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
         kill -STOP "$MOCK_PID"
         click 200 580
         wait_event 'SMOKE_SPOT_STARTED 3'
@@ -186,7 +237,6 @@ if [[ ${1:-} == --inside ]]; then
     skip_y=560
     [[ $height != 660 ]] || { option_y=425; skip_y=520; }
     gui_resize "$width" "$height"
-    click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
     screenshot "$CASE_SIZE" pending
     cp "$requests" "$CASE_DIR/before-repair.log"
     if [[ $CASE_KIND == skip* ]]; then
@@ -386,6 +436,9 @@ This is the final synthetic line.
 SRT
     if [[ $CASE_SIZE == 980x660 ]]; then
         sed -i 's/This is the first synthetic line\./& The children waited quietly by the door./' "$case_tmp/input.srt"
+    fi
+    if [[ $CASE_KIND == locked || $CASE_KIND == success ]]; then
+        cp "$case_tmp/input.srt" "$case_tmp/original.srt"
     fi
     export SUBTRANS_MOCK_REPAIR_LOG="$CASE_DIR/requests.log" SUBTRANS_MOCK_FAST_FILE="$case_tmp/input.srt"
     export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"

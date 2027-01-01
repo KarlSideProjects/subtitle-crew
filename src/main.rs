@@ -20,6 +20,7 @@ mod gui_pages;
 mod gui_repair;
 mod gui_review;
 mod gui_settings;
+mod gui_timer;
 mod gui_transcript;
 mod gui_trial;
 mod gui_undo;
@@ -244,14 +245,8 @@ impl TranslationTime {
         Some(elapsed.as_secs())
     }
 
-    fn label(&self, now: Instant) -> Option<String> {
-        let seconds = self.seconds(now)?;
-        let time = match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-            (0, 0, s) => format!("{s} 秒"),
-            (0, m, s) => format!("{m} 分 {s} 秒"),
-            (h, m, s) => format!("{h} 小時 {m} 分 {s} 秒"),
-        };
-        Some(format!("翻譯總耗時（本次開檔） {time}"))
+    fn parts(seconds: u64) -> [u64; 3] {
+        [seconds / 3600, seconds / 60 % 60, seconds % 60]
     }
 }
 
@@ -674,6 +669,20 @@ fn export_translation(project: &Project) -> Result<String, String> {
         return Err("目前沒有可輸出的譯文".into());
     }
     Ok(output)
+}
+
+fn complete_export(project: &Project, text: &str) -> bool {
+    project.original_baseline.as_ref().is_none_or(|base| {
+        subtitle_crew::final_review::validate_baseline(base, &project.cues).is_ok()
+    }) && srt::parse(text).is_ok_and(|cues| {
+        !cues.is_empty()
+            && cues.len() == project.cues.len()
+            && cues.iter().zip(&project.cues).all(|(exported, cue)| {
+                (exported.id, exported.start_ms, exported.end_ms)
+                    == (cue.id, cue.start_ms, cue.end_ms)
+                    && !exported.original.trim().is_empty()
+            })
+    })
 }
 
 fn stage_v5(project: &Project, suggestions: &[qa::ai::Suggestion]) -> Option<Project> {
@@ -3320,7 +3329,7 @@ impl Studio {
                     &suggested,
                 ])
                 .map(|p| {
-                    let _ = output_sender.send(p);
+                    let _ = output_sender.send((p, None));
                     Ok((None, String::new()))
                 }),
                 "export" | "export_draft" => dialog(&[
@@ -3335,8 +3344,10 @@ impl Studio {
                     }
                     export_translation(&project).and_then(|text| {
                         let _ = progress.send("寫入字幕檔");
-                        write_new(&p, text).map(|()| {
-                            let _ = output_sender.send(p.clone());
+                        write_new(&p, &text).map(|()| {
+                            let copy = (action == "export" && complete_export(&project, &text))
+                                .then_some(text);
+                            let _ = output_sender.send((p, copy));
                             let message = if action == "export_draft" {
                                 "字幕副本已另存為草稿 SRT"
                             } else if project.settings.advanced.review_v6 {
@@ -3876,7 +3887,7 @@ impl Studio {
                                 return;
                             }
                             if matches!(action, "final_export" | "export_passed") {
-                                if let Ok(path) = output_receiver.try_recv() {
+                                if let Ok((path, _)) = output_receiver.try_recv() {
                                     if action == "export_passed" {
                                         this.export_passed(&path, revision, cx);
                                     } else {
@@ -3910,7 +3921,9 @@ impl Studio {
                                 eprintln!("SMOKE_SAVED {action}");
                             }
                             if action == "export" {
-                                this.output_path = output_receiver.try_recv().ok();
+                                let (path, text) = output_receiver.try_recv().ok().unzip();
+                                this.output_path = path;
+                                this.flow.record_export(text.flatten());
                                 #[cfg(test)]
                                 if smoke_endpoint().is_some() {
                                     eprintln!("SMOKE_JOURNEY exported");
@@ -5392,6 +5405,7 @@ impl Render for Studio {
             return gui_cat::crew_smoke();
         }
         let page = self.render_page(window, cx);
+        let page = self.download_overlay(page, cx);
         let blind_smoke = cfg!(test) && std::env::var_os("SUBTRANS_BLIND_SMOKE").is_some();
         if !needs_window_close_button(window.window_decorations(), blind_smoke) {
             return page;
@@ -5778,31 +5792,31 @@ mod gui_tests {
         let now = Instant::now();
         let at = |ms| now + Duration::from_millis(ms);
         let mut time = TranslationTime::default();
-        assert_eq!(time.label(now), None);
+        assert_eq!(time.seconds(now), None);
         assert!(time.start(now));
         assert_eq!(
-            time.label(at(0)).as_deref(),
-            Some("翻譯總耗時（本次開檔） 0 秒")
+            time.seconds(at(0)).map(TranslationTime::parts),
+            Some([0, 0, 0])
         );
         assert!(!time.start(at(1_000)));
         time.stop(at(1_900));
         time.stop(at(10_000));
         assert_eq!(
-            time.label(at(20_000)).as_deref(),
-            Some("翻譯總耗時（本次開檔） 1 秒")
+            time.seconds(at(20_000)).map(TranslationTime::parts),
+            Some([0, 0, 1])
         );
         assert!(time.start(at(20_000)));
         assert_eq!(
-            time.label(at(20_100)).as_deref(),
-            Some("翻譯總耗時（本次開檔） 2 秒")
+            time.seconds(at(20_100)).map(TranslationTime::parts),
+            Some([0, 0, 2])
         );
         time.stop(at(3_679_100));
         assert_eq!(
-            time.label(at(4_000_000)).as_deref(),
-            Some("翻譯總耗時（本次開檔） 1 小時 1 分 1 秒")
+            time.seconds(at(4_000_000)).map(TranslationTime::parts),
+            Some([1, 1, 1])
         );
         time = TranslationTime::default();
-        assert_eq!(time.label(at(4_000_000)), None);
+        assert_eq!(time.seconds(at(4_000_000)), None);
     }
 
     #[test]

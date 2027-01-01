@@ -344,7 +344,7 @@ fn handoff_duration(via: Option<usize>) -> Duration {
     }
 }
 
-fn station_center(station: usize) -> f32 {
+pub(super) fn station_center(station: usize) -> f32 {
     (station as f32 + 0.5) / STATIONS.len() as f32
 }
 

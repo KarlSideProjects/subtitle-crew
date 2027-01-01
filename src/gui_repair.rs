@@ -412,7 +412,7 @@ impl Studio {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.repair_route(pending, issues))
+            .child(self.repair_route(pending, issues, cx))
             .child(
                 div()
                     .rounded_lg()

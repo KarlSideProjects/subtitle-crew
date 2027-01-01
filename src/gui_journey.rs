@@ -504,13 +504,9 @@ impl Studio {
                             )
                             .child(div().id("journey_panel").w_full().child(page))
                             .when(repairing || self.journey == Journey::Review, |panel| {
-                                panel.when_some(
-                                    self.translation_time.label(Instant::now()),
-                                    |panel, label| {
-                                        panel.child(
-                                            div().text_sm().text_color(rgb(0x6b584e)).child(label),
-                                        )
-                                    },
+                                panel.children(
+                                    self.translation_time
+                                        .timer(self.workflow_state(pending, issues), false),
                                 )
                             })
                             .children(self.recovery.warning.as_ref().map(|message| {
@@ -754,17 +750,18 @@ impl Studio {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_sm().text_color(rgb(0xad452a)).child(
+            .child({
+                let message = div().text_sm().text_color(rgb(0xad452a));
                 if let Some((6, label)) = self.flow.dialog {
-                    label.into()
+                    message.child(label)
                 } else if export_error {
-                    self.status.clone()
+                    message.child(self.status.clone())
                 } else {
                     self.translation_time
-                        .label(Instant::now())
-                        .unwrap_or_else(|| "●  翻譯完成".into())
-                },
-            ))
+                        .timer(crate::gui_studio::WorkflowState::Complete, false)
+                        .unwrap_or_else(|| message.child("●  翻譯完成"))
+                }
+            })
             .child(
                 div()
                     .text_2xl()

@@ -721,6 +721,8 @@ impl Studio {
                             .text_color(rgb(0xad452a))
                             .child(if self.flow.preview_collapsed {
                                 "展開雙語預覽 ▾".to_owned()
+                            } else if window.viewport_size().width < px(1100.) {
+                                format!("雙語預覽 #{preview_id} ▴")
                             } else {
                                 format!("即時雙語預覽　#{preview_id} ▴")
                             })
@@ -730,23 +732,7 @@ impl Studio {
                             })),
                         "toggle",
                     ))
-                    .when_some(
-                        self.translation_time.seconds(Instant::now()),
-                        |row, seconds| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .flex_shrink_0()
-                                    .text_color(rgb(0x6b584e))
-                                    .child(format!(
-                                        "總耗時 {:02}:{:02}:{:02}",
-                                        seconds / 3600,
-                                        seconds / 60 % 60,
-                                        seconds % 60
-                                    )),
-                            )
-                        },
-                    ),
+                    .children(self.translation_time.timer(state, true)),
             )
             .when(
                 !self.flow.preview_collapsed && !self.project.cues.is_empty(),

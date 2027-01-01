@@ -1,3 +1,7 @@
+#[path = "gui_flow/copies.rs"]
+mod copies;
+#[path = "gui_flow/download.rs"]
+mod download;
 #[path = "gui_inspect.rs"]
 mod inspect;
 #[path = "gui_methods.rs"]
@@ -22,6 +26,7 @@ pub(super) struct HistoryEntry {
 
 #[derive(Default)]
 pub(super) struct Flow {
+    downloads: download::Downloads,
     inspect: inspect::Inspector,
     history: std::collections::VecDeque<HistoryEntry>,
     expanded: bool,
@@ -196,6 +201,7 @@ impl Flow {
 
     pub fn begin(&mut self) {
         *self = Self {
+            downloads: std::mem::take(&mut self.downloads),
             history: std::mem::take(&mut self.history),
             expanded: self.expanded,
             relay: Cell::new(Relay {
@@ -1033,10 +1039,12 @@ impl Studio {
         step: usize,
         pending: usize,
         issues: usize,
-        loading: bool,
+        inspect_route: bool,
         final_passed: bool,
+        cx: &mut Context<Self>,
     ) -> RelayView {
         let f = &self.flow;
+        let loading = self.file_loading.is_some();
         let repairing = self.repair_visible();
         let route = flow_text(&self.project.settings.advanced, self.mode);
         let saved = f.exported == Some(self.revision) && self.output_path.is_some();
@@ -1260,7 +1268,37 @@ impl Studio {
             (!blocked && !saved).then_some(live),
             completed,
             flight,
-        );
+        )
+        .when(inspect_route, |strip| {
+            strip.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .children((0..titles.len()).map(|i| {
+                        div()
+                            .id(("route_station", i))
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .hover(|cell| cell.bg(gpui::rgba(0xad452a10)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flow.inspect.tab = inspect::Tab::Route;
+                                this.flow.route_selected = Some(i);
+                                if can_preview {
+                                    this.flow.preview_action(Action::Work);
+                                }
+                                this.show_flow_details = true;
+                                #[cfg(test)]
+                                if smoke_endpoint().is_some() {
+                                    eprintln!("SMOKE_STATION {}", i + 1);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+        });
+        let strip = self.stage_downloads(strip, completed, loading, cx);
         RelayView {
             titles,
             status,
@@ -1271,17 +1309,22 @@ impl Studio {
         }
     }
 
-    pub(super) fn final_relay(&self, all_passed: bool) -> Div {
+    pub(super) fn final_relay(&self, all_passed: bool, cx: &mut Context<Self>) -> Div {
         let issues = self
             .issue_cache
             .as_ref()
             .filter(|(revision, _)| *revision == self.revision)
             .map_or(0, |(_, ids)| ids.len());
-        self.relay_view(6, 0, issues, false, all_passed).strip
+        self.relay_view(6, 0, issues, false, all_passed, cx).strip
     }
 
-    pub(super) fn repair_route(&self, pending: usize, issues: usize) -> Div {
-        let view = self.relay_view(3, pending, issues, false, false);
+    pub(super) fn repair_route(
+        &self,
+        pending: usize,
+        issues: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view = self.relay_view(3, pending, issues, false, false, cx);
         div()
             .flex()
             .flex_col()
@@ -1332,7 +1375,7 @@ impl Studio {
             strip,
             motions,
             can_preview,
-        } = self.relay_view(step, pending, issues, loading.is_some(), false);
+        } = self.relay_view(step, pending, issues, true, false, cx);
         let loaded = !self.project.cues.is_empty();
         let names_enabled = self.project.settings.advanced.review_v9
             || self.project.settings.advanced.v11.quality > 0;
@@ -1536,36 +1579,7 @@ impl Studio {
                 ))
             });
         let next_station = next_relay_station(live, &labels, pending);
-        let stations =
-            div()
-                .relative()
-                .flex_shrink_0()
-                .w_full()
-                .child(strip)
-                .child(div().absolute().inset_0().flex().children(
-                    labels.into_iter().enumerate().map(|(i, _)| {
-                        div()
-                            .id(("route_station", i))
-                            .flex_1()
-                            .h_full()
-                            .cursor_pointer()
-                            .hover(|cell| cell.bg(gpui::rgba(0xad452a10)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.flow.inspect.tab = Tab::Route;
-                                this.flow.route_selected = Some(i);
-                                if can_preview {
-                                    this.flow.preview_action(Action::Work);
-                                }
-                                this.show_flow_details = true;
-                                #[cfg(test)]
-                                if smoke_endpoint().is_some() {
-                                    eprintln!("SMOKE_STATION {}", i + 1);
-                                }
-                                cx.notify();
-                            }))
-                    }),
-                ));
-        panel = panel.child(stations).child(div().flex().w_full().children(
+        panel = panel.child(strip).child(div().flex().w_full().children(
             labels.into_iter().enumerate().map(|(i, label)| {
                 div()
                     .flex_1()
@@ -1771,6 +1785,15 @@ impl Studio {
                 ))
                 .when(f.method_tab == methods::Tab::Overview, |v| v
                 .children(card)
+                .when(selected >= 2, |v| {
+                    let tip = match selected {
+                        _ if labels[selected] == "略過" => "這次略過這一站，沒有這一站的字幕可下載。",
+                        2 => "初譯完成後，點橘貓右上角的箭頭，再按「下載 SRT」。下載不會中斷審校。",
+                        6 => "正式匯出 SRT 後，可點螢火蟲右上角的箭頭再存一份。匯出 ASS 不會產生 SRT。",
+                        _ => "角色右上角有箭頭時，點它可下載這一站完成時的 SRT。想保留這一版，請在換檔前下載。",
+                    };
+                    v.child(div().text_sm().text_color(rgb(0x126250)).child(tip))
+                })
                 .when(selected == 2, |v| {
                     v.child(
                         div()
@@ -2077,13 +2100,7 @@ impl Studio {
         } else {
             6
         };
-        let relay = self.relay_view(
-            relay_step,
-            pending,
-            issues,
-            self.file_loading.is_some(),
-            all_passed,
-        );
+        let relay = self.relay_view(relay_step, pending, issues, false, all_passed, cx);
         let mut values = relay.status.map(str::to_owned);
         if loaded {
             values[0] = format!("{n} 句");
@@ -2218,9 +2235,7 @@ impl Studio {
                     } else {
                         hint
                     }))
-                    .when_some(self.translation_time.label(Instant::now()), |row, label| {
-                        row.child(div().flex_shrink_0().text_xs().text_color(rgb(0x6b584e)).child(label))
-                    }),
+                    .children(self.translation_time.timer(state, false)),
             )
             .when(show_message && f.message_open, |panel| {
                 panel.child(self.flow_message_details(review_failed, review_incomplete, if all_passed { 0 } else { issues }))

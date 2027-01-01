@@ -1,4 +1,5 @@
 use super::*;
+use subtitle_crew::model::Cue;
 
 type BatchChange = (usize, u64, String, String);
 
@@ -102,21 +103,28 @@ impl Editor {
     }
 }
 
-fn initial_draft(project: &Project, cue: &subtitle_crew::model::Cue) -> Option<String> {
-    let draft = project.initial_drafts.get(&cue.id).or_else(|| {
-        project
-            .v11
-            .draft
-            .iter()
-            .find(|draft| {
-                draft.id == cue.id
-                    && draft.original == cue.original
-                    && draft.start_ms == cue.start_ms
-                    && draft.end_ms == cue.end_ms
-            })
-            .map(|draft| &draft.translation)
-    })?;
-    (!draft.trim().is_empty() && draft != &cue.translation).then(|| draft.clone())
+pub(super) fn initial_draft<'a>(
+    project: &'a Project,
+    cue: &Cue,
+    legacy: impl FnOnce() -> Option<&'a Cue>,
+) -> Option<&'a str> {
+    project
+        .initial_drafts
+        .get(&cue.id)
+        .map(String::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            let draft = legacy()?;
+            (same_source(draft, cue) && !draft.translation.trim().is_empty())
+                .then_some(draft.translation.as_str())
+        })
+}
+
+pub(super) fn same_source(left: &Cue, right: &Cue) -> bool {
+    left.id == right.id
+        && left.start_ms == right.start_ms
+        && left.end_ms == right.end_ms
+        && left.original == right.original
 }
 
 impl Studio {
@@ -814,7 +822,13 @@ impl Studio {
                             .when(editor.kind == "edit", |d| d.child(if self.final_review.is_some() { self.question_edit_label() } else { "譯文".into() }))
                             .when_some((editor.kind == "edit").then(|| {
                                 self.project.cues.get(self.selected)
-                                    .and_then(|cue| initial_draft(&self.project, cue))
+                                    .and_then(|cue| {
+                                        initial_draft(&self.project, cue, || {
+                                            self.project.v11.draft.iter().find(|draft| draft.id == cue.id)
+                                        })
+                                        .filter(|draft| *draft != cue.translation)
+                                        .map(str::to_owned)
+                                    })
                             }).flatten(), |body, draft| {
                                 let field = editor.first.clone();
                                 body.child(div().id("restore_initial_draft").text_sm().text_color(rgb(0xad452a))

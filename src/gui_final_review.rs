@@ -753,7 +753,7 @@ fn formal_srt(project: &Project) -> Result<String, String> {
     formal_cues(project).map(|cues| srt::export(&cues, true))
 }
 
-fn write_adjacent_srt(source: &Path, text: &str) -> Result<String, String> {
+pub(super) fn write_adjacent_srt(source: &Path, text: &str) -> Result<String, String> {
     use std::io::ErrorKind;
 
     let stem = source
@@ -815,8 +815,8 @@ impl Studio {
                 self.current_review_count(),
             )
             .and_then(|(text, count)| {
-                write_new(path, text)?;
-                Ok((path.to_owned(), count))
+                write_new(path, &text)?;
+                Ok((path.to_owned(), count, text))
             })
         };
         self.finish_formal_export(result, revision, cx);
@@ -865,7 +865,7 @@ impl Studio {
                     Err("工作狀態已變更，請重新匯出".into())
                 } else {
                     result.and_then(|(text, count)| {
-                        write_adjacent_srt(&source, &text).map(|path| (path, count))
+                        write_adjacent_srt(&source, &text).map(|path| (path, count, text))
                     })
                 };
                 this.finish_formal_export(result, revision, cx);
@@ -889,15 +889,16 @@ impl Studio {
 
     fn finish_formal_export(
         &mut self,
-        result: Result<(String, usize), String>,
+        result: Result<(String, usize, String), String>,
         revision: u64,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok((path, count)) => {
+            Ok((path, count, text)) => {
                 self.output_path = Some(path.clone());
                 self.flow.exported = Some(revision);
                 self.flow.exported_pending = Some((revision, count));
+                self.flow.record_export(Some(text));
                 let note = self.unconfirmed_note();
                 self.flow.log(format!("已正式匯出 SRT{note}"));
                 self.status = format!("已正式匯出 SRT{note}：{path}");
@@ -1786,13 +1787,14 @@ impl Studio {
                         &submission_directory()?,
                         &digest,
                     )?;
-                    Ok::<(), String>(())
+                    Ok::<String, String>(current.srt)
                 })();
                 match result {
-                    Ok(()) => {
+                    Ok(text) => {
                         this.output_path = Some(output);
                         this.flow.exported = Some(revision);
                         this.flow.exported_pending = None;
+                        this.flow.record_export(Some(text));
                         this.flow.log("終審字幕寫入成功");
                         this.final_review = None;
                         this.status = "終審字幕已存檔；影音同步未驗".into();
@@ -1858,7 +1860,12 @@ impl Studio {
                             .child(div().text_lg().child("一起核對字幕"))
                             .child("先看原文、譯文和前後句，再記錄判定"),
                     )
-                    .child(div().flex_1().min_w_0().child(self.final_relay(all_passed))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.final_relay(all_passed, cx)),
+                    ),
             )
             .child(div().text_sm().child(format!(
                 "盲審進度　{} / {}",
@@ -3532,7 +3539,7 @@ impl Studio {
                             )
                             .child(review_caption(title).whitespace_nowrap().text_ellipsis()),
                     )
-                    .child(div().flex_1().min_w_0().child(self.final_relay(ready))),
+                    .child(div().flex_1().min_w_0().child(self.final_relay(ready, cx))),
             )
             .child(
                 div()

@@ -354,6 +354,7 @@ impl Studio {
                         if formal {
                             this.flow.exported = Some(revision);
                             this.output_path = Some(path.clone());
+                            this.flow.record_export(None);
                             this.flow.log(format!("已正式匯出 ASS{note}"));
                         }
                         this.status = format!("已匯出{title} ASS{note}　{path}");
