@@ -140,6 +140,25 @@ fn record_deferred_reviews(
     }
 }
 
+fn smart_review_ready_for_export(
+    cues: &[subtitle_crew::model::Cue],
+    outcome: &subtitle_crew::smart::Outcome,
+) -> bool {
+    if outcome.counts.failed != 0 || outcome.counts.completed != outcome.counts.total {
+        return false;
+    }
+    let mut covered: std::collections::HashSet<_> = outcome.routes.keys().copied().collect();
+    if outcome.deferred.iter().any(|id| !covered.insert(*id)) {
+        return false;
+    }
+    covered.len() == outcome.counts.total
+        && cues
+            .iter()
+            .filter(|cue| !cue.locked)
+            .all(|cue| covered.remove(&cue.id))
+        && covered.is_empty()
+}
+
 fn migrate_v10_project(project: &mut Project) {
     let settings = &mut project.settings.advanced;
     if settings.review_v10 && !settings.review_v11 && settings.v11.quality == 0 {
@@ -1234,7 +1253,7 @@ impl Studio {
     fn start(&mut self, local: bool, cx: &mut Context<Self>) {
         if !self.project.repair_ids.is_empty() {
             if self.repair_ready() && !local {
-                self.repair_continue(cx);
+                self.repair_continue(false, cx);
                 return;
             }
             let only = if local {
@@ -1256,7 +1275,7 @@ impl Studio {
         self.start_job(local, review_only, cx);
     }
     fn start_job(&mut self, local: bool, review_only: bool, cx: &mut Context<Self>) {
-        self.start_job_excluding(local, review_only, vec![], None, cx);
+        self.start_job_excluding(local, review_only, vec![], None, false, cx);
     }
 
     fn repair_ready(&self) -> bool {
@@ -1271,13 +1290,13 @@ impl Studio {
     fn repair_retry(&mut self, only: Option<usize>, cx: &mut Context<Self>) {
         let ids = repair_targets(&self.project, only, self.repair_editor_target());
         if !ids.is_empty() {
-            self.start_job_excluding(false, false, vec![], Some(ids), cx);
+            self.start_job_excluding(false, false, vec![], Some(ids), false, cx);
         }
     }
 
-    fn repair_continue(&mut self, cx: &mut Context<Self>) {
+    fn repair_continue(&mut self, export: bool, cx: &mut Context<Self>) {
         if self.cancel.is_none() && !self.starting && self.repair_ready() {
-            self.start_full_review(false, cx);
+            self.start_full_review_with_export(false, export, cx);
         }
     }
 
@@ -1329,6 +1348,7 @@ impl Studio {
         review_only: bool,
         excluded_units: Vec<Vec<usize>>,
         repair_targets: Option<Vec<usize>>,
+        export_after_review: bool,
         cx: &mut Context<Self>,
     ) {
         if review_only && !self.project.repair_ids.is_empty() && !self.repair_ready() {
@@ -1406,6 +1426,12 @@ impl Studio {
         cx.notify();
         self.job_error = false;
         let snapshot = self.project.clone();
+        let export_source = export_after_review
+            .then(|| self.quick_export_source().map(std::path::Path::to_path_buf))
+            .flatten();
+        let export_endpoint = export_source
+            .as_ref()
+            .map(|_| snapshot.settings.endpoint.clone());
         #[cfg(test)]
         let snapshot = if let Some(endpoint) = smoke_endpoint() {
             let mut snapshot = snapshot;
@@ -1708,6 +1734,7 @@ impl Studio {
             let mut reviewed_semantic_units = excluded_units.clone();
             let mut counts_need_reconcile = false;
             let mut review_stale = false;
+            let mut smart_export_ready = false;
             let mut failed_repair_ids = Vec::new();
             let repairing = repair_targets.is_some();
             #[cfg(test)]
@@ -1908,11 +1935,8 @@ impl Studio {
                                         }
                                     }
                                     this.revision += 1;
-                                    if outcome.counts.failed == 0
-                                        && outcome.counts.completed == outcome.counts.total
-                                        && outcome.routes.len()
-                                            == cues.iter().filter(|cue| !cue.locked).count()
-                                    {
+                                    smart_export_ready = smart_review_ready_for_export(&cues, &outcome);
+                                    if smart_export_ready && outcome.deferred.is_empty() {
                                         this.project.smart_audit_snapshot =
                                             Some(subtitle_crew::blind_audit::Snapshot {
                                                 settings_digest:
@@ -2128,7 +2152,17 @@ impl Studio {
                             }
                             engine::TranslationEvent::Finished => {
                                 this.recovery.invalidate();
+                                let mut export = false;
                                 if let Ok(result) = shared.lock() {
+                                    export = review_only
+                                        && !review_stale
+                                        && export_endpoint.as_deref() == Some(this.project.settings.endpoint.as_str())
+                                        && this.mode == mode
+                                        && job.mode.lock().is_ok_and(|current| *current == mode)
+                                        && this.cancel.as_ref().is_some_and(|active| Arc::ptr_eq(active, &job.cancel))
+                                        && this.repair_export_matches(&snapshot, &result.cues, export_source.as_deref())
+                                        && (smart_export_ready
+                                            || (snapshot.settings.advanced.v11.quality > 0 && result.v11.complete));
                                     this.project.runs.extend(
                                         result.runs.iter().skip(snapshot.runs.len()).cloned(),
                                     );
@@ -2305,6 +2339,7 @@ impl Studio {
                                         true,
                                         reviewed_semantic_units.clone(),
                                         None,
+                                        false,
                                         cx,
                                     );
                                 }
@@ -2337,6 +2372,9 @@ impl Studio {
                                             || (this.project.original_baseline.is_none()
                                                 && !this.project.glossary.pending.is_empty()),
                                     );
+                                    if export && this.journey == gui_journey::Journey::Done {
+                                        this.quick_export(cx);
+                                    }
                                 }
                                 finished = true;
                             }
@@ -3768,6 +3806,7 @@ impl Studio {
                                 }
                                 this.flow.log("字幕檔寫入成功");
                                 this.flow.exported = Some(revision);
+                                this.flow.exported_pending = None;
                                 if this.revision == revision && this.cancel.is_none() {
                                     this.flow.stopped = false;
                                     this.flow.error = None;
@@ -4170,6 +4209,7 @@ impl Studio {
             .cloned();
         let needs_v11 =
             self.project.settings.advanced.v11.quality > 0 && !self.project.v11.complete;
+        let quick_export = self.can_quick_export(pending);
         let repairing = !self.project.repair_ids.is_empty();
         let next_step = if repairing {
             "start_main"
@@ -4361,7 +4401,10 @@ impl Studio {
                                             .text_color(rgb(0x432d26))
                                             .child("字幕小隊"),
                                     ),
-                            ),
+                            )
+                            .when(quick_export, |title| {
+                                title.child(self.quick_export_button("workbench_quick_export", cx))
+                            }),
                     )
                     .children(
                         [
@@ -4378,6 +4421,7 @@ impl Studio {
                         .into_iter()
                         .map(|(id, label)| {
                             let primary = id == next_step && self.cancel.is_none()
+                                && (id != "export" || !quick_export)
                                 && (repairing || pending > 0 || issues == 0 || needs_v11);
                             div()
                                 .id(id)
@@ -5807,10 +5851,16 @@ mod gui_tests {
             })
             .collect();
         let mut outcome = subtitle_crew::smart::Outcome {
+            counts: subtitle_crew::smart::Progress {
+                total: project.cues.len(),
+                completed: project.cues.len(),
+                ..Default::default()
+            },
             deferred: vec![2],
             ..Default::default()
         };
         outcome.routes.insert(1, "low".into());
+        assert!(smart_review_ready_for_export(&project.cues, &outcome));
         record_deferred_reviews(&mut project, &outcome, "");
         let flagged = |project: &Project| {
             subtitle_crew::final_review::assess_preview(&project.cues, project, None)
@@ -5832,8 +5882,59 @@ mod gui_tests {
         .contains(&2));
         outcome.routes.insert(2, "low".into());
         outcome.deferred.clear();
+        assert!(smart_review_ready_for_export(&project.cues, &outcome));
         record_deferred_reviews(&mut project, &outcome, "");
         assert!(flagged(&project).is_empty());
+    }
+
+    #[test]
+    fn smart_export_requires_complete_unique_coverage() {
+        let cues = [
+            Cue {
+                id: 7,
+                ..Default::default()
+            },
+            Cue {
+                id: 14,
+                ..Default::default()
+            },
+            Cue {
+                id: 21,
+                locked: true,
+                ..Default::default()
+            },
+        ];
+        let mut outcome = subtitle_crew::smart::Outcome {
+            counts: subtitle_crew::smart::Progress {
+                total: 2,
+                completed: 2,
+                ..Default::default()
+            },
+            routes: [(7, "low".into())].into(),
+            deferred: vec![14],
+            ..Default::default()
+        };
+        assert!(smart_review_ready_for_export(&cues, &outcome));
+        for deferred in [
+            vec![],
+            vec![7],
+            vec![21],
+            vec![28],
+            vec![14, 14],
+            vec![14, 7],
+        ] {
+            outcome.deferred = deferred;
+            assert!(!smart_review_ready_for_export(&cues, &outcome));
+        }
+        outcome.deferred = vec![14];
+        outcome.routes = [(28, "low".into())].into();
+        assert!(!smart_review_ready_for_export(&cues, &outcome));
+        outcome.routes = [(7, "low".into())].into();
+        outcome.counts.completed = 1;
+        assert!(!smart_review_ready_for_export(&cues, &outcome));
+        outcome.counts.completed = 2;
+        outcome.counts.failed = 1;
+        assert!(!smart_review_ready_for_export(&cues, &outcome));
     }
 
     #[test]

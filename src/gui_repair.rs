@@ -36,6 +36,23 @@ fn disputed_ids(project: &Project) -> Vec<usize> {
         .collect()
 }
 
+fn every_missing_cue_has_option(project: &Project, disputed: &[usize]) -> bool {
+    !disputed.is_empty()
+        && disputed.len()
+            == project
+                .cues
+                .iter()
+                .filter(|cue| cue.translation.trim().is_empty())
+                .count()
+        && disputed.iter().all(|id| {
+            project
+                .translation_options
+                .get(id)
+                .and_then(|options| options.first())
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+}
+
 fn apply_option(project: &mut Project, id: usize, index: usize) -> bool {
     if !project.repair_ids.contains(&id) {
         return false;
@@ -60,6 +77,21 @@ fn apply_option(project: &mut Project, id: usize, index: usize) -> bool {
 }
 
 impl Studio {
+    pub(super) fn repair_export_matches(
+        &self,
+        snapshot: &Project,
+        cues: &[subtitle_crew::model::Cue],
+        source: Option<&std::path::Path>,
+    ) -> bool {
+        source.is_some_and(|source| self.quick_export_source() == Some(source))
+            && self.journey == gui_journey::Journey::Working
+            && self.inline_editor.is_none()
+            && self.project.cues == cues
+            && self.project.original_baseline == snapshot.original_baseline
+            && serde_json::to_value(&self.project.settings).ok()
+                == serde_json::to_value(&snapshot.settings).ok()
+    }
+
     fn commit_repair(&mut self, updated: Project, label: &'static str) {
         let previous = std::mem::replace(&mut self.project, updated);
         self.update_repair_ids();
@@ -92,18 +124,24 @@ impl Studio {
         cx.notify();
     }
 
-    fn repair_skip(&mut self, cx: &mut Context<Self>) {
+    fn repair_skip(&mut self, export: bool, cx: &mut Context<Self>) {
+        if !self.repair_idle() {
+            return;
+        }
         let mut updated = self.project.clone();
         let mut ids = disputed_ids(&updated);
+        if export && (!every_missing_cue_has_option(&updated, &ids) || !self.can_quick_export(0)) {
+            return;
+        }
         ids.retain(|id| apply_option(&mut updated, *id, 0));
-        if self.repair_idle() && !ids.is_empty() {
+        if !ids.is_empty() {
             self.commit_repair(updated, "略過，沿用綠色譯文");
             #[cfg(test)]
             if smoke_endpoint().is_some() {
                 eprintln!("SMOKE_REPAIR_SKIP ids={ids:?}");
             }
             if self.repair_ready() {
-                self.repair_continue(cx);
+                self.repair_continue(export, cx);
             } else {
                 self.status = "已沿用綠色譯文，剩下的句子請重翻或自己填".into();
             }
@@ -141,11 +179,14 @@ impl Studio {
             .filter(|cue| !cue.locked && cue.translation.trim().is_empty())
             .count();
         let done = self.repair_ready() && !running;
-        let disputed = if running || editing {
-            0
+        let disputed_ids = if running || editing {
+            Vec::new()
         } else {
-            disputed_ids(&self.project).len()
+            disputed_ids(&self.project)
         };
+        let disputed = disputed_ids.len();
+        let offer_export =
+            self.can_quick_export(0) && every_missing_cue_has_option(&self.project, &disputed_ids);
         let color = if done { 0x185744 } else { 0x96391f };
         let (status, title) = if stopping {
             ("正在取消", "正在停止補翻".into())
@@ -274,7 +315,9 @@ impl Studio {
                                 .text_center()
                                 .bg(rgb(0x185744))
                                 .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, _, cx| this.repair_skip(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.repair_skip(false, cx)),
+                                ),
                             )
                             .child(div().text_sm().text_color(rgb(0x6b584e)).child(
                                 if disputed < remaining {
@@ -286,6 +329,14 @@ impl Studio {
                                     "略過後仍會審校，終審也能再改。".into()
                                 },
                             ))
+                    })
+                    .when(offer_export, |panel| {
+                        panel.child(
+                            repair_button("journey_skip_export", "沿用綠色譯文，審校後存 SRT")
+                                .py_3()
+                                .text_center()
+                                .on_click(cx.listener(|this, _, _, cx| this.repair_skip(true, cx))),
+                        )
                     })
                     .child(
                         repair_button(
@@ -307,7 +358,7 @@ impl Studio {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if done {
-                                this.repair_continue(cx);
+                                this.repair_continue(false, cx);
                             } else {
                                 this.repair_retry(None, cx);
                             }
@@ -692,6 +743,37 @@ impl Studio {
 mod tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn save_after_repair_requires_a_green_translation_for_every_missing_cue() {
+        let mut project = Project {
+            cues: (1..=2)
+                .map(|id| Cue {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            repair_ids: vec![1, 2],
+            translation_options: [(1, vec!["第一句".into()])].into(),
+            ..Default::default()
+        };
+        let eligible =
+            |project: &Project| every_missing_cue_has_option(project, &disputed_ids(project));
+        assert!(!eligible(&project));
+        project
+            .translation_options
+            .insert(2, vec![" ".into(), "第二句".into()]);
+        assert!(!eligible(&project));
+        project.translation_options.insert(2, vec!["第二句".into()]);
+        assert!(eligible(&project));
+        project.cues[1].locked = true;
+        assert!(!eligible(&project));
+        project.cues[1].translation = "既有譯文".into();
+        assert!(eligible(&project));
+        assert!(apply_option(&mut project, 1, 0));
+        assert!(!eligible(&project));
+        assert!(project.series.manual_cues.is_empty());
+    }
 
     #[test]
     fn skip_uses_first_option_only_for_unresolved_cues() {

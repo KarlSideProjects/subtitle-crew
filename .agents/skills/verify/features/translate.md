@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- `translate-run` 從開始走到「翻譯完成，準備終審」。
+- `translate-run` 從開始走到「翻譯已完成」。
 - `translate-working` 處理中顯示目前站點、進度和雙語預覽。
 - `translate-cancel` 取消後保留進度，並可繼續。
 
@@ -20,7 +20,7 @@ Preconditions: 已照[開啟檔案](open-file.md)開好 `sample.srt`。
 
 - **開始。** `$v click 200 590`、`$v wait SMOKE_TRANSLATION_STARTED`、`$v mock pause`、`$v shot working`。左側是「正在初譯」，右側第 3 站「進行中」。
 - **取消。** `$v click 170 495`、`$v mock resume`、`$v wait SMOKE_TRANSLATION_FINISHED`、`$v shot stopped`。顯示「已取消，進度已保留」和「繼續補翻剩餘 3 句」。
-- **繼續到完成。** `$v mock smart`、`$v mock fast`、`$v click 200 473`、`$v wait 'SMOKE_JOURNEY done'`、`$v shot done`。顯示「翻譯完成，準備終審」和「3 句已翻譯」。
+- **繼續到完成。** `$v mock smart`、`$v mock fast`、`$v click 200 473`、`$v wait 'SMOKE_JOURNEY done'`、`$v shot done`。顯示「翻譯已完成」和「3 句已翻譯」。
 
 ## Gotchas
 

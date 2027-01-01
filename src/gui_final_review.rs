@@ -151,6 +151,10 @@ impl ReviewRow {
     }
 }
 
+fn disputed_count(rows: &[ReviewRow]) -> usize {
+    rows.iter().filter(|row| row.is_disputed()).count()
+}
+
 #[derive(Clone, Copy)]
 enum DisputeReason {
     Finding(usize),
@@ -486,7 +490,7 @@ impl FinalReview {
     }
 
     pub(super) fn disputed_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.is_disputed()).count()
+        disputed_count(&self.rows)
     }
 
     fn toggle_cards(&mut self) {
@@ -749,6 +753,37 @@ fn formal_srt(project: &Project) -> Result<String, String> {
     formal_cues(project).map(|cues| srt::export(&cues, true))
 }
 
+fn write_adjacent_srt(source: &Path, text: &str) -> Result<String, String> {
+    use std::io::ErrorKind;
+
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or("原始檔名不合法")?;
+    let mut number = 1;
+    loop {
+        let filename = if number == 1 {
+            format!("{stem}.zh-TW.srt")
+        } else {
+            format!("{stem}.{number}.zh-TW.srt")
+        };
+        let target = source.with_file_name(filename);
+        number += 1;
+        match fs::symlink_metadata(&target) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let path = target.to_str().ok_or("輸出路徑不合法")?;
+        match write_new(path, text) {
+            Ok(()) => return Ok(path.to_owned()),
+            // 另一個程序可能在查詢後先寫入同名檔案。
+            Err(_) if fs::symlink_metadata(&target).is_ok() => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// 正式匯出的字幕。沒確認的爭議句照目前譯文，缺譯或時間軸不符才擋下。
 pub(super) fn formal_cues(project: &Project) -> Result<Vec<Cue>, String> {
     let rendered = final_review::render(project)?;
@@ -771,23 +806,107 @@ pub(super) fn formal_cues(project: &Project) -> Result<Vec<Cue>, String> {
 
 impl Studio {
     pub(super) fn export_passed(&mut self, path: &str, revision: u64, cx: &mut Context<Self>) {
-        if self.revision != revision || self.cancel.is_some() || self.starting {
-            self.status = "工作狀態已變更，請重新匯出".into();
+        let result = if self.revision != revision || self.cancel.is_some() || self.starting {
+            Err("工作狀態已變更，請重新匯出".into())
         } else {
-            match formal_srt(&self.project).and_then(|text| write_new(path, text)) {
-                Ok(()) => {
-                    self.output_path = Some(path.into());
-                    self.flow.exported = Some(revision);
-                    let note = self.unconfirmed_note();
-                    self.flow.log(format!("已正式匯出 SRT{note}"));
-                    self.status = format!("已正式匯出 SRT{note}：{path}");
-                    #[cfg(test)]
-                    if smoke_endpoint().is_some() {
-                        eprintln!("SMOKE_PASSED_EXPORT");
-                    }
+            Self::prepare_formal_export(
+                &self.project,
+                &self.suggestions,
+                self.current_review_count(),
+            )
+            .and_then(|(text, count)| {
+                write_new(path, text)?;
+                Ok((path.to_owned(), count))
+            })
+        };
+        self.finish_formal_export(result, revision, cx);
+    }
+
+    pub(super) fn quick_export_source(&self) -> Option<&Path> {
+        if let Some((path, _)) = &self.progress_file {
+            Some(path)
+        } else if self.recovery.recovered {
+            None
+        } else {
+            self.original_path.as_deref().map(Path::new)
+        }
+    }
+
+    pub(super) fn quick_export(&mut self, cx: &mut Context<Self>) {
+        if self.cancel.is_some() || self.starting || self.flow.dialog.is_some() {
+            self.status = "未匯出：請先等目前的工作結束".into();
+            cx.notify();
+            return;
+        }
+        let Some(source) = self.quick_export_source().map(Path::to_owned) else {
+            self.status = "未匯出：找不到原始檔案的位置，請選擇存放位置".into();
+            cx.notify();
+            return;
+        };
+        let project = self.project.clone();
+        let suggestions = self.suggestions.clone();
+        let count = self.current_review_count();
+        let revision = self.revision;
+        let dialog = Some((6, "儲存繁中字幕"));
+        self.flow.dialog = dialog;
+        cx.notify();
+        let work = cx
+            .background_executor()
+            .spawn(async move { Self::prepare_formal_export(&project, &suggestions, count) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flow.dialog != dialog {
+                    return;
                 }
-                Err(error) => self.status = format!("未匯出：{error}"),
+                this.flow.dialog = None;
+                let result = if this.revision != revision || this.cancel.is_some() || this.starting
+                {
+                    Err("工作狀態已變更，請重新匯出".into())
+                } else {
+                    result.and_then(|(text, count)| {
+                        write_adjacent_srt(&source, &text).map(|path| (path, count))
+                    })
+                };
+                this.finish_formal_export(result, revision, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prepare_formal_export(
+        project: &Project,
+        suggestions: &[qa::ai::Suggestion],
+        count: Option<usize>,
+    ) -> Result<(String, usize), String> {
+        let text = formal_srt(project)?;
+        let count = match count {
+            Some(count) => count,
+            None => disputed_count(&Self::assess_rows(project, suggestions)?.rows),
+        };
+        Ok((text, count))
+    }
+
+    fn finish_formal_export(
+        &mut self,
+        result: Result<(String, usize), String>,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((path, count)) => {
+                self.output_path = Some(path.clone());
+                self.flow.exported = Some(revision);
+                self.flow.exported_pending = Some((revision, count));
+                let note = self.unconfirmed_note();
+                self.flow.log(format!("已正式匯出 SRT{note}"));
+                self.status = format!("已正式匯出 SRT{note}：{path}");
+                #[cfg(test)]
+                if smoke_endpoint().is_some() {
+                    eprintln!("SMOKE_PASSED_EXPORT");
+                }
             }
+            Err(error) => self.status = format!("未匯出：{error}"),
         }
         cx.notify();
     }
@@ -800,15 +919,24 @@ impl Studio {
     }
 
     pub(super) fn unconfirmed_count(&self) -> usize {
-        self.final_review.as_ref().map_or_else(
-            || {
+        self.current_review_count().unwrap_or_else(|| {
+            self.flow
+                .exported_pending
+                .filter(|(revision, _)| *revision == self.revision)
+                .map_or(0, |(_, count)| count)
+        })
+    }
+
+    fn current_review_count(&self) -> Option<usize> {
+        self.final_review
+            .as_ref()
+            .map(FinalReview::disputed_count)
+            .or_else(|| {
                 self.final_resume
                     .as_ref()
                     .filter(|r| r.revision == self.revision)
-                    .map_or(0, |r| r.pending)
-            },
-            FinalReview::disputed_count,
-        )
+                    .map(|r| r.pending)
+            })
     }
 
     /// 匯出訊息和紀錄要寫明還有幾句沒看過。
@@ -835,7 +963,7 @@ impl Studio {
         if !confirmed || formal_cues(&self.project).is_err() {
             return;
         }
-        let Ok(found) = self.assess_rows() else {
+        let Ok(found) = Self::assess_rows(&self.project, &self.suggestions) else {
             return;
         };
         if !found.rows.iter().any(ReviewRow::is_disputed) {
@@ -920,7 +1048,7 @@ impl Studio {
         if self.cancel.is_some() || self.starting {
             self.status = "請先停止工作並等候結束，再進行終審".into();
         } else if self.project.original_baseline.is_some() {
-            match self.assess_rows() {
+            match Self::assess_rows(&self.project, &self.suggestions) {
                 Ok(Assessment {
                     report,
                     rendered,
@@ -1117,36 +1245,33 @@ impl Studio {
         cx.notify();
     }
 
-    fn assess_rows(&self) -> Result<Assessment, String> {
-        let base = self
-            .project
-            .original_baseline
-            .as_ref()
-            .ok_or("缺少原始時間軸")?;
-        let strict = self.assess_final(base, true);
-        let independent_stale = strict.is_err() && self.project.independent_review.is_some();
+    fn assess_rows(
+        project: &Project,
+        suggestions: &[qa::ai::Suggestion],
+    ) -> Result<Assessment, String> {
+        let base = project.original_baseline.as_ref().ok_or("缺少原始時間軸")?;
+        let strict = Self::assess_final(project, base, true);
+        let independent_stale = strict.is_err() && project.independent_review.is_some();
         let mut report = if independent_stale {
-            strict.or_else(|_| {
-                final_review::assess_preview(base, &self.project, self.project.video_fps)
-            })?
+            strict.or_else(|_| final_review::assess_preview(base, project, project.video_fps))?
         } else {
             strict?
         };
-        let rendered = final_review::render(&self.project)?;
+        let rendered = final_review::render(project)?;
         report
             .findings
             .sort_by_key(|f| (finding_group(&f.code), f.id));
         let (findings_by_id, film_findings) = index_findings(
             &report.findings,
             &rendered,
-            self.project.independent_review.is_some() && !independent_stale,
+            project.independent_review.is_some() && !independent_stale,
         );
         let rows = review_rows(
             &rendered,
-            |cue| self.project.translation_passed(cue),
+            |cue| project.translation_passed(cue),
             index_disputes(
-                &self.project,
-                &self.suggestions,
+                project,
+                suggestions,
                 &report.findings,
                 &findings_by_id,
                 independent_stale,
@@ -1196,22 +1321,17 @@ impl Studio {
             .map_or(0, |findings| findings[0]);
     }
 
-    fn assess_final(&self, base: &[Cue], preview: bool) -> Result<Report, String> {
-        let mut report = match &self.project.independent_review {
-            Some(rows) => {
-                final_review::assess_independent(base, &self.project, self.project.video_fps, rows)
-            }
-            None if preview => {
-                final_review::assess_preview(base, &self.project, self.project.video_fps)
-            }
-            None => final_review::assess(base, &self.project, self.project.video_fps),
+    fn assess_final(project: &Project, base: &[Cue], preview: bool) -> Result<Report, String> {
+        let mut report = match &project.independent_review {
+            Some(rows) => final_review::assess_independent(base, project, project.video_fps, rows),
+            None if preview => final_review::assess_preview(base, project, project.video_fps),
+            None => final_review::assess(base, project, project.video_fps),
         }?;
         let mut issues: Vec<(usize, String)> = Vec::new();
-        if let Some(progress) = self
-            .project
+        if let Some(progress) = project
             .blind_audit_progress
             .as_ref()
-            .filter(|p| p.revealed && p.digest == blind_input_digest(&self.project))
+            .filter(|p| p.revealed && p.digest == blind_input_digest(project))
         {
             for verdict in &progress.verdicts {
                 if verdict.judgment == "error" || verdict.judgment == "uncertain" {
@@ -1230,7 +1350,7 @@ impl Studio {
                 }
             }
         }
-        if let Some(prior) = &self.project.prior_independent_review {
+        if let Some(prior) = &project.prior_independent_review {
             for row in prior {
                 let valid = base.iter().any(|cue| {
                     cue.id == row.id
@@ -1602,7 +1722,7 @@ impl Studio {
                 .original_baseline
                 .as_ref()
                 .ok_or("缺少原始時間軸")?;
-            let current = self.assess_final(base, false)?;
+            let current = Self::assess_final(&self.project, base, false)?;
             final_review::approve(&current, &review.report.digest, &review.decisions)
         })();
         match result {
@@ -1656,7 +1776,7 @@ impl Studio {
                         .original_baseline
                         .as_ref()
                         .ok_or("缺少原始時間軸")?;
-                    let current = this.assess_final(base, false)?;
+                    let current = Self::assess_final(&this.project, base, false)?;
                     final_review::approve(&current, &review.report.digest, &review.decisions)?;
                     publish_final(
                         &current,
@@ -1672,6 +1792,7 @@ impl Studio {
                     Ok(()) => {
                         this.output_path = Some(output);
                         this.flow.exported = Some(revision);
+                        this.flow.exported_pending = None;
                         this.flow.log("終審字幕寫入成功");
                         this.final_review = None;
                         this.status = "終審字幕已存檔；影音同步未驗".into();
@@ -3689,6 +3810,53 @@ mod tests {
         project.cues[1].translation = "哈囉".into();
         project.original_baseline.as_mut().unwrap()[0].start_ms -= 1;
         assert!(formal_srt(&project).is_err());
+    }
+
+    #[test]
+    fn quick_export_counts_each_unconfirmed_cue_before_review_opens() {
+        let base = srt::parse("1\n00:00:01,000 --> 00:00:03,000\nHello\n").unwrap();
+        let mut project = Project {
+            cues: base.clone(),
+            original_baseline: Some(base),
+            ..Default::default()
+        };
+        let cue = &mut project.cues[0];
+        cue.translation = "你好".into();
+        project.v11.pending.push(cue.id);
+        project.v11.deferred_pending.push(cue.id);
+        let (text, count) = Studio::prepare_formal_export(&project, &[], None).unwrap();
+        assert_eq!(text, formal_srt(&project).unwrap());
+        assert_eq!(count, 1);
+        assert!(project.final_review_progress.is_none());
+
+        let assessment = Studio::assess_rows(&project, &[]).unwrap();
+        project
+            .toggle_translation_pass(&assessment.rendered[0], &assessment.report.digest)
+            .unwrap();
+        assert_eq!(
+            Studio::prepare_formal_export(&project, &[], None)
+                .unwrap()
+                .1,
+            0
+        );
+    }
+
+    #[test]
+    fn quick_export_preserves_existing_files_and_uses_next_filename() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("合成字幕.srt");
+        fs::write(&source, "原始字幕").unwrap();
+        let first = write_adjacent_srt(&source, "第一版譯文").unwrap();
+        let second = write_adjacent_srt(&source, "第二版譯文").unwrap();
+        assert_eq!(Path::new(&first), folder.path().join("合成字幕.zh-TW.srt"));
+        assert_eq!(
+            Path::new(&second),
+            folder.path().join("合成字幕.2.zh-TW.srt")
+        );
+        assert_eq!(fs::read_to_string(first).unwrap(), "第一版譯文");
+        assert_eq!(fs::read_to_string(second).unwrap(), "第二版譯文");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "原始字幕");
+        assert!(write_adjacent_srt(&folder.path().join("缺少資料夾/a.srt"), "譯文").is_err());
     }
 
     #[test]

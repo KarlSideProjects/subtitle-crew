@@ -62,13 +62,22 @@ fn finish_review_session(
 
 impl Studio {
     pub(crate) fn start_full_review(&mut self, selected_only: bool, cx: &mut Context<Self>) {
+        self.start_full_review_with_export(selected_only, false, cx);
+    }
+
+    pub(super) fn start_full_review_with_export(
+        &mut self,
+        selected_only: bool,
+        export_after_review: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.project.repair_ids.is_empty() && (selected_only || !self.repair_ready()) {
             self.status = "補齊字幕後再繼續審校".into();
             cx.notify();
             return;
         }
         if self.project.settings.advanced.review_v11 && !selected_only {
-            self.start_job(false, true, cx);
+            self.start_job_excluding(false, true, vec![], None, export_after_review, cx);
             return;
         }
         if self.cancel.is_some() || self.starting {
@@ -104,6 +113,10 @@ impl Studio {
         self.starting = true;
         self.job_error = false;
         let snapshot = self.project.clone();
+        let export_source = export_after_review
+            .then(|| self.quick_export_source().map(std::path::Path::to_path_buf))
+            .flatten();
+        let mode = self.mode;
         let revision = self.revision;
         let model = if self.review_model.is_empty() {
             snapshot.settings.model.clone()
@@ -367,7 +380,7 @@ review_v7"
                 let _ = tx.send(ReviewEvent::Usage(usage));
             });
             this.update(cx, |this, cx| {
-                this.cancel = Some(cancel);
+                this.cancel = Some(cancel.clone());
                 if !selected_only {
                     this.begin_repair_review();
                     this.project.review_session.needs_resume = true;
@@ -511,10 +524,18 @@ review_v7"
                 }
                 if finished {
                     this.update(cx, |this, cx| {
-                        let cancelled = this
+                        let cancelled = cancel.load(Ordering::Relaxed);
+                        let export = this
                             .cancel
                             .as_ref()
-                            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                            .is_some_and(|active| Arc::ptr_eq(active, &cancel))
+                            && this.mode == mode
+                            && this.project.settings.endpoint == snapshot.settings.endpoint
+                            && this.repair_export_matches(
+                                &snapshot,
+                                &snapshot.cues,
+                                export_source.as_deref(),
+                            );
                         this.cancel = None;
                         this.flow.review("審校中", done, total);
                         this.flow.finish_review(cancelled, failed);
@@ -522,11 +543,13 @@ review_v7"
                             this.flow.failed = this.flow.failed.max(previous_failed);
                             this.flow.smart = previous_smart;
                         }
+                        let succeeded =
+                            !cancelled && failed == 0 && done == total && !this.job_error;
                         finish_review_session(
                             &mut this.project,
                             &mut this.flow,
                             selected_only,
-                            !cancelled && failed == 0 && done == total && !this.job_error,
+                            succeeded,
                             &retried_ids,
                         );
                         this.revision += 1;
@@ -541,6 +564,10 @@ review_v7"
                                 }
                                 .into()
                             };
+                        }
+                        if export && succeeded && !this.review_incomplete() {
+                            this.journey = crate::gui_journey::Journey::Done;
+                            this.quick_export(cx);
                         }
                         cx.notify();
                     })

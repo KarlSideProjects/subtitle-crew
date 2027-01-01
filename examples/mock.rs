@@ -9,17 +9,32 @@ use std::{
     time::Duration,
 };
 
-fn risk_response(prompt: &str, journey_smart: bool) -> Option<String> {
+const FIRST_SYNTHETIC_LINE: &str = "This is the first synthetic line.";
+
+fn risk_response(prompt: &str, journey_smart: bool, voting_deferred: bool) -> Option<String> {
     let (_, rows) = prompt.split_once("字幕：")?;
-    if !prompt.starts_with("先依英文核對誰對誰做什麼") || !prompt.contains("每項含 id 與 risk")
-    {
+    let batch =
+        prompt.starts_with("先依英文核對誰對誰做什麼") && prompt.contains("每項含 id 與 risk");
+    let final_attempt =
+        voting_deferred && prompt.starts_with("唯一目標 ID：") && prompt.contains("只評指定目標");
+    if !batch && !final_attempt {
         return None;
     }
     let rows: Vec<Value> = serde_json::from_str(rows.lines().next().unwrap_or("")).ok()?;
     Some(
         json!(rows
             .iter()
-            .map(|row| json!({"id":row["id"],"risk":if journey_smart { "medium" } else { "low" }}))
+            .map(|row| {
+                let first = row["original"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(FIRST_SYNTHETIC_LINE));
+                let risk = if (voting_deferred && first) || (!voting_deferred && journey_smart) {
+                    "medium"
+                } else {
+                    "low"
+                };
+                json!({"id":row["id"],"risk":risk})
+            })
             .collect::<Vec<_>>())
         .to_string(),
     )
@@ -88,6 +103,11 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     let request: Value =
         serde_json::from_slice(&data[start..start + length]).unwrap_or(Value::Null);
     let prompt = request["messages"][0]["content"].as_str().unwrap_or("");
+    let stubborn = env::var("SUBTRANS_MOCK_STUBBORN_REVIEW").ok();
+    let voting_deferred = stubborn.as_deref() == Some("voting-deferred");
+    let final_risk =
+        voting_deferred && prompt.starts_with("唯一目標 ID：") && prompt.contains("只評指定目標");
+    let probe = prompt.starts_with("只回 OK。");
     if let Ok(path) = env::var("SUBTRANS_MOCK_LOG") {
         let mut log = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(log, "{}", serde_json::to_string(prompt)?)?;
@@ -96,14 +116,17 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         let mut log = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(log, "{}", request)?;
     }
-    if let Ok(path) = env::var("SUBTRANS_MOCK_REPAIR_LOG") {
-        let mut log = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut repair_log = env::var("SUBTRANS_MOCK_REPAIR_LOG")
+        .ok()
+        .map(|path| OpenOptions::new().create(true).append(true).open(path))
+        .transpose()?;
+    if let Some(log) = &mut repair_log {
         if let Some((_, subtitles)) = prompt.rsplit_once("Subtitles: ") {
             let entries: Vec<Value> = serde_json::from_str(subtitles).unwrap_or_default();
             let ids = entries
                 .iter()
                 .map(|entry| match entry["text"].as_str().unwrap_or("") {
-                    text if text.starts_with("This is the first synthetic line.") => "first",
+                    text if text.starts_with(FIRST_SYNTHETIC_LINE) => "first",
                     "This is another synthetic line." => "second",
                     "This is the final synthetic line." => "last",
                     _ => "unknown",
@@ -118,8 +141,9 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         } else if let Some(rows) = option_rows(prompt) {
             let ids: Vec<_> = rows.iter().map(|row| row["id"].to_string()).collect();
             writeln!(log, "options {}", ids.join(","))?;
-        } else if prompt.starts_with("先依英文核對誰對誰做什麼")
-            && prompt.contains("每項含 id 與 risk")
+        } else if final_risk
+            || (prompt.starts_with("先依英文核對誰對誰做什麼")
+                && prompt.contains("每項含 id 與 risk"))
         {
             writeln!(log, "review")?;
         }
@@ -130,8 +154,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         .ok()
         .is_some_and(|path| std::path::Path::new(&path).exists())
         && prompt.contains("\"review_ids\":[1]");
-    let stubborn = env::var("SUBTRANS_MOCK_STUBBORN_REVIEW").ok();
-    if stubborn.as_deref() == Some("offline") && prompt.starts_with("只回 OK。") {
+    if stubborn.as_deref() == Some("offline") && probe {
         return respond(
             stream,
             "503 Service Unavailable",
@@ -153,22 +176,68 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         };
         json!(rows
             .iter()
-            .map(|row| json!({"id":row["id"],"options":options}))
+            .map(|row| {
+                let mut choices = options.clone();
+                if voting_deferred && env::var_os("SUBTRANS_MOCK_NO_OPTIONS").is_none() {
+                    match row["source"].as_str() {
+                        Some("This is another synthetic line.") => {
+                            choices[0] = json!("這是另一句測試字幕。")
+                        }
+                        Some("This is the final synthetic line.") => {
+                            choices[0] = json!("這是最後一句測試字幕。")
+                        }
+                        _ => {}
+                    }
+                }
+                json!({"id":row["id"],"options":choices})
+            })
             .collect::<Vec<_>>())
         .to_string()
-    } else if let Some(response) = risk_response(prompt, journey_smart) {
+    } else if let Some(response) = risk_response(prompt, journey_smart, voting_deferred) {
         if let Some(path) = &preview_hold {
             while path.is_file() {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        if stubborn.is_some() {
+        if stubborn.is_some() && !voting_deferred {
             let mut rows: Vec<Value> = serde_json::from_str(&response).unwrap_or_default();
             rows.retain(|row| row["id"] != 1);
             json!(rows).to_string()
         } else {
             response
         }
+    } else if voting_deferred && probe {
+        if let Some(log) = &mut repair_log {
+            writeln!(log, "probe ok")?;
+        }
+        "OK".to_owned()
+    } else if let Some((_, rows)) = prompt.rsplit_once("；字幕：").filter(|_| {
+        voting_deferred
+            && (prompt.starts_with("批次核對字幕")
+                || prompt.starts_with("只可輸出下列目標 ID")
+                || (prompt.starts_with("唯一目標 ID：") && prompt.contains("只修正指定目標")))
+    }) {
+        let rows: Vec<Value> =
+            serde_json::from_str(rows.lines().next().unwrap_or("")).unwrap_or_default();
+        if let Some(log) = &mut repair_log {
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].to_string()).collect();
+            writeln!(log, "editing {}", ids.join(","))?;
+        }
+        json!(rows
+            .iter()
+            .map(|row| {
+                let translation = if row["original"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(FIRST_SYNTHETIC_LINE))
+                {
+                    "孩子們靜靜地在門邊等候。"
+                } else {
+                    row["translation"].as_str().unwrap_or("")
+                };
+                json!({"id":row["id"],"translation":translation})
+            })
+            .collect::<Vec<_>>())
+        .to_string()
     } else if let Some((_, rows)) = prompt
         .rsplit_once("字幕：")
         .filter(|_| prompt.starts_with("批次核對字幕"))
@@ -180,17 +249,29 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             .map(|row| json!({"id":row["id"],"translation":if journey_smart { format!("{}。", row["translation"].as_str().unwrap_or("")) } else { row["translation"].as_str().unwrap_or("").to_owned() }}))
             .collect::<Vec<_>>())
         .to_string()
-    } else if journey_smart && prompt.starts_with("比較兩個譯文忠實度") {
+    } else if (journey_smart || voting_deferred) && prompt.starts_with("比較兩個譯文忠實度")
+    {
         let id = prompt
             .rsplit_once("；id：")
             .and_then(|(_, id)| id.lines().next()?.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        let first = prompt
-            .split_once("；A：")
-            .and_then(|(_, text)| text.split_once("；B："))
-            .map(|(first, _)| first)
-            .unwrap_or("");
-        json!({"id": id, "better": if first.ends_with('。') { "A" } else { "B" }}).to_string()
+        if voting_deferred
+            && prompt
+                .split_once("原文：")
+                .is_some_and(|(_, source)| source.starts_with(FIRST_SYNTHETIC_LINE))
+        {
+            if let Some(log) = &mut repair_log {
+                writeln!(log, "voting {id}")?;
+            }
+            "invalid".to_owned()
+        } else {
+            let first = prompt
+                .split_once("；A：")
+                .and_then(|(_, text)| text.split_once("；B："))
+                .map(|(first, _)| first)
+                .unwrap_or("");
+            json!({"id": id, "better": if first.ends_with('。') { "A" } else { "B" }}).to_string()
+        }
     } else if prompt.starts_with("你是台灣母語電影字幕審稿人。") {
         let targets = prompt
             .split_once("目標 ")
@@ -432,9 +513,9 @@ mod tests {
     fn risk_response_uses_only_target_ids_with_nested_context() {
         let prompt = r#"先依英文核對誰對誰做什麼，逐一回傳 JSON，每項含 id 與 risk。字幕：[{"id":1,"context":[{"id":2}],"precheck_reasons":[]}]"#;
         assert_eq!(
-            risk_response(prompt, false).unwrap(),
+            risk_response(prompt, false, false).unwrap(),
             r#"[{"id":1,"risk":"low"}]"#
         );
-        assert!(risk_response("其他提示。字幕：[]", false).is_none());
+        assert!(risk_response("其他提示。字幕：[]", false, false).is_none());
     }
 }

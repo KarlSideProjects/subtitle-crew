@@ -13,7 +13,7 @@
 
 ## How to get to it (user POV)
 
-- 翻譯完成後按「進入集中終審」。
+- 翻譯完成後直接按「一鍵存 SRT」，想先看疑點再按「進入集中終審」。
 - 點綠色譯文或按鍵盤 `P` 確認，點另一句就換過去。
 - 匯出按鈕固定在終審頁右下角，「儲存進度」在左下角。
 - 首頁或上方選單的「開啟進度」。
@@ -22,6 +22,7 @@
 
 Preconditions: 已照[全片翻譯](translate.md)開啟 `mock smart` 並走到完成。
 
+- **直接存檔。** 獨立一輪，在完成頁按 `$v click 334 505`，等 `$v wait SMOKE_PASSED_EXPORT`。核對 `$R/sample.zh-TW.srt`、未確認句數與原始時間碼，確認 dialogs.log 沒有新增選檔紀錄，沒有進入終審。工作台按鈕在標誌旁，兩種尺寸都可按 `$v click 240 52`。
 - **進入終審。** `$v click 200 580`、`$v wait SMOKE_FINAL_REVIEW`、`$v shot review`。顯示「3 句想請你看看」，每題左邊是綠色的目前譯文，右邊是 AI 建議。
 - **改用 AI 建議。** `$v click 880 350`、`$v wait 'SMOKE_FINAL_ANSWER 1 Ai'`、`$v shot picked`。綠色移到右邊，第 1 句變成「已確認」。
 - **自己改第二句。** `$v click 1043 425`、`$v key ctrl+a`、`$v type 'Edited line'`、`$v key ctrl+Return`、`$v wait 'SMOKE_INLINE_SAVED edit'`、`$v shot edited`。多出「你改的」一格，右下角剩 1 句未確認。

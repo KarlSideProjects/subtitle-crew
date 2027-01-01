@@ -68,11 +68,39 @@ if [[ ${1:-} == --inside ]]; then
         ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/locked.png"
         exit
     fi
-    xdotool mousemove --window "$window" 200 590 click 1
+    if [[ $CASE_KIND == direct-export || $CASE_KIND == skip-export* ]]; then
+        interactions="$CASE_DIR/interactions.log"
+        : > "$interactions"
+        xdotool() {
+            gui_record_input "$interactions" "$@"
+            command xdotool "$@"
+        }
+    fi
+    # 先開啟對話框紀錄，只有這次啟動翻譯不計入存檔操作。
+    command xdotool mousemove --window "$window" 200 590 click 1
     wait_event SMOKE_TRANSLATION_FINISHED
     gui_forbid_event "$CASE_DIR/app.log" SMOKE_FILM_LOOKUP
     screenshot() { gui_probe_capture "$2"; ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$CASE_DIR/$2.png"; }
     screenshot 1200x760 initial
+    log="$CASE_DIR/app.log"
+    check_export() {
+        wait_event SMOKE_PASSED_EXPORT
+        gui_forbid_event "$log" SMOKE_FINAL_REVIEW
+        gui_forbid_event "$log" SMOKE_FINAL_PASS
+        [[ $(gui_event_count "$log" SMOKE_PASSED_EXPORT) == 1 ]]
+        diff -u <(grep -- '-->' "$SMOKE_TMP/input.srt") <(grep -- '-->' "$SMOKE_TMP/input.zh-TW.srt" | tr -d '\r')
+        if [[ $CASE_KIND == skip-export-voting-deferred ]]; then
+            diff -u <(printf '%s\n' '孩子們在門邊靜靜等著。' '這是另一句測試字幕。' '這是最後一句測試字幕。') \
+                <(tr -d '\r' < "$SMOKE_TMP/input.zh-TW.srt" | sed -n '3~4p')
+        fi
+        gui_one_click "$interactions"
+    }
+    if [[ $CASE_KIND == direct-export ]]; then
+        wait_event 'SMOKE_JOURNEY_STAGE done'
+        xdotool mousemove --window "$window" 336 504 click 1
+        check_export
+        exit
+    fi
     if [[ $CASE_KIND == success ]]; then
         wait_event 'SMOKE_SMART_OUTCOME 3 3 0'
         wait_event 'SMOKE_JOURNEY_STAGE done'
@@ -137,13 +165,12 @@ if [[ ${1:-} == --inside ]]; then
         screenshot 980x660 offline-small
         exit
     fi
-    log="$CASE_DIR/app.log"
     requests="$CASE_DIR/requests.log"
     pending='[1]'
-    [[ $CASE_KIND != batch && $CASE_KIND != skip ]] || pending='[1, 2, 3]'
+    [[ $CASE_KIND != batch && $CASE_KIND != skip* ]] || pending='[1, 2, 3]'
     wait_event "SMOKE_REPAIR_PENDING ids=$pending"
     gui_repair_waits_for_review "$log" "$requests"
-    if [[ $CASE_KIND != batch && $CASE_KIND != skip ]]; then
+    if [[ $CASE_KIND != batch && $CASE_KIND != skip* ]]; then
         gui_repair_requests "$requests" failure
         gui_repair_events "$log" failure
     fi
@@ -162,16 +189,47 @@ if [[ ${1:-} == --inside ]]; then
     click() { xdotool mousemove --window "$window" "$1" "$2" click 1; }
     screenshot "$CASE_SIZE" pending
     cp "$requests" "$CASE_DIR/before-repair.log"
-    if [[ $CASE_KIND == skip ]]; then
+    if [[ $CASE_KIND == skip* ]]; then
         # 略過要一次套用三句綠色譯文，不重送初譯，直接送審一次。
-        click 190 "$skip_y"
+        if [[ $CASE_KIND == skip-export* ]]; then
+            click 190 "$((skip_y + 78))"
+        else
+            click 190 "$skip_y"
+        fi
         wait_event 'SMOKE_REPAIR_SKIP ids=[1, 2, 3]'
         wait_event SMOKE_TRANSLATION_FINISHED 2
-        wait_event 'SMOKE_JOURNEY_STAGE done'
         [[ $(gui_event_count "$log" SMOKE_REPAIR_CONTINUE) == 1 ]]
         [[ $(gui_event_count "$log" SMOKE_SMART_OUTCOME) == 1 ]]
         gui_forbid_event "$log" SMOKE_REPAIR_RETRY
-        diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' review) "$requests"
+        if [[ $CASE_KIND == skip-export-offline ]]; then
+            gui_require_event "$log" 'SMOKE_SMART_OUTCOME 2 3 1'
+            gui_forbid_event "$log" SMOKE_REVIEW_DEFERRED
+            gui_forbid_event "$log" SMOKE_PASSED_EXPORT
+            [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
+            gui_one_click "$interactions"
+            exit
+        fi
+        if [[ $CASE_KIND == skip-export-*deferred ]]; then
+            gui_require_event "$log" 'SMOKE_REVIEW_DEFERRED ids=[1]'
+            gui_require_event "$log" 'SMOKE_SMART_OUTCOME 3 3 0'
+            if [[ $CASE_KIND == skip-export-voting-deferred ]]; then
+                gui_require_event "$log" 'SMOKE_REVIEW_REASON 字幕 #1　智慧審校比較：模型回覆格式不符合要求'
+                diff -u <(cat "$CASE_DIR/before-repair.log"
+                    for round in 1 2 3; do printf '%s\n' review 'editing 1' 'voting 1'; done
+                    echo 'probe ok') "$requests"
+            else
+                diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' review review) "$requests"
+            fi
+        else
+            diff -u <(cat "$CASE_DIR/before-repair.log"; printf '%s\n' review) "$requests"
+        fi
+        wait_event 'SMOKE_JOURNEY_STAGE done'
+        if [[ $CASE_KIND == skip-export* ]]; then
+            check_export
+        else
+            gui_forbid_event "$log" SMOKE_PASSED_EXPORT
+            [[ ! -e $SMOKE_TMP/input.zh-TW.srt ]]
+        fi
         screenshot "$CASE_SIZE" reviewed
         exit
     fi
@@ -254,7 +312,31 @@ if [[ ${1:-} == --inside ]]; then
     screenshot "$CASE_SIZE" reviewed
     exit
 fi
-[[ $# == 0 || ($# == 1 && $1 == --mock-built) ]] || { echo '用法：gui-repair-smoke.sh [--mock-built]' >&2; exit 2; }
+cases=(
+    success:1200x760 direct-export:1200x760 failure:1200x760 manual:1200x760 manual:980x660
+    cancel:1200x760 single:1200x760 batch:1200x760 choose:1200x760 choose:980x660 skip:1200x760
+    skip:980x660 skip-export:1200x760 skip-export:980x660 skip-export-deferred:1200x760
+    skip-export-deferred:980x660 skip-export-voting-deferred:1200x760
+    skip-export-voting-deferred:980x660 skip-export-offline:1200x760 deferred:1200x760
+    offline:1200x760 locked:1200x760 update:980x660
+)
+if [[ $# == 3 && $1 == --replay-project ]]; then
+    [[ -f $2 && -r $2 ]] || { echo '無法讀取進度檔' >&2; exit 2; }
+    stage=$(gui_replay_stage "$3" < "$2") || exit 2
+    set -- --replay "$stage"
+fi
+if [[ $# == 2 && $1 == --replay ]]; then
+    case "$2" in
+        direct) cases=(direct-export:1200x760) ;;
+        smart_voting) cases=(skip-export-voting-deferred:1200x760 skip-export-voting-deferred:980x660) ;;
+        smart_screening) cases=(skip-export-deferred:1200x760 skip-export-deferred:980x660) ;;
+        offline) cases=(skip-export-offline:1200x760) ;;
+        *) echo '未知的重播案例' >&2; exit 2 ;;
+    esac
+elif [[ $# != 0 && ( $# != 1 || $1 != --mock-built ) ]]; then
+    echo '用法：gui-repair-smoke.sh [--mock-built | --replay direct|smart_voting|smart_screening|offline | --replay-project 進度檔 字幕編號]' >&2
+    exit 2
+fi
 source scripts/gui-run.sh
 run_dir=$(gui_run_dir gui-repair-smoke)
 export PATH="$HOME/.cargo/bin:$PATH" LIBRARY_PATH="$PWD/target/native${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -266,7 +348,7 @@ if [[ ${1:-} != --mock-built ]]; then cargo build --example mock --locked --offl
 SMOKE_APP=$(gui_build_app "$run_dir/build-gui.log")
 [[ -x $SMOKE_APP ]]
 export SMOKE_APP
-for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 cancel:1200x760 single:1200x760 batch:1200x760 choose:1200x760 choose:980x660 skip:1200x760 skip:980x660 deferred:1200x760 offline:1200x760 locked:1200x760 update:980x660; do
+for spec in "${cases[@]}"; do
     export CASE_KIND=${spec%:*} CASE_SIZE=${spec#*:} CASE_DIR="$run_dir/${spec/:/-}"
     mkdir -p "$CASE_DIR"
     case_tmp=$(mktemp -d)
@@ -281,8 +363,9 @@ for spec in success:1200x760 failure:1200x760 manual:1200x760 manual:980x660 can
     export XDG_RUNTIME_DIR="$case_tmp/runtime" SMOKE_TMP="$case_tmp" SMOKE_LOG="$CASE_DIR"
     cat > "$case_tmp/bin/zenity" <<'ZENITY'
 #!/usr/bin/env bash
+[[ $* != *--version* ]] || { echo 4.0; exit; }
+if [[ -f $CASE_DIR/interactions.log ]]; then echo dialog >> "$CASE_DIR/interactions.log"; fi
 case "$*" in
-  *--version*) echo 4.0;;
   *'選擇影片、音訊或字幕檔'*|*'匯入原文 SRT'*) echo "$SMOKE_TMP/input.srt";;
   *) exit 1;;
 esac
@@ -306,16 +389,18 @@ SRT
     fi
     export SUBTRANS_MOCK_REPAIR_LOG="$CASE_DIR/requests.log" SUBTRANS_MOCK_FAST_FILE="$case_tmp/input.srt"
     export SUBTRANS_MOCK_REPAIR_ALLOW_FILE="$case_tmp/allow-repair"
-    if [[ $CASE_KIND == choose || $CASE_KIND == skip ]]; then unset SUBTRANS_MOCK_NO_OPTIONS; else export SUBTRANS_MOCK_NO_OPTIONS=1; fi
-    if [[ $CASE_KIND == batch || $CASE_KIND == skip ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
-    if [[ $CASE_KIND == success ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
+    if [[ $CASE_KIND == choose || $CASE_KIND == skip* ]]; then unset SUBTRANS_MOCK_NO_OPTIONS; else export SUBTRANS_MOCK_NO_OPTIONS=1; fi
+    if [[ $CASE_KIND == batch || $CASE_KIND == skip* ]]; then export SUBTRANS_MOCK_REPAIR_ALL=1; else unset SUBTRANS_MOCK_REPAIR_ALL; fi
+    if [[ $CASE_KIND == success || $CASE_KIND == direct-export ]]; then export SUBTRANS_MOCK_REPAIR_SUCCESS=1; else unset SUBTRANS_MOCK_REPAIR_SUCCESS; fi
     unset SUBTRANS_MOCK_STUBBORN_REVIEW SUBTRANS_MOCK_PREVIEW_HOLD SUBTRANS_UPDATE_SMOKE
     [[ $CASE_KIND != update ]] || export SUBTRANS_UPDATE_SMOKE=idle
     if [[ $CASE_KIND == locked ]]; then
         export SUBTRANS_MOCK_PREVIEW_HOLD="$case_tmp/hold"
         touch "$SUBTRANS_MOCK_PREVIEW_HOLD" "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
     fi
-    if [[ $CASE_KIND == deferred || $CASE_KIND == offline ]]; then
+    if [[ $CASE_KIND == skip-export-* ]]; then
+        export SUBTRANS_MOCK_STUBBORN_REVIEW=${CASE_KIND#skip-export-}
+    elif [[ $CASE_KIND == deferred || $CASE_KIND == offline ]]; then
         export SUBTRANS_MOCK_STUBBORN_REVIEW=$CASE_KIND
         touch "$SUBTRANS_MOCK_REPAIR_ALLOW_FILE"
     fi

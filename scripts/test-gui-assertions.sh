@@ -5,6 +5,30 @@ source scripts/gui-assertions.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 log=$tmp/events.log
+cat > "$tmp/project.json" <<'JSON'
+{"failure_diagnostics":[
+    {"cue_id":7,"reason":"format","stage":"smart_screening","next_action":"retry"},
+    {"cue_id":7,"reason":"format","stage":"smart_voting","next_action":"review_and_retry"},
+    {"cue_id":8,"reason":"format","stage":"smart_screening","next_action":"review_and_retry"},
+    {"cue_id":9,"reason":"service","stage":"smart_voting","next_action":"check_service"}
+],"private":"不得輸出"}
+JSON
+[[ $(gui_replay_stage 7 < "$tmp/project.json") == smart_voting ]]
+[[ $(gui_replay_stage 8 < "$tmp/project.json") == smart_screening ]]
+for id in 9 10 invalid; do
+    if gui_replay_stage "$id" < "$tmp/project.json" 2>/dev/null; then exit 1; fi
+done
+window=123
+gui_record_input "$log" windowfocus "$window" key F12
+gui_record_input "$log" mousemove --window "$window" 190 638 click 1
+gui_one_click "$log"
+for extra in 'mousemove --window 123 190 638 click 1' 'key Return' 'click --repeat 2 1'; do
+    cp "$log" "$tmp/bad"
+    gui_record_input "$tmp/bad" $extra
+    if gui_one_click "$tmp/bad" >/dev/null; then exit 1; fi
+done
+echo dialog >> "$log"
+if gui_one_click "$log" >/dev/null; then exit 1; fi
 printf '%s\n' 'SMOKE_TRANSLATION_STARTED' > "$log"
 gui_require_event "$log" SMOKE_TRANSLATION_STARTED
 gui_forbid_event "$log" 'SMOKE_INLINE confirm_names'

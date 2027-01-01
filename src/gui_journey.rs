@@ -273,13 +273,14 @@ impl Studio {
         #[cfg(not(test))]
         let _ = stage_name;
         let all_passed = self.journey == Journey::Done && self.final_ready();
+        let quick_export = self.can_quick_export(pending);
         let page = match self.journey {
             Journey::Home => self.journey_home(loading, cx),
             Journey::Ready => self.journey_ready(window.viewport_size().width / px(1.) < 1100., cx),
             Journey::Working if repairing => self.repair_summary(pending, cx),
             Journey::Working => self.journey_working(window, cx),
             Journey::Review => self.journey_review(cx),
-            Journey::Done => self.journey_done(all_passed, cx),
+            Journey::Done => self.journey_done(all_passed, quick_export, cx),
             Journey::Workbench => unreachable!(),
         };
         let saved = is_saved(
@@ -292,8 +293,10 @@ impl Studio {
             Journey::Ready if self.project.asr_track.is_some() => "下一步：校對、匯出或翻譯",
             Journey::Ready if self.project.video_path.is_some() => "下一步：翻譯字幕或改用音軌聽寫",
             Journey::Ready => "下一步：開始翻譯",
+            Journey::Review if quick_export => "可以一鍵存 SRT，也可先核對這些句子。",
             Journey::Review => "下一步：確認問題句",
             Journey::Done if saved => "字幕已存檔",
+            Journey::Done if quick_export => "可選看集中終審。",
             Journey::Done if all_passed => "下一步：正式匯出 SRT 或 ASS",
             Journey::Done if self.final_resume.is_some() => "下一步：繼續集中終審",
             Journey::Done if self.project.original_baseline.is_some() => "下一步：進入集中終審",
@@ -679,7 +682,31 @@ impl Studio {
             })
     }
 
-    fn journey_done(&mut self, all_passed: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn quick_export_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(rgb(0xad452a))
+            .text_color(rgb(0xffffff))
+            .font_weight(FontWeight::BOLD)
+            .px_2()
+            .py_1()
+            .child("一鍵存 SRT")
+            .on_click(cx.listener(|this, _, _, cx| this.quick_export(cx)))
+    }
+
+    fn journey_done(
+        &mut self,
+        all_passed: bool,
+        quick_export: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let resume = self
             .final_resume
             .as_ref()
@@ -702,6 +729,9 @@ impl Studio {
             self.revision,
             self.output_path.is_some(),
         );
+        let export_error = self.status.starts_with("未匯出")
+            || self.status.starts_with("操作失敗")
+            || self.status.starts_with("已取消");
 
         let label = self
             .output_path
@@ -715,11 +745,9 @@ impl Studio {
             .flex_col()
             .gap_3()
             .child(div().text_sm().text_color(rgb(0xad452a)).child(
-                if all_passed
-                    && (self.status.starts_with("未匯出")
-                        || self.status.starts_with("操作失敗")
-                        || self.status.starts_with("已取消"))
-                {
+                if let Some((6, label)) = self.flow.dialog {
+                    label.into()
+                } else if export_error {
                     self.status.clone()
                 } else {
                     "●  翻譯完成".into()
@@ -733,6 +761,8 @@ impl Studio {
                         "字幕已存檔！"
                     } else if all_passed {
                         "疑點都確認好了"
+                    } else if quick_export {
+                        "翻譯已完成"
                     } else if resume.is_some() {
                         "繼續核對譯文"
                     } else if self.project.original_baseline.is_some() {
@@ -745,6 +775,11 @@ impl Studio {
             )
             .child(div().text_sm().text_color(rgb(0x6b584e)).child(if saved {
                 format!("已儲存字幕{}，可開啟資料夾查看。", self.unconfirmed_note())
+            } else if quick_export {
+                format!(
+                    "字幕可直接存到{}，未確認的句子會保留目前譯文。",
+                    self.quick_export_location()
+                )
             } else if all_passed {
                 "可直接匯出 SRT 或 ASS。評讀與看片可自行選擇。".into()
             } else if resume.is_some() {
@@ -764,32 +799,38 @@ impl Studio {
                     .bg(rgb(0xfff4e8))
                     .p_3()
                     .flex()
-                    .flex_col()
-                    .child(div().font_weight(FontWeight::BOLD).child(label))
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(0x6b584e))
-                            .child(if all_passed {
-                                format!("共 {} 句　沒有未確認的句子", self.project.cues.len())
-                            } else if let Some(r) = resume {
-                                format!(
-                                    "共 {} 句　未確認 {} 句",
-                                    self.project.cues.len(),
-                                    r.pending
-                                )
-                            } else {
-                                format!("{} 句已翻譯", self.project.cues.len())
-                            }),
-                    ),
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::BOLD).child(label))
+                            .child(div().text_sm().text_color(rgb(0x6b584e)).child(
+                                if all_passed {
+                                    format!("共 {} 句　沒有未確認的句子", self.project.cues.len())
+                                } else if let Some(r) = resume {
+                                    format!(
+                                        "共 {} 句　未確認 {} 句",
+                                        self.project.cues.len(),
+                                        r.pending
+                                    )
+                                } else {
+                                    format!("{} 句已翻譯", self.project.cues.len())
+                                },
+                            )),
+                    )
+                    .when(quick_export, |card| {
+                        card.child(self.quick_export_button("journey_quick_export", cx))
+                    }),
             )
             .child(
                 div()
                     .id("journey_save")
                     .cursor_pointer()
                     .rounded_xl()
-                    .bg(rgb(0xad452a))
-                    .text_color(rgb(0xffffff))
+                    .bg(rgb(if quick_export { 0xffeee3 } else { 0xad452a }))
+                    .text_color(rgb(if quick_export { 0xad452a } else { 0xffffff }))
                     .text_center()
                     .font_weight(FontWeight::BOLD)
                     .py_3()
@@ -876,12 +917,14 @@ impl Studio {
                             .on_click(cx.listener(|this, _, _, cx| this.action("choose", cx))),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x6b584e))
-                    .child(self.status.clone()),
-            )
+            .when(!export_error, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6b584e))
+                        .child(self.status.clone()),
+                )
+            })
     }
 }
 

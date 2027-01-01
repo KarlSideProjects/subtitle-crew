@@ -239,6 +239,25 @@ impl WorkflowState {
 }
 
 impl Studio {
+    pub(super) fn can_quick_export(&self, pending: usize) -> bool {
+        !self.no_file
+            && self.project.original_baseline.is_some()
+            && !self.project.cues.is_empty()
+            && pending == 0
+            && !self.starting
+            && self.cancel.is_none()
+            && self.flow.dialog.is_none()
+            && self.quick_export_source().is_some()
+    }
+
+    pub(super) fn quick_export_location(&self) -> &'static str {
+        if self.progress_file.is_some() {
+            "進度檔旁"
+        } else {
+            "原檔旁"
+        }
+    }
+
     pub(super) fn workflow_state(&self, pending: usize, issues: usize) -> WorkflowState {
         let active = self.starting || self.cancel.is_some();
         if !active

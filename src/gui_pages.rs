@@ -777,6 +777,8 @@ impl Studio {
     }
 
     pub(super) fn journey_review(&mut self, cx: &mut Context<Self>) -> Div {
+        let (pending, _) = self.preview_cache.get(self.revision, &self.project.cues);
+        let quick_export = self.can_quick_export(pending);
         self.journey_quality();
         let report = &self
             .quality_report
@@ -844,6 +846,9 @@ impl Studio {
                     .font_weight(FontWeight::BOLD)
                     .child("有一句想請你看看"),
             )
+            .when(quick_export, |panel| {
+                panel.child(self.quick_export_button("journey_quick_export", cx))
+            })
             .child(
                 div()
                     .text_sm()

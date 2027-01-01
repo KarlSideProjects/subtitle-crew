@@ -22,6 +22,40 @@ gui_event_count() {
     [[ $status == 0 || $status == 1 ]] || { printf '讀取事件失敗：%s\n' "$1" >&2; return 1; }
     printf '%s\n' "$count"
 }
+# 只把指定句最後一次移交的失敗類型交給測試，專案內容留在本機。
+gui_replay_stage() {
+    python3 -I -B -c '
+import json, sys
+try:
+    cue = int(sys.argv[1])
+    rows = json.load(sys.stdin)["failure_diagnostics"]
+    last = next(row for row in reversed(rows) if row.get("cue_id") == cue)
+    if (cue > 0 and last.get("next_action") == "review_and_retry"
+            and last.get("reason") == "format"
+            and last.get("stage") in ("smart_screening", "smart_voting")):
+        print(last["stage"])
+        sys.exit(0)
+except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+    pass
+sys.exit("找不到可重播的分流或投票格式錯誤")
+' "$1"
+}
+# 只略過測試視窗的同步和縮放。組合指令或額外按鍵也要擋下。
+gui_record_input() {
+    local log=$1
+    shift
+    case "$*" in
+        "windowfocus $window key F12"|"windowsize $window 980 660 windowfocus $window key F12"|"windowsize $window 1200 760 windowfocus $window key F12") return ;;
+    esac
+    if [[ $* =~ ^mousemove\ --window\ [^[:space:]]+\ [0-9]+\ [0-9]+\ click\ 1$ ]]; then
+        echo click >> "$log"
+    else
+        echo input >> "$log"
+    fi
+}
+gui_one_click() {
+    gui_log_check "$1" && diff -u <(echo click) "$1"
+}
 # The synthetic repair has one failed first cue and two successful cues.
 gui_repair_requests() {
     local log=$1 mode=$2 expected

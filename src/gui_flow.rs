@@ -51,6 +51,7 @@ pub(super) struct Flow {
     pub failed: usize,
     pub stopped: bool,
     pub exported: Option<u64>,
+    pub(super) exported_pending: Option<(u64, usize)>,
     pub dialog: Option<(usize, &'static str)>,
     pub error: Option<String>,
     pub(super) message_open: bool,
@@ -202,6 +203,7 @@ impl Flow {
                 ..Relay::default()
             }),
             exported: self.exported,
+            exported_pending: self.exported_pending,
             review_restart_needed: self.review_restart_needed,
             repair_page: self.repair_page,
             ..Default::default()
@@ -424,11 +426,7 @@ pub(super) fn final_step_text(
         if all_passed {
             ("匯出副本", "SRT 或 ASS", "正式匯出 SRT 或 ASS")
         } else {
-            (
-                "終審與匯出",
-                "評讀、看片與匯出",
-                "集中終審，選好有疑點的句子就能正式匯出",
-            )
+            ("終審與匯出", "可選看終審", "集中終審可查看有疑點的句子")
         }
     } else {
         ("儲存", "另存新檔", "儲存字幕")
@@ -487,7 +485,7 @@ const ROUTE_DETAILS: [[&str; 4]; 7] = [
     ],
     [
         "目前這一版繁中字幕，以及新案的終審決定。",
-        "「正式匯出 SRT」保留原時間。按「字幕樣式與 ASS」可選顏色、位置和雙語，時間四捨五入到 0.01 秒。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
+        "「一鍵存 SRT」把繁中字幕存到原檔或進度檔旁，保留原時間。按「字幕樣式與 ASS」可選顏色、位置和雙語，時間四捨五入到 0.01 秒。繁中字形整理只套用在副本，保護「違背」不被誤轉成「違揹」；畫面字卡另外存。",
         "匯出時會核對時間軸和缺譯，並記下還有幾句未確認。若要保留稽核紀錄，可另做評讀與看片，舊進度沿用原本的另存方式。",
         "寫入成功後會顯示已正式匯出。想保留編輯紀錄，請另存進度。",
     ],
@@ -1049,6 +1047,10 @@ impl Studio {
                 .final_resume
                 .as_ref()
                 .is_some_and(|r| r.revision == self.revision);
+        let skipped_final = saved
+            && !checked_copy
+            && f.exported_pending
+                .is_some_and(|(revision, count)| revision == self.revision && count == 0);
         let stopping = self
             .cancel
             .as_ref()
@@ -1059,7 +1061,10 @@ impl Studio {
             new_case && !saved && !all_passed,
             active && f.reviewing,
         );
-        let live = if repairing {
+        let saving = f.dialog.is_some_and(|(station, _)| station == 6);
+        let live = if saving {
+            6
+        } else if repairing {
             2
         } else if loading || step <= 1 {
             0
@@ -1108,7 +1113,9 @@ impl Studio {
             "集中終審",
             "匯出副本",
         ];
-        let working = if loading && !stopping {
+        let working = if saving {
+            Some(6)
+        } else if loading && !stopping {
             Some(0)
         } else {
             f.last_station.filter(|&station| active && station == live)
@@ -1154,6 +1161,7 @@ impl Studio {
             };
             let skipped = loaded
                 && (((i == 4 || i == 5) && !new_case)
+                    || (i == 5 && skipped_final)
                     || (i == 1 && names_skipped)
                     || (i == 3 && route.review_off && !(active && f.reviewing)));
             let review_status = review_station_status(
@@ -1378,6 +1386,8 @@ impl Studio {
             "正在取消，進度會保留"
         } else if let Some(loading) = loading {
             loading.label
+        } else if let Some((6, label)) = f.dialog {
+            label
         } else if active {
             "正在處理"
         } else if f.stopped {
@@ -1646,9 +1656,13 @@ impl Studio {
             {
                 String::new()
             } else if live == 6 {
-                "下一步　另存字幕".into()
+                if self.can_quick_export(pending) {
+                    "下一步　一鍵存 SRT".into()
+                } else {
+                    "下一步　另存字幕".into()
+                }
             } else if live == 5 && !all_passed {
-                "選好就能匯出".into()
+                "集中終審可選看".into()
             } else {
                 next_station.map_or_else(String::new, |i| format!("下一站　{}", titles[i]))
             };
@@ -1968,8 +1982,16 @@ impl Studio {
             (2, format!("共 {pending} 句  →  開始翻譯"))
         } else if pending > 0 {
             (2, format!("還有 {pending} 句  →  繼續補翻"))
-        } else if all_passed && saved {
-            (5, "已正式匯出字幕".into())
+        } else if saved && p.original_baseline.is_some() {
+            (5, format!("已正式匯出字幕{}", self.unconfirmed_note()))
+        } else if self.can_quick_export(pending) {
+            (
+                5,
+                format!(
+                    "一鍵存 SRT 到{}，也可查看終審",
+                    self.quick_export_location()
+                ),
+            )
         } else if all_passed {
             (5, format!("下一步  →  {}", final_step.2))
         } else if issues > 0 {
@@ -2266,7 +2288,7 @@ mod tests {
         assert_eq!(final_step_text(true, false, false).0, "終審與匯出");
         assert!(final_step_text(true, false, false)
             .2
-            .contains("選好有疑點的句子"));
+            .contains("可查看有疑點的句子"));
         assert!(ROUTE_DETAILS[5][1].contains("沒有疑點的句子不用按"));
         assert!(ROUTE_DETAILS[5][1].contains("綠色是現在會匯出的譯文"));
         assert!(ROUTE_DETAILS[5][3].contains("註明句數"));
