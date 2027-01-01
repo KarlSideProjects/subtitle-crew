@@ -2190,8 +2190,11 @@ impl Studio {
                 }))))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .text_sm()
-                    .child(if let Some(i) = f.selected.filter(|i| *i >= 7) {
+                    .child(div().flex_1().min_w_0().child(if let Some(i) = f.selected.filter(|i| *i >= 7) {
                         let (label, done, count) = branches[i - 7];
                         if f.smart.total == 0 {
                             format!("{label} · 等待資料 · 並行上限 {}", p.settings.advanced.smart_concurrency)
@@ -2214,6 +2217,9 @@ impl Studio {
                         )
                     } else {
                         hint
+                    }))
+                    .when_some(self.translation_time.label(Instant::now()), |row, label| {
+                        row.child(div().flex_shrink_0().text_xs().text_color(rgb(0x6b584e)).child(label))
                     }),
             )
             .when(show_message && f.message_open, |panel| {

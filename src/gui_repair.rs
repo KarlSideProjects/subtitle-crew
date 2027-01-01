@@ -290,9 +290,7 @@ impl Studio {
                     )
                     .text_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(cancel) = &this.cancel {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
+                        this.cancel_job();
                         cx.notify();
                     })),
                     "cancel",

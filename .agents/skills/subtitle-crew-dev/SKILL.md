@@ -27,6 +27,8 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
   - 核對 SRT 雜湊和句子編號才採用信心資料。缺分、有分數句子的最低兩成（進位，排除 ≥ 0.9）和本機 Qwen4 的 1、2 級合併去重。型號、位址依 README，每批最多 10 句，逐句獨立判斷，禁止模型改寫。取消、回覆錯誤或模型不符時保留已驗證批次，只補未檢查且未人工確認的句子。
 - **無字幕影片**　依[音軌驗收](../../../docs/介面驗收.md#無字幕影片選音軌)查實際串流編號、延遲與取消。完全沒有內嵌字幕才自動列音軌，已讀文字字幕須主動選「改用音軌聽寫」。選軌後本機 Cohere Transcribe 2 自動處理到準備頁。從 `target/gui-runs/` 核對兩種視窗的擷取進度、耗時、預覽和下載的原文 SRT。數字只取程序回報，預覽不入日誌。失敗保留原專案，不可擅換第一軌或上傳影音。
 - **開檔、影片、片介、字庫、GPUI、進度**　讀[介面與字庫](references/介面與字庫.md)和 README「第一次操作」。準備頁和工作台的主按鈕直接翻譯，只有主動點「補充背景（選填）」才開片介。使用者未主動查詢，不得送出檔名。
+  - **補充背景**　核對[片介流程和驗收](references/介面與字庫.md#片名辨識片介與本機模型)。預設顯示內建初譯的資料匯流圖，分批範例與提示詞比較預設收合。對照 `src/film.rs` 的 `Film::context` 和 `src/engine.rs` 的 `translate_batch`，不可把示例當成實際請求。
+  - **翻譯總耗時**　以本次開檔為範圍。測停止、續跑、自動補翻、單獨審校和換檔。引導頁與工作台共用計時，完成後數字固定。勿用模型單次等待時間或整部影片長度代替。
 - **七站進度卡與角色接力**　先跑 `./scripts/check.sh --crew`，再讀[進度卡接線與回歸](references/介面與字庫.md#進度卡接線與回歸)。用同一份工作狀態驅動左右欄，保留七站與略過分支。把分層美術輸出成程式使用的圖集，實機影片留作驗收。測試要能抓出只有合照在動、進度卡角色停住的情形。
 - **小夥伴、分層 SVG、動畫原型與圖集**　先讀[小隊多動作驗收](references/介面與字庫.md#小隊多動作驗收)。全隊共用的新動作先用現行橘貓驗證，再擴充和複審全隊。分開回報原型、美術審查與正式介面接線結果。核對首屏時間、動作、透明邊界和提交漏圖。
 - **缺譯、續跑、跨片或片介比較**　讀[跨片對照](references/跨片對照.md)和 [智慧審校評分標準](../../../README.md#智慧審校評分標準)。
@@ -59,6 +61,8 @@ description: 開發、修改或驗收字幕小隊 subtitle-crew 時使用。涵�
 | 首頁讀檔與工站同步 | `src/gui_journey.rs#FileLoading` `src/gui_flow.rs#crew_sidebar` `scripts/gui-journey-smoke.sh` |
 | 七站狀態、角色與進度卡 | `src/gui_studio.rs#studio_display` → `src/gui_journey.rs#journey_render` → `src/gui_flow.rs#crew_sidebar`、`src/gui_flow.rs#relay_view` → `src/gui_cat.rs#relay_strip`、`src/gui_cat.rs#progress_card` |
 | 選軌與語音進度介面 | `src/gui_files.rs#audio_import_page` |
+| 補充背景與分批示例 | `src/gui_film.rs#film_editor_page` → `src/gui_film.rs#submit_film`，背景取自 `src/film.rs#context` 與 `src/model.rs#context_summary` |
+| 翻譯總耗時 | `src/main.rs#TranslationTime`、`src/main.rs#start_translation_clock`、`src/main.rs#cancel_job` |
 | 模型參數與請求 | `src/model.rs#ModelTuning` `src/provider.rs#complete_with_tuning` |
 | 本機模型按鈕與實機驗收 | `src/film.rs#local_model_at` `scripts/check-model-buttons.py` `scripts/test-local-model.sh` |
 | 模型設定介面與儲存 | `src/gui_settings.rs#model_controls` `src/gui_edit.rs#save_editor` |

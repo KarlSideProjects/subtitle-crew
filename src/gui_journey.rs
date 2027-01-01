@@ -503,6 +503,16 @@ impl Studio {
                                     )),
                             )
                             .child(div().id("journey_panel").w_full().child(page))
+                            .when(repairing || self.journey == Journey::Review, |panel| {
+                                panel.when_some(
+                                    self.translation_time.label(Instant::now()),
+                                    |panel, label| {
+                                        panel.child(
+                                            div().text_sm().text_color(rgb(0x6b584e)).child(label),
+                                        )
+                                    },
+                                )
+                            })
                             .children(self.recovery.warning.as_ref().map(|message| {
                                 div()
                                     .text_sm()
@@ -750,7 +760,9 @@ impl Studio {
                 } else if export_error {
                     self.status.clone()
                 } else {
-                    "●  翻譯完成".into()
+                    self.translation_time
+                        .label(Instant::now())
+                        .unwrap_or_else(|| "●  翻譯完成".into())
                 },
             ))
             .child(

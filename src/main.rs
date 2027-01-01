@@ -208,6 +208,49 @@ fn new_gui_project() -> Project {
 
 const LOCAL_MODEL_QUERY: &str = "查詢本機模型";
 
+#[derive(Default)]
+struct TranslationTime {
+    started: Option<Instant>,
+    total: Option<Duration>,
+    resume_review: bool,
+}
+
+enum JobPass {
+    Translation,
+    Review { continue_translation: bool },
+}
+
+impl TranslationTime {
+    fn start(&mut self, now: Instant) -> bool {
+        if self.started.is_some() {
+            return false;
+        }
+        self.total.get_or_insert(Duration::ZERO);
+        self.started = Some(now);
+        true
+    }
+
+    fn stop(&mut self, now: Instant) {
+        if let Some(start) = self.started.take() {
+            *self.total.get_or_insert(Duration::ZERO) += now.duration_since(start);
+        }
+    }
+
+    fn label(&self, now: Instant) -> Option<String> {
+        let elapsed = self.total?
+            + self
+                .started
+                .map_or(Duration::ZERO, |start| now.duration_since(start));
+        let seconds = elapsed.as_secs();
+        let time = match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+            (0, 0, s) => format!("{s} 秒"),
+            (0, m, s) => format!("{m} 分 {s} 秒"),
+            (h, m, s) => format!("{h} 小時 {m} 分 {s} 秒"),
+        };
+        Some(format!("翻譯總耗時（本次開檔） {time}"))
+    }
+}
+
 struct Studio {
     ass_panel: Option<gui_ass::Panel>,
     flow: Flow,
@@ -265,6 +308,7 @@ struct Studio {
     mode: Mode,
     job_mode: Option<Arc<Mutex<Mode>>>,
     cancel: Option<Arc<AtomicBool>>,
+    translation_time: TranslationTime,
     starting: bool,
     job_error: bool,
     suggestions: Vec<qa::ai::Suggestion>,
@@ -1274,8 +1318,45 @@ impl Studio {
         );
         self.start_job(local, review_only, cx);
     }
+
     fn start_job(&mut self, local: bool, review_only: bool, cx: &mut Context<Self>) {
-        self.start_job_excluding(local, review_only, vec![], None, false, cx);
+        let pass = if !review_only {
+            JobPass::Translation
+        } else {
+            JobPass::Review {
+                continue_translation: self.translation_time.resume_review,
+            }
+        };
+        self.start_job_excluding(local, pass, vec![], None, false, cx);
+    }
+
+    fn start_translation_clock(&mut self, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        if self.translation_time.start(started) {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let active = this
+                    .update(cx, |this, cx| {
+                        let active = this.translation_time.started == Some(started);
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn cancel_job(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            self.translation_time.stop(Instant::now());
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     fn repair_ready(&self) -> bool {
@@ -1290,13 +1371,18 @@ impl Studio {
     fn repair_retry(&mut self, only: Option<usize>, cx: &mut Context<Self>) {
         let ids = repair_targets(&self.project, only, self.repair_editor_target());
         if !ids.is_empty() {
-            self.start_job_excluding(false, false, vec![], Some(ids), false, cx);
+            self.start_job_excluding(false, JobPass::Translation, vec![], Some(ids), false, cx);
         }
     }
 
     fn repair_continue(&mut self, export: bool, cx: &mut Context<Self>) {
         if self.cancel.is_none() && !self.starting && self.repair_ready() {
-            self.start_full_review_with_export(false, export, cx);
+            self.start_full_review_with_export(
+                false,
+                export,
+                self.translation_time.total.is_some(),
+                cx,
+            );
         }
     }
 
@@ -1345,12 +1431,18 @@ impl Studio {
     fn start_job_excluding(
         &mut self,
         local: bool,
-        review_only: bool,
+        pass: JobPass,
         excluded_units: Vec<Vec<usize>>,
         repair_targets: Option<Vec<usize>>,
         export_after_review: bool,
         cx: &mut Context<Self>,
     ) {
+        let (review_only, measure_time) = match pass {
+            JobPass::Translation => (false, true),
+            JobPass::Review {
+                continue_translation,
+            } => (true, continue_translation),
+        };
         if review_only && !self.project.repair_ids.is_empty() && !self.repair_ready() {
             self.status = "補齊字幕後再繼續審校".into();
             cx.notify();
@@ -1555,6 +1647,7 @@ impl Studio {
                 let stop = preparation_cancel.clone();
                 this.update(cx, |this, cx| {
                     this.cancel = Some(stop.clone());
+                    this.start_translation_clock(cx);
                     this.flow.start_station(1);
                     this.flow.log("開始掃描全片名詞");
                     this.status = "正在整理全片名詞，完成後只要確認不確定的詞".into();
@@ -1662,10 +1755,12 @@ impl Studio {
                         this.flow.scan = 0;
                         this.flow.confirming = 0;
                         if this.revision != revision {
+                            this.translation_time.stop(Instant::now());
                             this.status = "專案已改變，請重新整理名詞".into();
                             return false;
                         }
                         if stopped {
+                            this.translation_time.stop(Instant::now());
                             this.project.glossary.found = prepared.glossary.found.clone();
                             this.project.glossary.scanned = prepared.glossary.scanned;
                             this.flow.log("掃描暫停");
@@ -1676,6 +1771,7 @@ impl Studio {
                         this.project.glossary = prepared.glossary.clone();
                         this.revision += 1;
                         if let Err(e) = outcome {
+                            this.translation_time.stop(Instant::now());
                             #[cfg(test)]
                             if smoke_endpoint().is_some() {
                                 eprintln!("SMOKE_GLOSSARY_ERROR {e}");
@@ -1690,6 +1786,7 @@ impl Studio {
                         if !prepared.glossary.pending.is_empty()
                             && this.project.original_baseline.is_none()
                         {
+                            this.translation_time.stop(Instant::now());
                             this.project.settings.advanced.terms =
                                 prepared.settings.advanced.terms.clone();
                             this.status = "確認名詞後繼續翻譯；取消會保留掃描進度".into();
@@ -1762,6 +1859,9 @@ impl Studio {
                 engine::start_translation(shared.clone(), config, mode)
             };
             this.update(cx, |this, cx| {
+                if measure_time {
+                    this.start_translation_clock(cx);
+                }
                 let resuming_repair = review_only && local_id.is_none() && !this.project.repair_ids.is_empty();
                 if resuming_repair {
                     this.begin_repair_review();
@@ -2151,6 +2251,9 @@ impl Studio {
                                 this.status = this.flow.error.clone().unwrap_or_default();
                             }
                             engine::TranslationEvent::Finished => {
+                                if measure_time {
+                                    this.translation_time.stop(Instant::now());
+                                }
                                 this.recovery.invalidate();
                                 let mut export = false;
                                 if let Ok(result) = shared.lock() {
@@ -2333,10 +2436,13 @@ impl Studio {
                                     && left == 0
                                     && (this.flow.review_restart_needed
                                         || this.project.review_session.needs_resume);
+                                this.translation_time.resume_review = measure_time
+                                    && left == 0
+                                    && (restart_review || this.review_incomplete());
                                 if restart_review {
                                     this.start_job_excluding(
                                         false,
-                                        true,
+                                        JobPass::Review { continue_translation: measure_time },
                                         reviewed_semantic_units.clone(),
                                         None,
                                         false,
@@ -3613,6 +3719,7 @@ impl Studio {
                                     eprintln!("SMOKE_VIDEO_TRACK {index}");
                                 }
                                 this.flow = Flow::default();
+                                this.translation_time = TranslationTime::default();
                                 this.restore_repair();
                                 this.inline_editor = None;
                                 this.flow.log(format!(
@@ -4424,7 +4531,7 @@ impl Studio {
                                 .child(if id == "start_main" { start_label.clone() } else { label.to_string() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if id == "start_main" {
-                                        if let Some(cancel) = &this.cancel { cancel.store(true, Ordering::Relaxed); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start_from_source(cx); }
+                                        if this.cancel.is_some() { this.cancel_job(); this.status = "正在取消，已完成的字幕會保留".into(); cx.notify(); } else if !this.starting { this.start_from_source(cx); }
                                     } else {
                                         this.action(id, cx);
                                     }
@@ -5543,6 +5650,7 @@ fn main() {
                         mode: initial_mode,
                         job_mode: None,
                         cancel: None,
+                        translation_time: TranslationTime::default(),
                         starting: false,
                         job_error: false,
                         suggestions: Vec::new(),
@@ -5660,6 +5768,38 @@ fn main() {
 mod gui_tests {
     use super::*;
     use subtitle_crew::model::Cue;
+
+    #[test]
+    fn translation_time_accumulates_active_segments_and_resets_for_new_file() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut time = TranslationTime::default();
+        assert_eq!(time.label(now), None);
+        assert!(time.start(now));
+        assert_eq!(
+            time.label(at(0)).as_deref(),
+            Some("翻譯總耗時（本次開檔） 0 秒")
+        );
+        assert!(!time.start(at(1_000)));
+        time.stop(at(1_900));
+        time.stop(at(10_000));
+        assert_eq!(
+            time.label(at(20_000)).as_deref(),
+            Some("翻譯總耗時（本次開檔） 1 秒")
+        );
+        assert!(time.start(at(20_000)));
+        assert_eq!(
+            time.label(at(20_100)).as_deref(),
+            Some("翻譯總耗時（本次開檔） 2 秒")
+        );
+        time.stop(at(3_679_100));
+        assert_eq!(
+            time.label(at(4_000_000)).as_deref(),
+            Some("翻譯總耗時（本次開檔） 1 小時 1 分 1 秒")
+        );
+        time = TranslationTime::default();
+        assert_eq!(time.label(at(4_000_000)), None);
+    }
 
     #[test]
     fn close_button_is_only_drawn_without_linux_system_decorations() {

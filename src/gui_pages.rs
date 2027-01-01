@@ -551,6 +551,7 @@ impl Studio {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_1()
                     .child(div().text_sm().text_color(rgb(0x6b584e)).child(
                         if retry_review
                             && super::gui_journey::failed_review_groups(&self.project) > 0
@@ -563,6 +564,9 @@ impl Studio {
                             display.count
                         },
                     ))
+                    .when_some(self.translation_time.label(Instant::now()), |row, label| {
+                        row.child(div().text_xs().text_color(rgb(0x6b584e)).child(label))
+                    })
                     .when_some(percent, |row, value| {
                         row.child(
                             div()
@@ -636,9 +640,7 @@ impl Studio {
                             },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(cancel) = &this.cancel {
-                                cancel.store(true, Ordering::Relaxed);
-                            }
+                            this.cancel_job();
                             cx.notify();
                         })),
                     "cancel",
@@ -659,7 +661,12 @@ impl Studio {
                             if pending > 0 {
                                 this.start(false, cx);
                             } else {
-                                this.start_full_review(false, cx);
+                                this.start_full_review_with_export(
+                                    false,
+                                    false,
+                                    this.translation_time.resume_review,
+                                    cx,
+                                );
                             }
                             cx.notify();
                         }),
@@ -1071,7 +1078,11 @@ mod tests {
                 9,
                 true,
                 rect(100., 104.),
-                vec![(10, rect(167., 32.)), (8, rect(95., 32.)), (9, rect(131., 32.))],
+                vec![
+                    (10, rect(167., 32.)),
+                    (8, rect(95., 32.)),
+                    (9, rect(131., 32.))
+                ],
             ),
             "PREVIEW_SMOKE layout 9 1 20 100 300 104 8:20:95:300:32 9:20:131:300:32 10:20:167:300:32"
         );

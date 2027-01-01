@@ -28,6 +28,19 @@ if [[ ${1:-} == --inside ]]; then
         gui_probe_wait "$1" "${2:-1}" "$((SECONDS + 30))"
         gui_sync
     }
+    background_click() {
+        xdotool mousemove --window "$window" "$1" "$2" click 1
+        wait_event "$3" "${4:-1}"
+    }
+    background_capture() {
+        ffmpeg -y -loglevel error -f x11grab -video_size "$1" -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/background-$2.png"
+    }
+    background_lookup() {
+        background_click 1010 50 'SMOKE_BACKGROUND_SOURCE web' "$1"
+        xdotool type --clearmodifiers 'Moonlight Station 2025'
+        xdotool key ctrl+Return
+        wait_event SMOKE_BACKGROUND_LOOKUP "$2"
+    }
     # Hold the model as soon as work starts, so it cannot finish before the cancel click.
     hold_translation() {
         gui_probe_wait SMOKE_TRANSLATION_STARTED "$1" "$((SECONDS + 30))"
@@ -74,7 +87,7 @@ if [[ ${1:-} == --inside ]]; then
     touch "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input'
-    xdotool windowfocus "$window" key ctrl+Return
+    background_lookup 1 1
     hold_translation 2
     wait_event SMOKE_NO_FILM
     gui_forbid_event "$SMOKE_LOG/app.log" 'SMOKE_INLINE confirm_names'
@@ -83,13 +96,49 @@ if [[ ${1:-} == --inside ]]; then
     rm "$SUBTRANS_SMOKE_AMBIGUOUS"
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 2
+    background_capture 1200x760 a
+    gui_resize 980 660
+    background_capture 980x660 a-small
+    gui_resize 1200 760
+    background_click 252 423 'SMOKE_BACKGROUND_B 0'
+    background_click 930 480 'SMOKE_BACKGROUND_B 1'
+    gui_resize 980 660
+    background_click 893 480 'SMOKE_BACKGROUND_B 2'
+    # 小視窗捲正文，底部操作列保持可見。
+    gui_sync mousemove --window "$window" 350 500 click 5
+    background_capture 980x660 b-small
+    gui_sync mousemove --window "$window" 350 500 click 4
+    gui_resize 1200 760
+    background_capture 1200x760 b
+    background_click 252 423 'SMOKE_BACKGROUND_B closed'
+    background_click 715 423 'SMOKE_BACKGROUND_C 0'
+    gui_resize 980 660
+    background_click 320 485 'SMOKE_BACKGROUND_C 1'
+    gui_sync mousemove --window "$window" 350 500 click 5 click 5
+    background_capture 980x660 c-small
+    gui_sync mousemove --window "$window" 350 500 click 4 click 4
+    gui_resize 1200 760
+    background_capture 1200x760 c
+    background_click 715 423 'SMOKE_BACKGROUND_C closed'
+    background_click 1010 50 'SMOKE_BACKGROUND_SOURCE web' 2
+    background_click 905 50 'SMOKE_BACKGROUND_SOURCE own'
+    gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_READY
+    xdotool type --clearmodifiers 'The night guard checks the last train before leaving the station.'
+    xdotool key ctrl+Return
+    wait_event SMOKE_FILM_READY
     xdotool windowfocus "$window" key Escape
     gui_sync
+    [[ $(gui_event_count "$SMOKE_LOG/app.log" SMOKE_BACKGROUND_LOOKUP) == 1 ]]
+    [[ $(gui_event_count "$SMOKE_LOG/app.log" SMOKE_TRANSLATION_STARTED) == 2 ]]
     gui_forbid_event "$SMOKE_LOG/app.log" SMOKE_FILM_APPLIED
     xdotool mousemove --window "$window" 810 285 click 1
     wait_event 'SMOKE_INLINE film_input' 3
-    xdotool windowfocus "$window" key ctrl+Return
-    wait_event SMOKE_FILM_READY
+    xdotool windowfocus "$window" key Escape
+    gui_sync
+    xdotool mousemove --window "$window" 810 285 click 1
+    wait_event 'SMOKE_INLINE film_input' 4
+    background_lookup 3 2
+    wait_event SMOKE_FILM_READY 2
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film.png"
     gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/film-small.png"

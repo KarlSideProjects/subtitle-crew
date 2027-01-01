@@ -69,16 +69,29 @@ pub struct Editor {
     kind: &'static str,
     pub(super) repair_target: Option<(usize, u64)>,
     pub first: gpui::Entity<gui_input::TextInput>,
-    second: Option<gpui::Entity<gui_input::TextInput>>,
+    pub(super) second: Option<gpui::Entity<gui_input::TextInput>>,
     revision: u64,
     preview: Option<Vec<BatchChange>>,
     model_picker: Option<ModelPicker>,
     pub needs_focus: bool,
     pub(super) tuning: Option<ModelTuning>,
     tuning_open: bool,
+    pub(super) background: Option<gui_film::BackgroundGuide>,
 }
 
 impl Editor {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.first.read(cx).composing()
+            || self
+                .second
+                .as_ref()
+                .is_some_and(|input| input.read(cx).composing())
+            || self
+                .background
+                .as_ref()
+                .is_some_and(|guide| guide.title.read(cx).composing())
+    }
+
     fn model_query_matches(
         &self,
         url: &gpui::Entity<gui_input::TextInput>,
@@ -172,7 +185,7 @@ impl Studio {
                 }
             },
             "final_reason" => (String::new(), None, true),
-            "film_input" => (String::new(), Some(String::new()), false),
+            "film_input" => (String::new(), Some(String::new()), true),
             "glossary_details" => (gui_glossary::details(&self.project), None, true),
             "edit_names" => (gui_glossary::names_text(&self.project), None, true),
             "confirm_names" | "confirm_glossary" => {
@@ -212,6 +225,10 @@ impl Studio {
             let input = gui_input::TextInput::new(first, multiline, cx);
             if kind == "settings" {
                 input.with_placeholder("例如 http://127.0.0.1:8080")
+            } else if kind == "film_input" {
+                input
+                    .with_placeholder("簡單寫下角色、故事發生在哪裡，或他們正在做什麼")
+                    .with_height(px(56.))
             } else if repair_target.is_some() {
                 input
                     .with_placeholder("在這裡輸入譯文")
@@ -222,9 +239,11 @@ impl Studio {
         });
         let second = second.map(|value| {
             cx.new(|cx| {
-                let input = gui_input::TextInput::new(value, kind == "film_input", cx);
+                let input = gui_input::TextInput::new(value, false, cx);
                 if kind == "settings" {
                     input.with_placeholder("例如 qwen2.5:7b")
+                } else if kind == "film_input" {
+                    input.with_placeholder("輸入片名和年份，或貼上英文維基百科或 TMDB 的影片連結")
                 } else {
                     input
                 }
@@ -252,6 +271,7 @@ impl Studio {
             tuning_open: false,
             model_picker,
             needs_focus: true,
+            background: (kind == "film_input").then(|| gui_film::BackgroundGuide::new(cx)),
         });
         if kind == "settings" {
             self.query_model_list(ModelRequest::Automatic, cx);
@@ -431,29 +451,32 @@ impl Studio {
         })
     }
 
-    pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn editor_ready(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(editor) = self.inline_editor.as_ref() else {
-            return;
+            return false;
         };
-        let repair_target = editor.repair_target;
         if self.starting
-            || (repair_target.is_none()
+            || (editor.repair_target.is_none()
                 && (editor.revision != self.revision || self.cancel.is_some()))
         {
             self.status = "資料已變更，請重新開啟表單".into();
             cx.notify();
-            return;
+            return false;
         }
-        if editor.first.read(cx).composing()
-            || editor
-                .second
-                .as_ref()
-                .is_some_and(|input| input.read(cx).composing())
-        {
+        if editor.composing(cx) {
             self.status = "請先完成輸入法選字".into();
             cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.editor_ready(cx) {
             return;
         }
+        let editor = self.inline_editor.as_ref().unwrap();
+        let repair_target = editor.repair_target;
         let kind = editor.kind;
         let first = editor.first.read(cx).value();
         let second = editor
@@ -495,9 +518,13 @@ impl Studio {
             cx.notify();
             return;
         }
-        if kind == "film_input" {
-            self.inline_editor = None;
-            self.start_film(first, second, cx);
+        if let Some(guide) = &editor.background {
+            let title = if guide.web {
+                second
+            } else {
+                guide.title.read(cx).value()
+            };
+            self.submit_film(guide.web, first, title, cx);
             return;
         }
         if kind == "batch" && editor.preview.is_none() {
@@ -646,6 +673,9 @@ impl Studio {
 
     pub fn editor_page(&self, cx: &mut Context<Self>) -> Div {
         let editor = self.inline_editor.as_ref().unwrap();
+        if let Some(guide) = &editor.background {
+            return self.film_editor_page(editor, guide, cx);
+        }
         let final_edit = editor.kind == "edit" && self.final_review.is_some();
         let title = match editor.kind {
             "edit" => "編輯這句譯文",
@@ -655,7 +685,6 @@ impl Studio {
             "advanced" => "進階設定",
             "edit_names" => "編輯字庫",
             "confirm_names" | "confirm_glossary" => "確認不確定的名詞",
-            "film_input" => "補充背景",
             "glossary_details" => "待確認的名字",
             _ => "設定模型",
         };
@@ -668,8 +697,6 @@ impl Studio {
             "採用並繼續翻譯".into()
         } else if editor.kind == "confirm_glossary" {
             "採用並核對".into()
-        } else if editor.kind == "film_input" {
-            "提供劇情或上網查詢".into()
         } else if let Some(changes) = preview {
             format!("套用 {} 處", changes.len())
         } else if editor.kind == "batch" {
@@ -689,10 +716,7 @@ impl Studio {
             .gap_3()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.inline_editor.as_ref().is_some_and(|editor| {
-                        editor.first.read(cx).composing()
-                            || editor.second.as_ref().is_some_and(|input| input.read(cx).composing())
-                    }) { return; }
+                    if this.inline_editor.as_ref().is_some_and(|editor| editor.composing(cx)) { return; }
                     this.inline_editor = None;
                     cx.notify();
                 } else if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
@@ -784,11 +808,6 @@ impl Studio {
                                     )
                                 },
                             )
-                            .when(editor.kind == "film_input", |d| {
-                                d.child("片名或影片連結（選填）")
-                                    .child(div().text_sm().child("填寫劇情介紹時不會查詢網站。"))
-                                    .child(div().text_sm().child("確認片介後開始翻譯。找不到可靠的片介時，會直接開始翻譯。"))
-                            })
                             .when(editor.kind == "batch" && preview.is_none(), |d| {
                                 d.child("尋找文字")
                             })
@@ -816,8 +835,6 @@ impl Studio {
                                             self.settings_help("model_name", "模型名稱", "從下方清單選擇，或手動輸入服務顯示的完整名稱，例如 qwen2.5:7b。", cx).into_any_element()
                                         } else if editor.kind == "batch" {
                                             div().child("取代為").into_any_element()
-                                        } else if editor.kind == "film_input" {
-                                            div().child("劇情介紹（選填，最多 1500 字）").into_any_element()
                                         } else {
                                             div().child("模型名稱").into_any_element()
                                         })

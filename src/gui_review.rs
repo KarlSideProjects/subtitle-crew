@@ -62,13 +62,14 @@ fn finish_review_session(
 
 impl Studio {
     pub(crate) fn start_full_review(&mut self, selected_only: bool, cx: &mut Context<Self>) {
-        self.start_full_review_with_export(selected_only, false, cx);
+        self.start_full_review_with_export(selected_only, false, false, cx);
     }
 
     pub(super) fn start_full_review_with_export(
         &mut self,
         selected_only: bool,
         export_after_review: bool,
+        measure_time: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.project.repair_ids.is_empty() && (selected_only || !self.repair_ready()) {
@@ -77,7 +78,10 @@ impl Studio {
             return;
         }
         if self.project.settings.advanced.review_v11 && !selected_only {
-            self.start_job_excluding(false, true, vec![], None, export_after_review, cx);
+            let pass = JobPass::Review {
+                continue_translation: measure_time,
+            };
+            self.start_job_excluding(false, pass, vec![], None, export_after_review, cx);
             return;
         }
         if self.cancel.is_some() || self.starting {
@@ -380,6 +384,9 @@ review_v7"
                 let _ = tx.send(ReviewEvent::Usage(usage));
             });
             this.update(cx, |this, cx| {
+                if measure_time {
+                    this.start_translation_clock(cx);
+                }
                 this.cancel = Some(cancel.clone());
                 if !selected_only {
                     this.begin_repair_review();
@@ -524,6 +531,9 @@ review_v7"
                 }
                 if finished {
                     this.update(cx, |this, cx| {
+                        if measure_time {
+                            this.translation_time.stop(Instant::now());
+                        }
                         let cancelled = cancel.load(Ordering::Relaxed);
                         let export = this
                             .cancel
@@ -552,6 +562,9 @@ review_v7"
                             succeeded,
                             &retried_ids,
                         );
+                        if !selected_only {
+                            this.translation_time.resume_review = measure_time && !succeeded;
+                        }
                         this.revision += 1;
                         if !this.job_error {
                             this.status = if cancelled {
