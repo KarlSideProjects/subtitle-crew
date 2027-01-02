@@ -419,9 +419,11 @@ impl Studio {
                         .when_some(self.preview_frame.clone(), |preview, frame| {
                             preview.child(
                                 gpui::img(frame)
-                                    .w_full()
+                                    .mx_auto()
+                                    .max_w_full()
                                     .h(px(70.))
-                                    .object_fit(gpui::ObjectFit::Cover),
+                                    .max_h(px(70.))
+                                    .object_fit(gpui::ObjectFit::Contain),
                             )
                         })
                         .when(!from_audio && self.preview_frame.is_none(), |preview| {

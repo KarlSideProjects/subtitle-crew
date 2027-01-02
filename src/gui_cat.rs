@@ -42,7 +42,7 @@ fn frame_position(index: usize) -> (f32, f32) {
     )
 }
 
-pub(super) fn cat_scene(step: usize, running: bool) -> Div {
+pub(super) fn cat_scene(step: usize, running: bool, width: f32) -> Div {
     static STARTS: OnceLock<Arc<Image>> = OnceLock::new();
     let starts = STARTS.get_or_init(|| {
         let bytes = include_bytes!("../assets/crew/scene-starts.png");
@@ -60,8 +60,9 @@ pub(super) fn cat_scene(step: usize, running: bool) -> Div {
     };
     div()
         .relative()
-        .w_full()
-        .h_full()
+        .w(px(width))
+        .h(px(width * 2. / 3.))
+        .flex_shrink_0()
         .overflow_hidden()
         // Keep the current highlight visible while GPUI decodes a new opaque sheet.
         .child(
@@ -183,7 +184,11 @@ pub(super) fn station_character(station: usize, size: Pixels, motion: Motion) ->
         .w(relative(STATION_COLUMNS as f32))
         .h(relative((2 * ACTIONS.len()) as f32))
         .object_fit(ObjectFit::Fill);
-    let slot = div().relative().size(size).overflow_hidden();
+    let slot = div()
+        .relative()
+        .size(size)
+        .flex_shrink_0()
+        .overflow_hidden();
     let clip = || Animation::new(STATION_DURATION).with_steps(STATION_FRAMES);
     let (action, id, clips) = match motion {
         Motion::Still => return slot.child(frame),

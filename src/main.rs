@@ -946,6 +946,9 @@ fn short_title(text: &str) -> String {
     }
 }
 
+// GPUI displays square pixels, so bake the video's display ratio into the PNG.
+const PREVIEW_SCALE: &str = "scale='round(960*min(1,dar))':'round(960*min(1,1/dar))',setsar=1";
+
 fn video_title(path: &Path, track: &video::Track) -> String {
     format!(
         "{} · 軌 {}：{}",
@@ -3197,7 +3200,7 @@ impl Studio {
                                     "-frames:v",
                                     "1",
                                     "-vf",
-                                    "scale=960:-2",
+                                    PREVIEW_SCALE,
                                     "-f",
                                     "image2pipe",
                                     "-vcodec",
@@ -5836,6 +5839,42 @@ mod gui_tests {
             needs_window_close_button(gpui::Decorations::Server, true),
             cfg!(target_os = "linux")
         );
+    }
+
+    #[test]
+    fn video_preview_preserves_display_ratio() {
+        for (source, size) in [
+            ("color=s=720x576,setsar=64/45", (960, 540)),
+            ("color=s=180x320", (540, 960)),
+        ] {
+            let frame = dependencies::command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-vf",
+                    PREVIEW_SCALE,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                frame.status.success(),
+                "{}",
+                String::from_utf8_lossy(&frame.stderr)
+            );
+            let png = image::load_from_memory(&frame.stdout).unwrap();
+            assert_eq!((png.width(), png.height()), size);
+        }
     }
 
     #[test]

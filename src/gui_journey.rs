@@ -207,11 +207,6 @@ impl Studio {
         let scene_width = (window.viewport_size().width / px(1.) - 48.) * 0.34 - 32.;
         let compact_scene = (self.journey == Journey::Ready && self.video_source.is_some())
             || (self.journey == Journey::Home && self.recovery.pending.is_some());
-        let scene_height = if compact_scene {
-            90.
-        } else {
-            scene_width * 2. / 3.
-        };
         let image_width = if compact_scene { 135. } else { scene_width };
         if matches!(
             self.journey,
@@ -504,17 +499,13 @@ impl Studio {
                             .gap_3()
                             .when(!saved, |panel| {
                                 panel.child(
-                                    div()
-                                        .w(px(image_width))
-                                        .h(px(scene_height))
-                                        .when(compact_scene, |scene| scene.mx_auto())
-                                        .flex_shrink_0()
-                                        .rounded_xl()
-                                        .overflow_hidden()
-                                        .child(crate::gui_cat::cat_scene(
-                                            step,
-                                            active || loading.is_some(),
-                                        )),
+                                    crate::gui_cat::cat_scene(
+                                        step,
+                                        active || loading.is_some(),
+                                        image_width,
+                                    )
+                                    .when(compact_scene, |scene| scene.mx_auto())
+                                    .rounded_xl(),
                                 )
                             })
                             .child(div().id("journey_panel").w_full().child(page))

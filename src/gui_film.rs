@@ -926,11 +926,9 @@ impl Studio {
                     })
                     .when(candidate.is_none(), |v| {
                         v.child(
-                            div()
-                                .h(px(180.))
-                                .overflow_hidden()
-                                .rounded_lg()
-                                .child(crate::gui_cat::cat_scene(1, true)),
+                            crate::gui_cat::cat_scene(1, true, 360.)
+                                .mx_auto()
+                                .rounded_lg(),
                         )
                         .child("查詢只使用你提供的片名、年份和季集。")
                     })

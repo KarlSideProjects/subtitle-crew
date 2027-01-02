@@ -69,6 +69,7 @@
     .crew-member:hover:not(:disabled) { border-color: var(--accent); }
 
     .viewer {
+      padding: 8px;
       overflow: hidden;
       border: 1px solid var(--edge);
       border-radius: 24px;
@@ -76,14 +77,19 @@
       box-shadow: 0 12px 32px #542b1710;
     }
     .previews {
+      gap: 8px;
+      margin-bottom: 8px;
       display: grid;
       grid-template-columns: minmax(0, 1fr) clamp(216px, 26%, 268px);
     }
     .stage {
+      border-radius: 16px;
       position: relative;
       isolation: isolate;
       display: grid;
-      place-items: center;
+      grid-template-rows: auto minmax(0, 1fr);
+      padding: 16px 19px 8px;
+      gap: 8px;
       height: clamp(260px, 43vh, 345px);
       overflow: hidden;
       background:
@@ -111,9 +117,14 @@
       box-shadow: 0 0 0 16px #faf0dc5c;
       content: "";
     }
-    .stage-label { position: absolute; top: 16px; right: 19px; left: 19px; }
+    .stage-label { grid-row: 1; }
     .stage-label p { margin-top: 2px; color: var(--muted); font-size: .8rem; }
-    .hero-art { width: min(100%, clamp(300px, 53vh, 420px)); aspect-ratio: 1; transform: translateY(-7%); }
+    .hero-art { min-height: 0; }
+    @media (min-width: 851px) {
+      .stage { grid-template: minmax(0, 1fr) / 25% minmax(0, 1fr); }
+      .stage-label { grid-column: 1; }
+      .stage::after { left: 63%; }
+    }
 
     .actual { padding: 16px; border-left: 1px solid var(--edge); }
     .samples { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
@@ -164,7 +175,7 @@
       padding: 11px 15px;
       border-top: 1px solid var(--edge);
     }
-    .transport, .timeline, .sequence { display: flex; align-items: center; gap: 6px; }
+    .transport, .timeline, .sequence { display: flex; align-items: center; gap: 8px; }
     .transport button {
       min-width: 40px;
       min-height: 40px;
@@ -220,16 +231,15 @@
     }
     @media (max-width: 580px) {
       .heading { flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-      .crew { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+      .crew { grid-template-columns: repeat(4, minmax(0, 1fr)); }
       .crew-member { padding-inline: 6px; }
       .previews { grid-template-columns: 1fr; }
-      .stage { grid-template: minmax(0, 1fr) / minmax(0, 1fr); height: 275px; }
-      .hero-art { width: min(100%, 296px); transform: translateY(9%); }
+      .stage { height: 275px; }
       .actual { padding: 12px; border-left: 0; border-top: 1px solid var(--edge); }
       .samples { grid-template-columns: .85fr .85fr 1.3fr; margin-top: 8px; }
       .station { grid-column: auto; margin: 0; padding: 0; border: 0; }
       .station .patch { min-height: 62px; }
-      .controls { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; padding: 8px 12px; }
+      .controls { grid-template-columns: minmax(0, 1fr) auto; row-gap: 8px; padding: 8px 12px; }
       .timeline { grid-column: 1 / -1; grid-row: 2; }
       .actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
       .thumbnail { height: 49px; }

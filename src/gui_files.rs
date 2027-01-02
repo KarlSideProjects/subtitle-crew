@@ -417,9 +417,7 @@ impl Studio {
                             .p_5()
                             .rounded_lg()
                             .bg(rgb(0xfffdf9))
-                            .child(div().w(px(168.)).h(px(112.)).flex_shrink_0().child(
-                                gui_cat::cat_scene(1, running)
-                            ))
+                            .child(gui_cat::cat_scene(1, running, 168.))
                             .child(
                                 div()
                                     .flex_1()
