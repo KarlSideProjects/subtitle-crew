@@ -6,6 +6,9 @@ mod download;
 mod inspect;
 #[path = "gui_methods.rs"]
 mod methods;
+#[cfg(test)]
+#[path = "gui_flow/random_state.rs"]
+mod random_state;
 
 use super::*;
 use gui_cat::{Action, Motion};

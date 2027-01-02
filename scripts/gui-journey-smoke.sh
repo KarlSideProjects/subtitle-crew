@@ -421,6 +421,46 @@ if [[ ! ${SUBTRANS_JOURNEY_LEGACY:-} ]]; then
     wait_event 'SMOKE_INSPECT_FILTER model'
     xdotool mousemove --window "$window" 480 110 click 1
     wait_event 'SMOKE_INSPECT Route'
+    # 只點瀏覽區。每次切換分頁都回到路線，確保下一個工站可見。
+    seed=${GUI_CLICK_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
+    [[ $seed =~ ^[0-9]+$ ]]
+    plan="$SMOKE_LOG/random-clicks.txt"
+    python3 - "$seed" > "$plan" <<'PYTHON'
+import random
+import sys
+
+rng = random.Random(int(sys.argv[1]))
+for width, left, right in [(980, 374, 939), (1200, 449, 1159)]:
+    actions = [*range(7), "Cues", "Batches"]
+    rng.shuffle(actions)
+    for action in actions:
+        if isinstance(action, int):
+            x = left + (2 * action + 1) * (right - left) // 14
+            print(width, x + rng.randint(-10, 10), rng.randint(185, 198), "SMOKE_STATION", action + 1)
+        else:
+            for tab in [action, "Route"]:
+                x = left + {"Route": 38, "Cues": 114, "Batches": 190}[tab]
+                print(width, x + rng.randint(-12, 12), rng.randint(105, 114), "SMOKE_INSPECT", tab)
+PYTHON
+    log="$SMOKE_LOG/journey.log"
+    first=$(( $(wc -l < "$log") + 1 ))
+    size=1200
+    while read -r width x y event; do
+        if [[ $width != "$size" ]]; then
+            if [[ $width == 980 ]]; then gui_resize 980 660; else gui_resize 1200 760; fi
+            size=$width
+        fi
+        echo "GUI_CLICK_SEED=$seed width=$width x=$x y=$y $event" >&2
+        before=$(gui_event_count "$log" "$event")
+        gui_sync mousemove --window "$window" "$x" "$y" click 1
+        [[ $(gui_event_count "$log" "$event") == $((before + 1)) ]]
+    done < "$plan"
+    tail -n "+$first" "$log" > "$SMOKE_LOG/random-clicks.log"
+    for forbidden in SMOKE_FILE_LOADED SMOKE_TRANSLATION_STARTED SMOKE_FINAL_REVIEW SMOKE_PASSED_EXPORT; do
+        gui_forbid_event "$SMOKE_LOG/random-clicks.log" "$forbidden"
+    done
+    xdotool mousemove --window "$window" 1103 292 click 1
+    wait_event 'SMOKE_STATION live' 2
 fi
 python3 assets/cat/check_capture.py \
     "$SMOKE_LOG/journey-home.png" "$SMOKE_LOG/journey-home-small.png" \

@@ -535,6 +535,15 @@ fn write_new(path: &str, data: impl AsRef<[u8]>) -> Result<(), String> {
     recovery::write_output(Path::new(path), data.as_ref())
 }
 
+fn project_result_current(action: &str, started: u64, current: u64, busy: bool) -> bool {
+    started == current
+        && !(busy
+            && matches!(
+                action,
+                "video" | "track" | "series_in" | "glossary" | "edit_names"
+            ))
+}
+
 fn project_changed(project: &Project, saved: Option<&str>) -> bool {
     serde_json::to_string(project).ok().as_deref() != saved
 }
@@ -3682,11 +3691,12 @@ impl Studio {
                 } else if let Some(result) = result {
                     match result {
                         Ok((Some(project), message))
-                            if this.revision == revision
-                                && !(matches!(
-                                    action,
-                                    "video" | "track" | "series_in" | "glossary" | "edit_names"
-                                ) && (this.cancel.is_some() || this.starting)) =>
+                            if project_result_current(
+                                action,
+                                revision,
+                                this.revision,
+                                this.cancel.is_some() || this.starting,
+                            ) =>
                         {
                             #[cfg(test)]
                             {

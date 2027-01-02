@@ -158,11 +158,88 @@ if [[ ${1:-} == --inside ]]; then
     wait_event "SMOKE_SMART_OUTCOME 1 1 0"
     wait_event SMOKE_TRANSLATION_FINISHED 4
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/translated.png"
+    # 只在合成影片的工作台改資料，每次重寫同一份測試進度並讀回。
+    seed=$GUI_CLICK_SEED
+    python3 - "$seed" > "$SMOKE_LOG/random-edits.txt" <<'PY'
+import random, sys
+rng = random.Random(int(sys.argv[1]))
+actions = ["delete", "overwrite", "settings"]
+rng.shuffle(actions)
+for action in actions:
+    print(action, rng.randrange(21, 91))
+PY
+    save_snapshot() {
+        local saved
+        saved=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_SAVED save')
+        xdotool mousemove --window "$window" 775 50 click 1
+        wait_event 'SMOKE_SAVED save' "$((saved + 1))"
+        if [[ $# == 0 ]]; then return; fi
+        python3 - "$SMOKE_TMP" "$action" "$value" "$1" <<'PY'
+import json, pathlib, sys
+root, action, value, key = sys.argv[1:]
+def read(name):
+    with (pathlib.Path(root) / name).open() as f:
+        return json.load(f)
+before, after = read("before.json"), read("review.json")
+assert len(before["cues"]) == len(after["cues"]) == 1
+cue = before["cues"][0]
+if key == "ctrl+Return":
+    if action == "settings":
+        before["settings"]["advanced"]["smart_percent"] = int(value)
+    else:
+        cue["translation"] = "" if action == "delete" else "Replacement " + value
+cue.pop("version")
+after["cues"][0].pop("version")
+for field in ["cues", "settings", "original_baseline", "video_path", "video_track"]:
+    assert before[field] == after[field], (action, key, field)
+PY
+    }
+    save_snapshot
+    cp "$SMOKE_TMP/review.json" "$SMOKE_TMP/before.json"
+    while read -r action value; do
+        for key in Escape ctrl+Return; do
+            echo "GUI_CLICK_SEED=$seed $action $value $key" >&2
+            kind=edit
+            if [[ $action == settings ]]; then kind=advanced; fi
+            opened=$(gui_event_count "$SMOKE_LOG/app.log" "SMOKE_INLINE $kind")
+            applied=$(gui_event_count "$SMOKE_LOG/app.log" "SMOKE_INLINE_SAVED $kind")
+            if [[ $kind == edit ]]; then
+                gui_sync mousemove --window "$window" 1078 540 click 5 click 5 click 5
+                xdotool mousemove --window "$window" 1018 696 click 1
+            else
+                xdotool mousemove --window "$window" 1160 98 click 1
+            fi
+            wait_event "SMOKE_INLINE $kind" "$((opened + 1))"
+            xdotool key ctrl+a
+            case $action in
+                delete) xdotool key BackSpace ;;
+                overwrite) xdotool type --clearmodifiers "Replacement $value" ;;
+                settings)
+                    python3 - "$SMOKE_TMP/before.json" "$value" <<'PY' | xclip -selection clipboard -i
+import json, sys
+with open(sys.argv[1]) as f:
+    settings = json.load(f)["settings"]["advanced"]
+settings["smart_percent"] = int(sys.argv[2])
+print(json.dumps(settings))
+PY
+                    xdotool key ctrl+v ;;
+            esac
+            gui_sync key "$key"
+            if [[ $key == ctrl+Return ]]; then
+                wait_event "SMOKE_INLINE_SAVED $kind" "$((applied + 1))"
+            fi
+            save_snapshot "$key"
+        done
+        gui_sync key ctrl+z
+        save_snapshot undo
+    done < "$SMOKE_LOG/random-edits.txt"
     xdotool mousemove --window "$window" 1078 540 click 5 click 5 click 5
     gui_sync
     ffmpeg -y -loglevel error -f x11grab -video_size 1540x980 -i "$DISPLAY" -frames:v 1 "$SMOKE_LOG/scrolled.png"
+    edits=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_INLINE edit')
+    writes=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_INLINE_SAVED edit')
     xdotool mousemove --window "$window" 1018 696 click 1
-    wait_event 'SMOKE_INLINE edit'
+    wait_event 'SMOKE_INLINE edit' "$((edits + 1))"
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit.png"
     gui_resize 980 660
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/edit-small.png"
@@ -172,7 +249,7 @@ if [[ ${1:-} == --inside ]]; then
     [[ $(xclip -selection clipboard -o) == '模擬翻譯 0' ]]
     xdotool type --clearmodifiers 'Edited translation'
     xdotool key ctrl+Return
-    wait_event 'SMOKE_INLINE_SAVED edit'
+    wait_event 'SMOKE_INLINE_SAVED edit' "$((writes + 1))"
     xdotool mousemove --window "$window" 588 50 click 1
     wait_event SMOKE_FINAL_REVIEW
     ffmpeg -y -loglevel error -f x11grab -video_size 1200x760 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review.png"
@@ -180,11 +257,11 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/final-review-small.png"
     # 一進終審就看到要選的句子，不必先切清單。
     xdotool mousemove --window "$window" 740 252 click 1
-    wait_event 'SMOKE_INLINE edit' 2
+    wait_event 'SMOKE_INLINE edit' "$((edits + 2))"
     xdotool key ctrl+a
     xdotool type --clearmodifiers 'Edited translation revised'
     xdotool key ctrl+Return
-    wait_event 'SMOKE_INLINE_SAVED edit' 2
+    wait_event 'SMOKE_INLINE_SAVED edit' "$((writes + 2))"
     wait_event 'SMOKE_FINAL_PASS 1 true'
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/pass-complete.png"
     # 取消確認後仍能直接匯出，不能默默補成使用者確認過。
@@ -231,8 +308,9 @@ if [[ ${1:-} == --inside ]]; then
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/workbench-completed-stale.png"
     xdotool mousemove --window "$window" 588 50 click 1
     wait_event 'SMOKE_FINAL_RESUME All 1'
+    saved=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_SAVED save')
     xdotool mousemove --window "$window" 250 632 click 1
-    wait_event 'SMOKE_SAVED save'
+    wait_event 'SMOKE_SAVED save' "$((saved + 1))"
     python3 - "$SMOKE_TMP/review.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as file:
@@ -263,8 +341,10 @@ PY
     ffmpeg -y -loglevel error -f x11grab -video_size 980x660 -i "$DISPLAY+172,110" -frames:v 1 "$SMOKE_LOG/smart-complete-small.png"
     gui_resize 1200 760
     # Switch to the retained story workflow through the advanced settings editor.
+    opened=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_INLINE advanced')
+    applied=$(gui_event_count "$SMOKE_LOG/app.log" 'SMOKE_INLINE_SAVED advanced')
     xdotool mousemove --window "$window" 590 98 click 1
-    wait_event 'SMOKE_INLINE advanced'
+    wait_event 'SMOKE_INLINE advanced' "$((opened + 1))"
     xdotool windowfocus "$window" key ctrl+a ctrl+c
     gui_sync
     xclip -selection clipboard -o > "$SMOKE_TMP/advanced.json"
@@ -280,7 +360,7 @@ with open(path, 'w') as output:
 PYJSON
     xclip -selection clipboard -i "$SMOKE_TMP/advanced.json"
     xdotool windowfocus "$window" key ctrl+v ctrl+Return
-    wait_event 'SMOKE_INLINE_SAVED advanced'
+    wait_event 'SMOKE_INLINE_SAVED advanced' "$((applied + 1))"
     xdotool mousemove --window "$window" 200 245 click 1
     gui_sync
     finished_count=$(gui_event_count "$SMOKE_LOG/app.log" SMOKE_TRANSLATION_FINISHED)
@@ -366,6 +446,9 @@ if [[ ${1:-} == --crew-only ]]; then suite=gui-crew-smoke; fi
 if [[ ${1:-} == --preview-only ]]; then suite=gui-preview-smoke; fi
 SMOKE_LOG=$(gui_run_dir "$suite")
 export SMOKE_LOG
+export GUI_CLICK_SEED=${GUI_CLICK_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
+[[ $GUI_CLICK_SEED =~ ^[0-9]+$ ]]
+echo "GUI_CLICK_SEED=$GUI_CLICK_SEED" >&2
 SMOKE_TMP=$(mktemp -d)
 export SMOKE_TMP
 cleanup() {

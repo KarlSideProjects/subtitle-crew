@@ -41,3 +41,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage
 
 [build-dependencies]
 embed-resource = "3"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"

@@ -105,7 +105,7 @@ pub(super) fn suggested_filename(title: &str) -> String {
     }
 }
 
-fn is_saved(exported: Option<u64>, revision: u64, has_path: bool) -> bool {
+pub(super) fn is_saved(exported: Option<u64>, revision: u64, has_path: bool) -> bool {
     exported == Some(revision) && has_path
 }
 
